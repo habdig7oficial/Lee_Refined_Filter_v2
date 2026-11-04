@@ -1,15 +1,17 @@
-use hdf5_pure::{File, DType, Datatype, CompoundType, FormatError};
+use hdf5_pure::{File, DType};
+use opencv::{prelude::*, core::{self, Mat}, highgui};
+
 use std::error::Error;
 
 const H5_FILE : &str = "inputs/swiss_alps.h5";
-const DATASET : &str = "/science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/wrappedInterferogram";
+//const DATASET : &str = "/science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/wrappedInterferogram";
+const DATASET : &str = "/science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/coherenceMagnitude";
 
 #[derive(Debug, Clone, Copy)]
 struct Pixel {
     r: f32,
     i: f32   
 }
-
 
 fn main() -> Result<(), Box<dyn Error>> {
     let file = File::open(H5_FILE).unwrap();
@@ -26,7 +28,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    println!("{:?}", dataset.shape());
+    let (width, height): (i32, i32) = (dataset.shape()?[0] as i32, dataset.shape()?[1] as i32);
+
+    println!("W: {}, H: {}", width, height);
 
     let pixels: Vec<Pixel> = dataset.read_raw()?
         .chunks_exact(8)
@@ -37,9 +41,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
-    for p in pixels {
-        println!("r: {}, i: {}", p.r, p.i);
-    }
 
+        let flat : Vec<f32> = pixels.iter().flat_map(|p| vec![p.r, p.i]).collect();
+        let mat = Mat::from_slice(&flat)?;
+        let img = mat.reshape(2, height)?;
+
+        let _ = highgui::imshow("Hello", &img);        
+
+        let _ = highgui::wait_key(0);
     Ok(())
 }

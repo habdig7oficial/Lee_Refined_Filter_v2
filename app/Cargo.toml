@@ -5,4 +5,5 @@ edition = "2024"
 
 [dependencies]
 hdf5-pure = "0.47.0"
+opencv = "0.101.1"
 lib = { path = "../lib" }
