@@ -12,6 +12,13 @@ const fn sqrt(val : f64) -> f64 {
     return x;
 }
 
+/// Calculates the area of a circle given its radius.
+///
+/// Mathematical formula:
+/// $A = \pi r^2$
+///
+/// Or as a display block equation:
+/// $$ \int_{-\infty}^{\infty} e^{-x^2} dx = \sqrt{\pi} $$
 pub const fn wck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
     let mut matrix : [[f64; SIZE]; SIZE] = [[0.0; SIZE]; SIZE];
     let center : isize = (SIZE / 2) as isize;
