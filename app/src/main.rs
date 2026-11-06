@@ -3,21 +3,27 @@ use opencv::{prelude::*, core::{Mat}, highgui};
 
 use std::error::Error;
 
-const H5_FILE : &str = "inputs/swiss_alps.h5";
+//const H5_FILE : &str = "inputs/swiss_alps.h5";
 //const DATASET : &str = "/science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/wrappedInterferogram";
-const DATASET : &str = "/science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/coherenceMagnitude";
+//const DATASET : &str = "/science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/coherenceMagnitude";
 
-//const H5_FILE : &str = "inputs/phi_raster_noisy.h5";
-//const DATASET : &str = "/data";
+const H5_FILE : &str = "inputs/phi_raster_noisy.h5";
+const DATASET : &str = "/data";
 
+/*
 #[derive(Debug, Clone, Copy)]
 struct Pixel {
     r: f32,
     i: f32   
 }
+*/
 
+const WCK : [[f64; 11]; 11] = lib::wck_matrix::<11>();
 
 fn main() -> Result<(), Box<dyn Error>> {
+
+    println!("{:?}", WCK);
+
     let file = File::open(H5_FILE).unwrap();
     let dataset = file.dataset(DATASET).unwrap();
 
@@ -38,20 +44,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let bytes : Vec<f32> = dataset.read_f32()?;
 
 
-
-    let min_val = bytes.iter().cloned().fold(f32::INFINITY, f32::min);
-    let max_val = bytes.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-
-    let normalized_data: Vec<f32> = bytes
-        .iter()
-        .map(|&val| (val - min_val) / (max_val - min_val))
-        .collect();
-
-    let mat = Mat::from_slice(&normalized_data)?;
+    let mat = Mat::from_slice(&bytes)?;
     let img = mat.reshape(1, height)?;
 
     let _ = highgui::imshow("Hello", &img);        
     let _ = highgui::wait_key(0);
+
 
     Ok(())
 }
