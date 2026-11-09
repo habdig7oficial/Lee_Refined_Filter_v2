@@ -8,4 +8,6 @@ name = "filter"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = "0.30.0"
+pyo3 = { version = "0.30.0", features = ["num-complex"]}
+numpy = "0.30.0"
+num-complex = "0.4.6"

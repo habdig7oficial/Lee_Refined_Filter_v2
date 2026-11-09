@@ -1,12 +1,20 @@
 import h5py
 import filter
 import cv2
+import numpy
 
 hh = "science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/wrappedInterferogram"
 coherence = "science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/coherenceMagnitude"
 
 
 def show(str, img):
+    normalized = ((img - (-numpy.pi)) / (2 * numpy.pi)) * 255
+    normalized = numpy.clip(normalized, 0, 255).astype(numpy.uint8)
+
+    heatmap = cv2.applyColorMap(normalized, cv2.COLORMAP_INFERNO)
+
+    cv2.imshow(f"{str} Heatmap", heatmap)
+    cv2.waitKey(0)
     cv2.imshow(str, img)
     cv2.waitKey(0)
 
@@ -30,3 +38,5 @@ filter.sum_as_string(2,2)
 show("Real", data["img"].real)
 show("Imaginary", data["img"].imag)
 show("Coherence", data["coherence"])
+print(data["img"].dtype)
+print(filter.gen_phase(data["img"]))
