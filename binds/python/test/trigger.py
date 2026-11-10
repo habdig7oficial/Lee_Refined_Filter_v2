@@ -32,11 +32,13 @@ with h5py.File("../../inputs/swiss_alps.h5") as file:
     print(file[hh].dtype)
     print(file[coherence].dtype)
 
-filter.sum_as_string(2,2)
 
-
-show("Real", data["img"].real)
-show("Imaginary", data["img"].imag)
-show("Coherence", data["coherence"])
+#show("Real", data["img"].real)
+#show("Imaginary", data["img"].imag)
+#show("Coherence", data["coherence"])
 print(data["img"].dtype)
 print(filter.gen_phase(data["img"]))
+
+
+phase = filter.gen_phase(data["img"])
+show("Phase", phase)

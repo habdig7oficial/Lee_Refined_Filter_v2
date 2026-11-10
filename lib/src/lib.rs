@@ -1,3 +1,13 @@
+use num_complex::Complex;
+
+pub fn gen_phase<T: Clone + num_traits::float::Float>(arr: &[Complex<T>], cols: usize) -> Vec<Vec<T>> {
+    arr
+        .chunks(cols)
+        .map(|row|
+            row.iter().map(|x| x.im.clone().atan2(x.re) ).collect()
+        ).collect()
+}
+
 const fn sqrt(val : f64) -> f64 {
     if val == 0.0 {
         return 0.0;
@@ -12,13 +22,11 @@ const fn sqrt(val : f64) -> f64 {
     return x;
 }
 
-/// Calculates the area of a circle given its radius.
+/// Implements the (1) equation of Lee 2020
 ///
-/// Mathematical formula:
-/// $A = \pi r^2$
+/// Further described in: Enhanced Interferometric Phase Noise Filtering of the Refined InSAR Filter
 ///
-/// Or as a display block equation:
-/// $$ \int_{-\infty}^{\infty} e^{-x^2} dx = \sqrt{\pi} $$
+/// $W_{ck} = 1 / \sqrt{(cx - kx)^2 + (cy - ky)^2}$
 pub const fn wck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
     let mut matrix : [[f64; SIZE]; SIZE] = [[0.0; SIZE]; SIZE];
     let center : isize = (SIZE / 2) as isize;
@@ -37,6 +45,9 @@ pub const fn wck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
 
     return matrix;
 }
+
+pub const DIM : usize = 11;
+pub const WCK : [[f64; DIM]; DIM] = wck_matrix::<DIM>();
 
 #[cfg(test)]
 mod tests {

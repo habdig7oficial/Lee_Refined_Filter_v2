@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-
-
+num-complex = "0.4.6"
+num-traits = "0.2.19"
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "lib/src/docs_header.html"]

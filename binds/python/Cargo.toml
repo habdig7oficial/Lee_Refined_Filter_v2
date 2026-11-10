@@ -11,3 +11,4 @@ crate-type = ["cdylib"]
 pyo3 = { version = "0.30.0", features = ["num-complex"]}
 numpy = "0.30.0"
 num-complex = "0.4.6"
+lib = { path = "../../lib" }
