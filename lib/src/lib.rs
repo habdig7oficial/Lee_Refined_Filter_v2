@@ -1,12 +1,30 @@
 use num_complex::Complex;
+use num_traits::float::*;
 
-pub fn gen_phase<T: Clone + num_traits::float::Float>(arr: &[Complex<T>], cols: usize) -> Vec<Vec<T>> {
+
+/// Generates the image Phase of a specific channel (see HH HV VV)
+///
+/// For now use it just to visualization 
+/// $\gamma \(kx,ky\)$ or $\psi$
+pub fn gen_phase<T: Float>(arr: &[Complex<T>], cols: usize) -> Vec<Vec<T>> {
     arr
         .chunks(cols)
         .map(|row|
-            row.iter().map(|x| x.im.clone().atan2(x.re) ).collect()
+            row.iter().map(|x| x.arg()).collect()
         ).collect()
 }
+
+// Implements ${e^\psi z}$
+///
+/// Calculates $e^{\psi z}$, necessary for $e^{j \gamma \(kx, ky\)}$
+pub fn e_pow_phase<T: Clone + Float>(arr: &[T], cols: usize) -> Vec<Vec<Complex<T>>> {
+    arr
+        .chunks(cols)
+        .map(|row|
+            row.iter().map(|&x| Complex::new(x.cos(), x.sin())).collect()
+        ).collect()
+}
+
 
 const fn sqrt(val : f64) -> f64 {
     if val == 0.0 {
@@ -22,12 +40,12 @@ const fn sqrt(val : f64) -> f64 {
     return x;
 }
 
-/// Implements the (1) equation of Lee 2020
+/// Implements the $C_{ck}$ equation of [Lee 2020](https://ieeexplore.ieee.org/document/8906002)
 ///
 /// Further described in: Enhanced Interferometric Phase Noise Filtering of the Refined InSAR Filter
 ///
-/// $W_{ck} = 1 / \sqrt{(cx - kx)^2 + (cy - ky)^2}$
-pub const fn wck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
+/// $C_{ck} = 1 / \sqrt{(cx - kx)^2 + (cy - ky)^2}$
+pub const fn cck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
     let mut matrix : [[f64; SIZE]; SIZE] = [[0.0; SIZE]; SIZE];
     let center : isize = (SIZE / 2) as isize;
 
@@ -46,8 +64,9 @@ pub const fn wck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
     return matrix;
 }
 
+/// Size of the $N \times N$ Sliding window. In Lee 2020 the default size is $11 \times 11$
 pub const DIM : usize = 11;
-pub const WCK : [[f64; DIM]; DIM] = wck_matrix::<DIM>();
+pub const CCK : [[f64; DIM]; DIM] = cck_matrix::<DIM>();
 
 #[cfg(test)]
 mod tests {
