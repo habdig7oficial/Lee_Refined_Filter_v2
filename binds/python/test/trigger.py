@@ -2,6 +2,7 @@ import h5py
 import filter
 import cv2
 import numpy
+import matplotlib.pyplot as plt
 
 hh = "science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/wrappedInterferogram"
 coherence = "science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/coherenceMagnitude"
@@ -33,21 +34,27 @@ with h5py.File("../../inputs/swiss_alps.h5") as file:
     print(file[coherence].dtype)
 
 
-show("Real", data["img"].real)
-show("Imaginary", data["img"].imag)
-show("Coherence", data["coherence"])
+# show("Real", data["img"].real)
+# show("Imaginary", data["img"].imag)
+# show("Coherence", data["coherence"])
 print(data["img"].dtype)
 
 phase = filter.interferogram.gen_phase(data["img"])
 print(phase)
-show("Phase", phase)
+# show("Phase", phase)
+
+count, bins = numpy.histogram(phase, bins = 500)
+plt.stairs(count, bins)
+plt.hist(bins[:-1], bins, weights = count)
+plt.show()
+
 e_pow_phase = filter.e_pow_phase(phase)
 
 e_pow_phase_real = [x.real for x in e_pow_phase]
 e_pow_phase_imag = [x.imag for x in e_pow_phase]
 print(e_pow_phase)
 
-show("e^psi real", numpy.array(e_pow_phase_real))
-show("e^psi imag", numpy.array(e_pow_phase_imag))
+# show("e^psi real", numpy.array(e_pow_phase_real))
+# show("e^psi imag", numpy.array(e_pow_phase_imag))
 
-print()
+# e_mean_phase = filter.e_mean_phase(e_pow_phase)

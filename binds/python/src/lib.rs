@@ -1,14 +1,10 @@
-//type MemoryError<T, DoubleError> = std::result::Result<T, DoubleError>;
-
-#[derive(Debug, Clone)]
-struct DoubleError;
-
 #[pyo3::pymodule] 
 mod filter {
     use pyo3::prelude::*;
     use numpy::{PyReadonlyArray2, PyArray2};
     use num_complex::{Complex32, Complex};
 
+    #[pyo3::pymodule] 
     mod interferogram {
         use super::*;
 
@@ -39,7 +35,7 @@ mod filter {
     }  
 
     #[pyfunction]
-    fn e_mean_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<f32>) -> Bound<'py, PyArray2<f32>>{
+    fn e_mean_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>) -> Bound<'py, PyArray2<Complex32>>{
         let matrix = ptr.as_array();
 
         let shape = matrix.shape();
