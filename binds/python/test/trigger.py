@@ -33,12 +33,22 @@ with h5py.File("../../inputs/swiss_alps.h5") as file:
     print(file[coherence].dtype)
 
 
-#show("Real", data["img"].real)
-#show("Imaginary", data["img"].imag)
-#show("Coherence", data["coherence"])
+show("Real", data["img"].real)
+show("Imaginary", data["img"].imag)
+show("Coherence", data["coherence"])
 print(data["img"].dtype)
 print(filter.gen_phase(data["img"]))
 
 
 phase = filter.gen_phase(data["img"])
 show("Phase", phase)
+e_pow_phase = filter.e_pow_phase(phase)
+
+e_pow_phase_real = [x.real for x in e_pow_phase]
+e_pow_phase_imag = [x.imag for x in e_pow_phase]
+print(e_pow_phase)
+
+show("e^psi real", numpy.array(e_pow_phase_real))
+show("e^psi imag", numpy.array(e_pow_phase_imag))
+
+print()
