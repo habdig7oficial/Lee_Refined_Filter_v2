@@ -1,23 +1,31 @@
+//type MemoryError<T, DoubleError> = std::result::Result<T, DoubleError>;
+
+#[derive(Debug, Clone)]
+struct DoubleError;
+
 #[pyo3::pymodule] 
 mod filter {
     use pyo3::prelude::*;
     use numpy::{PyReadonlyArray2, PyArray2};
     use num_complex::{Complex32, Complex};
 
-   //use std::mem::MaybeUninit;
+    #[pyo3::pymodule] 
+    mod interferogram {
+        use super::*;
 
-    /// Rust Complex32 is Python Complex64
-    #[pyfunction]
-    fn gen_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>) -> Bound<'py, PyArray2<f32>>{
-        let matrix = ptr.as_array();
+        /// Rust Complex32 is Python Complex64
+        #[pyfunction]
+        fn gen_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>) -> Bound<'py, PyArray2<f32>>{
+            let matrix = ptr.as_array();
 
-        let shape = matrix.shape();
-        let (_rows, cols) = (shape[0], shape[1]);
+            let shape = matrix.shape();
+            let (_rows, cols) = (shape[0], shape[1]);
 
-       let res = lib::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), cols);
+        let res = lib::interferogram::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), cols);
 
-        PyArray2::from_vec2(py, &res).unwrap()
-    }  
+            PyArray2::from_vec2(py, &res).unwrap()
+        }  
+    }
 
     #[pyfunction]
     fn e_pow_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<f32>) -> Bound<'py, PyArray2<Complex<f32>>>{

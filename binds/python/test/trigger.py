@@ -37,10 +37,9 @@ show("Real", data["img"].real)
 show("Imaginary", data["img"].imag)
 show("Coherence", data["coherence"])
 print(data["img"].dtype)
-print(filter.gen_phase(data["img"]))
 
-
-phase = filter.gen_phase(data["img"])
+phase = filter.interferogram.gen_phase(data["img"])
+print(phase)
 show("Phase", phase)
 e_pow_phase = filter.e_pow_phase(phase)
 
