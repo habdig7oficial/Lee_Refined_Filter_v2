@@ -1,5 +1,7 @@
 use num_complex::Complex;
 use num_traits::float::*;
+use ndarray::ArrayView2;
+
 
 
 /// Generates the image Phase of a specific channel (see HH HV VV)
@@ -14,6 +16,7 @@ pub fn gen_phase<T: Float>(arr: &[Complex<T>], cols: usize) -> Vec<Vec<T>> {
         ).collect()
 }
 
+
 // Implements ${e^\psi z}$
 ///
 /// Calculates $e^{\psi z}$, necessary for $e^{j \gamma \(kx, ky\)}$
@@ -25,6 +28,22 @@ pub fn e_pow_phase<T: Clone + Float>(arr: &[T], cols: usize) -> Vec<Vec<Complex<
         ).collect()
 }
 
+
+pub fn e_mean_phase<T: Clone + Float + std::fmt::Display, const N : usize>(arr: &[T], cols: usize, rows: usize) -> Vec<Vec<T>> {
+    let arr_view = ArrayView2::from_shape((rows, cols), arr).unwrap();
+
+    let mut myvec = Vec::new();
+
+    for i in 0..cols {
+        myvec.push(Vec::new());
+    }
+
+    for window in arr_view.windows((N, N)) {
+        println!("{}", window)
+    }
+
+    myvec
+}
 
 const fn sqrt(val : f64) -> f64 {
     if val == 0.0 {
