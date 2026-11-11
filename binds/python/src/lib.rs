@@ -9,7 +9,6 @@ mod filter {
     use numpy::{PyReadonlyArray2, PyArray2};
     use num_complex::{Complex32, Complex};
 
-    #[pyo3::pymodule] 
     mod interferogram {
         use super::*;
 
