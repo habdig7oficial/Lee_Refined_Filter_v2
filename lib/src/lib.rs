@@ -1,8 +1,11 @@
+#![feature(generic_const_exprs)]
+
 use num_complex::Complex;
 use num_traits::float::*;
 use ndarray::ArrayView2;
 
 pub mod interferogram;
+pub mod model;
 
 // Implements ${e^\psi z}$
 ///
@@ -71,8 +74,8 @@ pub const fn cck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
 }
 
 /// Size of the $N \times N$ Sliding window. In Lee 2020 the default size is $11 \times 11$
-pub const DIM : usize = 11;
-pub const CCK : [[f64; DIM]; DIM] = cck_matrix::<DIM>();
+
+pub const CCK : [[f64; model::DIM];  model::DIM] = cck_matrix::<{model::DIM}>();
 
 #[cfg(test)]
 mod tests {
