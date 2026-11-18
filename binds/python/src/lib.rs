@@ -16,7 +16,7 @@ mod filter {
             let shape = matrix.shape();
             let (_rows, cols) = (shape[0], shape[1]);
 
-        let res = lib::interferogram::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), cols);
+            let res = lib::interferogram::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), cols);
 
             PyArray2::from_vec2(py, &res).unwrap()
         }  

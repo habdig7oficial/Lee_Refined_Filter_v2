@@ -16,20 +16,20 @@ pub fn e_pow_phase<T: Clone + Float>(arr: &[T], cols: usize) -> Vec<Vec<Complex<
 }
 
 
-pub fn e_mean_phase<T: Clone + Float + std::fmt::Display, const N : usize>(arr: &[T], cols: usize, rows: usize) -> Vec<Vec<T>> {
+/// Calc mean for all directional windows
+pub fn e_mean_phase<T: Clone + Float, const N : usize>(arr: &[Complex<T>], cols: usize, rows: usize) -> Vec<Vec<Complex<T>>> {
     let arr_view = ArrayView2::from_shape((rows, cols), arr).unwrap();
 
-    let mut myvec = Vec::new();
 
-    for i in 0..cols {
-        myvec.push(Vec::new());
-    }
-
-    for window in arr_view.windows((N, N)) {
-        println!("{}", window)
-    }
-
-    myvec
+    let res: Vec<Vec<Complex<T>>> = arr_view
+        .windows((N, N))
+        .into_iter()
+        .map(|window| window[[N / 2, N / 2]].clone() * window[[N / 2, N / 2]].clone())
+        .collect::<Vec<_>>()
+        .chunks(cols - N + 1)
+        .map(|row| row.to_vec())
+        .collect();
+    res
 }
 
 const fn sqrt(val : f64) -> f64 {
