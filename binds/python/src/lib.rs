@@ -4,8 +4,12 @@ mod filter {
     use numpy::{PyReadonlyArray2, PyArray2};
     use num_complex::{Complex32, Complex};
 
+
+
     #[pymodule_export]
     pub const DIM: usize = lib::model::DIM;
+    #[pymodule_export]
+    pub const SUB_WINDOW_RAW: (lib::model::WindowPointsRaw<isize, 9>,  lib::model::WindowPointsRaw<isize, 9>) = lib::model::SUB_WINDOW_RAW;
 
     #[pyo3::pymodule] 
     mod interferogram {
