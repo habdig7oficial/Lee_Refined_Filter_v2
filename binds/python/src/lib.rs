@@ -9,7 +9,7 @@ mod filter {
     #[pymodule_export]
     pub const DIM: usize = lib::model::DIM;
     #[pymodule_export]
-    pub const SUB_WINDOW_RAW: (lib::model::WindowPointsRaw<isize, 9>,  lib::model::WindowPointsRaw<isize, 9>) = lib::model::SUB_WINDOW_RAW;
+    pub const SUB_WINDOW_RAW: (lib::model::WindowRawPoints<isize, 9>,  lib::model::WindowRawPoints<isize, 9>) = lib::model::SUB_WINDOW_RAW;
 
     #[pyo3::pymodule] 
     mod interferogram {
