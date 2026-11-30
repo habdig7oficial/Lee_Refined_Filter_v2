@@ -75,15 +75,5 @@ pub const fn cck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
 
 /// Size of the $N \times N$ Sliding window. In Lee 2020 the default size is $11 \times 11$
 
-pub const CCK : [[f64; model::DIM];  model::DIM] = cck_matrix::<{model::DIM}>();
+pub const CCK : [[f64; model::lee::DIM];  model::lee::DIM] = cck_matrix::<{model::lee::DIM}>();
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}

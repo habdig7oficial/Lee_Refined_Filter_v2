@@ -42,15 +42,15 @@ with h5py.File("../../inputs/swiss_alps.h5") as file:
 
 
 
-# show("Real", data["img"].real)
-# show("Imaginary", data["img"].imag)
-# show("Coherence", data["coherence"])
+show("Real", data["img"].real)
+show("Imaginary", data["img"].imag)
+show("Coherence", data["coherence"])
 print(data["img"].dtype)
 
 phase = filter.interferogram.gen_phase(data["img"])
 print(phase)
 sep("phase")
-# show("Phase", phase)
+show("Phase", phase)
 
 # count, bins = numpy.histogram(phase, bins = 500)
 # plt.stairs(count, bins)
@@ -63,8 +63,8 @@ sep("pow phase")
 e_pow_phase_real, e_pow_phase_imag = take_complex(e_pow_phase)
 print(e_pow_phase)
 
-# show("e^psi real", numpy.array(e_pow_phase_real))
-# show("e^psi imag", numpy.array(e_pow_phase_imag))
+show("e^psi real", numpy.array(e_pow_phase_real))
+show("e^psi imag", numpy.array(e_pow_phase_imag))
 
 e_mean_phase = filter.e_mean_phase(e_pow_phase)
 sep("mean phase")

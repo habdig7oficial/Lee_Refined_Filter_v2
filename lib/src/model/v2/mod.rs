@@ -1,0 +1,328 @@
+//! Directional strip masks for the refined Lee filter, built at compile time
+//! and stored using D4 symmetry (da S. Vieira et al.).
+//!
+//! S1(θ) = {(x, y) ∈ Z² : |x·sinθ − y·cosθ| ≤ w/2}, θ = q·π/m, m = 2(N−1).
+//!
+//! Symmetries used (N odd, so the window is centred on the origin):
+//!   * 180° rotation (x,y)->(-x,-y): every strip is point-symmetric, so only
+//!     one half-plane of points is stored; the other half is -p. Origin is
+//!     hard-coded.
+//!   * reflection y=x, (x,y)->(y,x): maps θ -> π/2-θ, so only θ in [0, π/4]
+//!     is stored (q = 0..=(N-1)/2).
+//!   * 90° rotation (x,y)->(-y,x): maps θ -> θ+π/2, i.e. q -> q + (N-1).
+//!
+//! Needs Rust 1.82+ (floating point in `const fn`).
+
+use core::f64::consts::{PI, TAU};
+
+// ---------------------------------------------------------------------------
+// const sin / cos (f64::sin / f64::cos are not const)
+// ---------------------------------------------------------------------------
+
+/// Wrap angle into [-π, π).
+const fn wrap(theta: f64) -> f64 {
+    let t = theta / TAU + 0.5;
+    let mut k = t as i64;
+    if (k as f64) > t {
+        k -= 1; // floor for negatives
+    }
+    theta - (k as f64) * TAU
+}
+
+const fn sin(theta: f64) -> f64 {
+    let x = wrap(theta);
+    let x2 = x * x;
+    let (mut term, mut sum, mut n) = (x, x, 1.0);
+    let mut i = 0;
+    while i < 20 {
+        term *= -x2 / ((n + 1.0) * (n + 2.0));
+        sum += term;
+        n += 2.0;
+        i += 1;
+    }
+    sum
+}
+
+const fn cos(theta: f64) -> f64 {
+    sin(theta + PI / 2.0)
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+/// total_windows = m = 2 * (N - 1)
+pub const fn total_windows(n: usize) -> usize {
+    assert!(n >= 2, "N must be at least 2");
+    2 * (n - 1)
+}
+
+/// Number of masks that must actually be stored: q = 0..=(N-1)/2 (θ ∈ [0, π/4]).
+pub const fn stored_masks(n: usize) -> usize {
+    assert!(
+        n >= 3 && n % 2 == 1 && n <= 255,
+        "N must be odd and in 3..=255"
+    );
+    (n - 1) / 2 + 1
+}
+
+/// Window coordinates run over -(N/2)..=(N/2).
+const fn half_extent<const N: usize>() -> i32 {
+    (N / 2) as i32
+}
+
+/// Angle of stored mask `idx`: idx * π / m.
+const fn stored_angle(n: usize, idx: usize) -> f64 {
+    (idx as f64) * PI / (total_windows(n) as f64)
+}
+
+/// Strip membership (small epsilon so boundary ties are kept consistently).
+const fn in_strip(x: i32, y: i32, s: f64, c: f64, w: f64) -> bool {
+    let d = (x as f64) * s - (y as f64) * c;
+    let d = if d < 0.0 { -d } else { d };
+    d <= w / 2.0 + 1e-9
+}
+
+/// One half-plane of Z² \ {0}; the other half is the 180° rotation of it.
+const fn is_half(x: i32, y: i32) -> bool {
+    x > 0 || (x == 0 && y > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time passes
+// ---------------------------------------------------------------------------
+
+/// Half-plane point count (origin excluded) of stored mask `idx`.
+const fn half_count<const N: usize>(idx: usize, w: f64) -> usize {
+    let t = stored_angle(N, idx);
+    let (s, c) = (sin(t), cos(t));
+    let e = half_extent::<N>();
+    let mut count = 0;
+    let mut x = -e;
+    while x <= e {
+        let mut y = -e;
+        while y <= e {
+            if is_half(x, y) && in_strip(x, y, s, c, w) {
+                count += 1;
+            }
+            y += 1;
+        }
+        x += 1;
+    }
+    count
+}
+
+/// Pass 1: total number of stored points (P).
+pub const fn total_half_count<const N: usize>(w: f64) -> usize {
+    let mut total = 0;
+    let mut idx = 0;
+    while idx < stored_masks(N) {
+        total += half_count::<N>(idx, w);
+        idx += 1;
+    }
+    total
+}
+
+/// Pass 2: start offset of each stored mask in the flat array (K = stored_masks + 1).
+pub const fn build_offsets<const N: usize, const K: usize>(w: f64) -> [usize; K] {
+    assert!(K == stored_masks(N) + 1, "K must equal stored_masks(N) + 1");
+    let mut out = [0usize; K];
+    let mut idx = 0;
+    while idx < stored_masks(N) {
+        out[idx + 1] = out[idx] + half_count::<N>(idx, w);
+        idx += 1;
+    }
+    out
+}
+
+/// Pass 3: fill the flat, exactly-sized point array (P = total_half_count).
+pub const fn build_points<const N: usize, const P: usize>(w: f64) -> [(i8, i8); P] {
+    let e = half_extent::<N>();
+    let mut out = [(0i8, 0i8); P];
+    let mut k = 0;
+    let mut idx = 0;
+    while idx < stored_masks(N) {
+        let t = stored_angle(N, idx);
+        let (s, c) = (sin(t), cos(t));
+        let mut x = -e;
+        while x <= e {
+            let mut y = -e;
+            while y <= e {
+                if is_half(x, y) && in_strip(x, y, s, c, w) {
+                    assert!(k < P, "P is smaller than the number of points");
+                    out[k] = (x as i8, y as i8);
+                    k += 1;
+                }
+                y += 1;
+            }
+            x += 1;
+        }
+        idx += 1;
+    }
+    assert!(k == P, "P does not match the number of points");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Runtime side: tiny, cache-friendly bank + D4 reconstruction
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct MaskBank {
+    n: usize,
+    points: &'static [(i8, i8)],
+    offsets: &'static [usize],
+}
+
+#[derive(Clone, Copy)]
+struct Resolved {
+    idx: usize,     // which stored mask
+    reflect: bool,  // apply (x,y) -> (y,x)
+    rotate: bool,   // apply (x,y) -> (-y,x)
+}
+
+impl MaskBank {
+    pub const fn new(n: usize, points: &'static [(i8, i8)], offsets: &'static [usize]) -> Self {
+        Self { n, points, offsets }
+    }
+
+    /// m = 2(N-1) directional windows, q = 0..m.
+    pub const fn num_windows(&self) -> usize {
+        total_windows(self.n)
+    }
+
+    /// Bytes of point storage actually kept in memory.
+    pub const fn stored_bytes(&self) -> usize {
+        self.points.len() * core::mem::size_of::<(i8, i8)>()
+    }
+
+    /// Map window q onto (stored mask, reflection?, rotation?).
+    const fn resolve(&self, q: usize) -> Resolved {
+        let h = self.n - 1; // m/2
+        assert!(q < 2 * h, "window index out of range");
+        let quarter = h / 2; // m/4 (N odd)
+        let rotate = q >= h;
+        let r = if rotate { q - h } else { q };
+        if r <= quarter {
+            Resolved { idx: r, reflect: false, rotate }
+        } else {
+            Resolved { idx: h - r, reflect: true, rotate }
+        }
+    }
+
+    /// |S1| for window q (origin + both halves).
+    pub const fn len(&self, q: usize) -> usize {
+        let r = self.resolve(q);
+        1 + 2 * (self.offsets[r.idx + 1] - self.offsets[r.idx])
+    }
+
+    /// Visit every relative coordinate (x, y) of S1 for window q.
+    #[inline]
+    pub fn for_each(&self, q: usize, mut f: impl FnMut(i32, i32)) {
+        let r = self.resolve(q);
+        f(0, 0); // hard-coded centre
+        for &(px, py) in &self.points[self.offsets[r.idx]..self.offsets[r.idx + 1]] {
+            let (mut x, mut y) = (px as i32, py as i32);
+            if r.reflect {
+                core::mem::swap(&mut x, &mut y); // reflection y = x
+            }
+            if r.rotate {
+                (x, y) = (-y, x); // 90° rotation
+            }
+            f(x, y);
+            f(-x, -y); // 180° rotation (other half-plane)
+        }
+    }
+
+    /// Mean of `img` over S1 centred at column `i`, row `j` (eq. 3 of the paper).
+    /// Points falling outside the image are skipped and the mean uses the
+    /// number of valid samples.
+    pub fn mean_at(
+        &self,
+        q: usize,
+        img: &[f64],
+        width: usize,
+        height: usize,
+        i: usize,
+        j: usize,
+    ) -> f64 {
+        let (mut sum, mut cnt) = (0.0, 0usize);
+        self.for_each(q, |dx, dy| {
+            let px = i as isize + dx as isize;
+            let py = j as isize + dy as isize;
+            if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
+                sum += img[py as usize * width + px as usize];
+                cnt += 1;
+            }
+        });
+        sum / cnt as f64
+    }
+}
+
+/// Build a `MaskBank` entirely at compile time (N odd, w = strip width).
+/// N and w must be const expressions.
+#[macro_export]
+macro_rules! mask_bank {
+    ($n:expr, $w:expr) => {{
+        const P: usize = total_half_count::<{ $n }>($w);
+        const K: usize = stored_masks($n) + 1;
+        const PTS: [(i8, i8); P] = build_points::<{ $n }, P>($w);
+        const OFFS: [usize; K] = build_offsets::<{ $n }, K>($w);
+        MaskBank::new($n, &PTS, &OFFS)
+    }};
+}
+
+// ---------------------------------------------------------------------------
+
+pub const N: usize = 11;
+pub const W: f64 = 3.0;
+pub const BANK: MaskBank = mask_bank!(11, 3.0);
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn direct<const N: usize>(q: usize, w: f64) -> Vec<(i32, i32)> {
+        let t = (q as f64) * PI / (total_windows(N) as f64);
+        let (s, c) = (sin(t), cos(t));
+        let e = (N / 2) as i32;
+        let mut v = Vec::new();
+        for x in -e..=e {
+            for y in -e..=e {
+                if in_strip(x, y, s, c, w) {
+                    v.push((x, y));
+                }
+            }
+        }
+        v.sort();
+        v
+    }
+
+    fn derived(bank: &MaskBank, q: usize) -> Vec<(i32, i32)> {
+        let mut v = Vec::new();
+        bank.for_each(q, |x, y| v.push((x, y)));
+        v.sort();
+        v
+    }
+
+    macro_rules! check {
+        ($n:expr, $w:expr) => {{
+            let bank = mask_bank!($n, $w);
+            for q in 0..bank.num_windows() {
+                let d = derived(&bank, q);
+                assert_eq!(d, direct::<{ $n }>(q, $w), "N={} w={} q={}", $n, $w, q);
+                assert_eq!(bank.len(q), d.len());
+            }
+        }};
+    }
+
+    #[test]
+    fn symmetry_matches_brute_force() {
+        check!(5, 1.0);
+        check!(9, 3.0);
+        check!(11, 3.0);
+        check!(11, 1.5);
+        check!(21, 3.0);
+    }
+}
