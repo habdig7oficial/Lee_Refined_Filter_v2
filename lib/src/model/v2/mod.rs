@@ -164,11 +164,11 @@ pub const fn build_points<const N: usize, const P: usize>(w: f64) -> [(i8, i8); 
 }
 
 // ---------------------------------------------------------------------------
-// Runtime side: tiny, cache-friendly bank + D4 reconstruction
+// Runtime side: tiny, cache-friendly window list + D4 reconstruction
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-pub struct MaskBank {
+pub struct MaskList {
     n: usize,
     points: &'static [(i8, i8)],
     offsets: &'static [usize],
@@ -181,7 +181,7 @@ struct Resolved {
     rotate: bool,   // apply (x,y) -> (-y,x)
 }
 
-impl MaskBank {
+impl MaskList {
     pub const fn new(n: usize, points: &'static [(i8, i8)], offsets: &'static [usize]) -> Self {
         Self { n, points, offsets }
     }
@@ -259,24 +259,27 @@ impl MaskBank {
     }
 }
 
-/// Build a `MaskBank` entirely at compile time (N odd, w = strip width).
+/// Build a `MaskList` entirely at compile time (N odd, w = strip width).
 /// N and w must be const expressions.
 #[macro_export]
-macro_rules! mask_bank {
+macro_rules! mask_list {
     ($n:expr, $w:expr) => {{
         const P: usize = total_half_count::<{ $n }>($w);
         const K: usize = stored_masks($n) + 1;
         const PTS: [(i8, i8); P] = build_points::<{ $n }, P>($w);
         const OFFS: [usize; K] = build_offsets::<{ $n }, K>($w);
-        MaskBank::new($n, &PTS, &OFFS)
+        MaskList::new($n, &PTS, &OFFS)
     }};
 }
 
 // ---------------------------------------------------------------------------
 
-pub const N: usize = 11;
-pub const W: f64 = 3.0;
-pub const BANK: MaskBank = mask_bank!(11, 3.0);
+pub mod window9x9 {
+    use super::*;
+    pub const N: usize = 11;
+    pub const W: f64 = 3.0;
+    pub const MASKS: MaskList = mask_list!(11, 3.0);
+}
 
 
 #[cfg(test)]
@@ -299,20 +302,20 @@ mod tests {
         v
     }
 
-    fn derived(bank: &MaskBank, q: usize) -> Vec<(i32, i32)> {
+    fn derived(mask_lst: &MaskList, q: usize) -> Vec<(i32, i32)> {
         let mut v = Vec::new();
-        bank.for_each(q, |x, y| v.push((x, y)));
+        mask_lst.for_each(q, |x, y| v.push((x, y)));
         v.sort();
         v
     }
 
     macro_rules! check {
         ($n:expr, $w:expr) => {{
-            let bank = mask_bank!($n, $w);
-            for q in 0..bank.num_windows() {
-                let d = derived(&bank, q);
+            let mask_lst = mask_lst!($n, $w);
+            for q in 0..mask_lst.num_windows() {
+                let d = derived(&mask_lst, q);
                 assert_eq!(d, direct::<{ $n }>(q, $w), "N={} w={} q={}", $n, $w, q);
-                assert_eq!(bank.len(q), d.len());
+                assert_eq!(mask_lst.len(q), d.len());
             }
         }};
     }
