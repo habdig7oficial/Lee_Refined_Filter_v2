@@ -4,13 +4,6 @@ mod filter {
     use numpy::{PyReadonlyArray2, PyArray2};
     use num_complex::{Complex32, Complex};
 
-
-
-    #[pymodule_export]
-    pub const DIM: usize = lib::model::DIM;
-    #[pymodule_export]
-    pub const SUB_WINDOW_RAW: (lib::model::WindowPointsRaw<isize, 9>,  lib::model::WindowPointsRaw<isize, 9>) = lib::model::SUB_WINDOW_RAW;
-
     #[pyo3::pymodule] 
     mod interferogram {
         use super::*;
@@ -48,7 +41,7 @@ mod filter {
         let shape = matrix.shape();
         let (rows, cols) = (shape[0], shape[1]);
 
-       let res = lib::e_mean_phase::<f32, {lib::model::DIM}>(ptr.as_slice().expect("Acess to memory is not contigounos"), cols, rows);
+       let res = lib::e_mean_phase::<f32, {lib::model::vieira::window9x9::N}>(ptr.as_slice().expect("Acess to memory is not contigounos"), cols, rows);
 
         PyArray2::from_vec2(py, &res).unwrap()
     }  

@@ -1,7 +1,8 @@
+//! Implements the algorithm imporvement of [ (Vieira et al., 2026) ](https://doi.org/10.5281/zenodo.22985225)
 //! Directional strip masks for the refined Lee filter, built at compile time
-//! and stored using D4 symmetry (da S. Vieira et al.).
+//! and stored using $D_4$ symmetry
 //!
-//! S1(θ) = {(x, y) ∈ Z² : |x·sinθ − y·cosθ| ≤ w/2}, θ = q·π/m, m = 2(N−1).
+//! $S_1 = {(x, y) \in \mathbb{Z}^2 \; \middle\vert{} \; \vert x \: \sin \, \theta - y \: \cos \, \theta \vert \leq \frac{w}{2}}$
 //!
 //! Symmetries used (N odd, so the window is centred on the origin):
 //!   * 180° rotation (x,y)->(-x,-y): every strip is point-symmetric, so only

@@ -19,7 +19,7 @@ pub fn e_pow_phase<T: Clone + Float>(arr: &[T], cols: usize) -> Vec<Vec<Complex<
 }
 
 
-/// Calc mean for all directional windows
+/// Calculates mean for all directional windows
 pub fn e_mean_phase<T: Clone + Float, const N : usize>(arr: &[Complex<T>], cols: usize, rows: usize) -> Vec<Vec<Complex<T>>> {
     let arr_view = ArrayView2::from_shape((rows, cols), arr).unwrap();
 
@@ -49,7 +49,7 @@ const fn sqrt(val : f64) -> f64 {
     return x;
 }
 
-/// Implements the $C_{ck}$ equation of [Lee 2020](https://ieeexplore.ieee.org/document/8906002)
+/// Implements the $C_{ck}$ equation of [(Lee at al., 2020)](https://ieeexplore.ieee.org/document/8906002)
 ///
 /// Further described in: Enhanced Interferometric Phase Noise Filtering of the Refined InSAR Filter
 ///

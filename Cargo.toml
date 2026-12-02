@@ -1,5 +1,4 @@
 [workspace]
-
 members = [
     "app", 
     "lib",
@@ -7,3 +6,9 @@ members = [
 ]
 
 resolver = "2"
+
+
+default-members = [
+    "lib",
+    "binds/python"
+]
