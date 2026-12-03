@@ -52,4 +52,7 @@ const fn sqrt(val : f64) -> f64 {
 
 
 
-
+pub fn sar_filter<T: Float>(arr: &[Complex<T>], cols: usize) {
+    let phase = crate::interferogram::gen_phase(arr, cols);
+    //let e_pow_phase = e_pow_phase(&phase, cols);
+}

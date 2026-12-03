@@ -15,3 +15,8 @@ pub fn gen_phase<T: Float>(arr: &[Complex<T>], cols: usize) -> Vec<Vec<T>> {
         ).collect()
 }
 
+#[cfg(feature = "flatten-array")]
+pub fn gen_phase_arr<T: Float + Zero>(arr: &[Complex<T>], cols: usize) {
+    let phase: [[T; ROWS]; COLS] = [[T::zeros(); rows]; cols]; 
+
+}

@@ -198,7 +198,7 @@ pub struct MaskList<const N: usize> {
     n: usize,
     points: &'static [(i8, i8)],
     offsets: &'static [usize],
-    cck: &'static [[f64; N]; N]
+    pub cck: &'static [[f64; N]; N]
 }
 
 #[derive(Clone, Copy)]
