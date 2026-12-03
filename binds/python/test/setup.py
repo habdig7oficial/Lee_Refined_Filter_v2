@@ -1,23 +1,59 @@
+import h5py
 import filter
+import cv2
+import numpy
+import matplotlib.pyplot as plt
 
 
-p, num = filter.SUB_WINDOW_RAW[0]
+from scipy.ndimage import uniform_filter
 
-print(f"{num}")
-
-for i in range(0, num):
-    print(p[i], end=", ")
-    print((-p[i][0], -p[i][1]), end=", ")
-
-print("\n\n\n")
-
-p, num = filter.SUB_WINDOW_RAW[1]
-print(f"{num}")
-for i in range(0, num):
-    print(p[i], end=", ")
-    print((-p[i][0], -p[i][1]), end=", ")
+hh = "science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/wrappedInterferogram"
+coherence = "science/LSAR/RIFG/swaths/frequencyA/interferogram/HH/coherenceMagnitude"
 
 
-#for i in range(0, num):
- #   print((p[i][1], p[i][0] + 1), end=", ")
- #   print((-p[i][1], -p[i][0] + 1), end=", ")
+def take_complex(arr):
+    return ([x.real for x in arr], [x.imag for x in arr])
+
+def sep(str):
+    print(f"================== Finished {str} ==================")
+
+def show(str, img):
+    normalized = ((img - (-numpy.pi)) / (2 * numpy.pi)) * 255
+    normalized = numpy.clip(normalized, 0, 255).astype(numpy.uint8)
+
+    heatmap = cv2.applyColorMap(normalized, cv2.COLORMAP_INFERNO)
+
+    #cv2.imwrite(f"{str}.png", img)
+    cv2.imwrite(f"{str}_heatmap.png", heatmap)
+
+    #cv2.imshow(f"{str} Heatmap", heatmap)
+    #cv2.waitKey(0)
+    #cv2.imshow(str, img)
+    #cv2.waitKey(0)
+
+with h5py.File("../../inputs/swiss_alps.h5") as file:
+    #file.visititems(print)
+    data = {
+        "img": file[hh][()],
+        "img_type": file[hh].dtype,
+        "coherence": file[coherence][()],
+        "coherence_type": file[coherence].dtype
+    }
+
+    real = data["img"].real
+
+    print(file[hh].dtype)
+    print(file[coherence].dtype)
+
+import cv2
+import numpy as np
+
+
+
+#show("Real", data["img"].real) 
+#show("Imaginary", data["img"].imag)
+# show("Coherence", data["coherence"])
+
+
+filter.sar_filter(data["img"])
+

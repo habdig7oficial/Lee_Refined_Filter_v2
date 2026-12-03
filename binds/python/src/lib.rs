@@ -45,6 +45,17 @@ mod filter {
 
         PyArray2::from_vec2(py, &res).unwrap()
     }  
+
+    #[pyfunction]
+    fn sar_filter<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>) {
+        let matrix = ptr.as_array();
+
+        let shape = matrix.shape();
+        let (_rows, cols) = (shape[0], shape[1]);
+
+        let res = lib::interferogram::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), cols);
+    
+    }  
 }
 
 
