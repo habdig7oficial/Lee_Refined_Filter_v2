@@ -49,31 +49,7 @@ const fn sqrt(val : f64) -> f64 {
     return x;
 }
 
-/// Implements the $C_{ck}$ equation of [(Lee at al., 2020)](https://ieeexplore.ieee.org/document/8906002)
-///
-/// Further described in: Enhanced Interferometric Phase Noise Filtering of the Refined InSAR Filter
-///
-/// $C_{ck} = 1 / \sqrt{(cx - kx)^2 + (cy - ky)^2}$
-pub const fn cck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
-    let mut matrix : [[f64; SIZE]; SIZE] = [[0.0; SIZE]; SIZE];
-    let center : isize = (SIZE / 2) as isize;
 
-    let mut i = 0;
-    while i < SIZE {
-        let mut j = 0;
-        while j < SIZE {
-            let x = (center - i as isize) as f64;
-            let y = (center - j as isize) as f64;
-            matrix[i][j] = 1.0 / sqrt(x * x + y * y);
-            j += 1;
-        }
-        i += 1;
-    }
 
-    return matrix;
-}
 
-/// Size of the $N \times N$ Sliding window. In Lee 2020 the default size is $11 \times 11$
-
-pub const CCK : [[f64; model::lee::DIM];  model::lee::DIM] = cck_matrix::<{model::lee::DIM}>();
 

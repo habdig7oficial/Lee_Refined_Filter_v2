@@ -164,15 +164,41 @@ pub const fn build_points<const N: usize, const P: usize>(w: f64) -> [(i8, i8); 
     out
 }
 
+
+/// Implements the $C_{ck}$ equation of [(Lee at al., 2020)](https://ieeexplore.ieee.org/document/8906002)
+///
+/// Further described in: Enhanced Interferometric Phase Noise Filtering of the Refined InSAR Filter
+///
+/// $C_{ck} = 1 / \sqrt{(cx - kx)^2 + (cy - ky)^2}$
+pub const fn cck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
+    let mut matrix : [[f64; SIZE]; SIZE] = [[0.0; SIZE]; SIZE];
+    let center : isize = (SIZE / 2) as isize;
+
+    let mut i = 0;
+    while i < SIZE {
+        let mut j = 0;
+        while j < SIZE {
+            let x = (center - i as isize) as f64;
+            let y = (center - j as isize) as f64;
+            matrix[i][j] = 1.0 / crate::sqrt(x * x + y * y);
+            j += 1;
+        }
+        i += 1;
+    }
+
+    return matrix;
+}
+
 // ---------------------------------------------------------------------------
 // Runtime side: tiny, cache-friendly window list + D4 reconstruction
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-pub struct MaskList {
+pub struct MaskList<const N: usize> {
     n: usize,
     points: &'static [(i8, i8)],
     offsets: &'static [usize],
+    cck: &'static [[f64; N]; N]
 }
 
 #[derive(Clone, Copy)]
@@ -182,9 +208,9 @@ struct Resolved {
     rotate: bool,   // apply (x,y) -> (-y,x)
 }
 
-impl MaskList {
-    pub const fn new(n: usize, points: &'static [(i8, i8)], offsets: &'static [usize]) -> Self {
-        Self { n, points, offsets }
+impl<const N: usize> MaskList<N> {
+    pub const fn new(n: usize, points: &'static [(i8, i8)], offsets: &'static [usize], cck: &'static [[f64; N]; N]) -> Self {
+        Self { n, points, offsets, cck }
     }
 
     /// m = 2(N-1) directional windows, q = 0..m.
@@ -262,6 +288,7 @@ impl MaskList {
 
 /// Build a `MaskList` entirely at compile time (N odd, w = strip width).
 /// N and w must be const expressions.
+/// Size of the $N \times N$ Sliding window. In Lee 2020 the default size is $11 \times 11$
 #[macro_export]
 macro_rules! mask_list {
     ($n:expr, $w:expr) => {{
@@ -269,18 +296,27 @@ macro_rules! mask_list {
         const K: usize = stored_masks($n) + 1;
         const PTS: [(i8, i8); P] = build_points::<{ $n }, P>($w);
         const OFFS: [usize; K] = build_offsets::<{ $n }, K>($w);
-        MaskList::new($n, &PTS, &OFFS)
+        const CCK : [[f64; $n];  $n] = cck_matrix::<{$n}>();
+        MaskList::new($n, &PTS, &OFFS, &CCK)
     }};
 }
 
 // ---------------------------------------------------------------------------
 
-pub mod window9x9 {
+pub mod window11x11 {
     use super::*;
     pub const N: usize = 11;
     pub const W: f64 = 3.0;
-    pub const MASKS: MaskList = mask_list!(11, 3.0);
+    pub const MASKS: MaskList<N> = mask_list!(N, W);
 }
+
+pub mod window9x9 {
+    use super::*;
+    pub const N: usize = 9;
+    pub const W: f64 = 3.0;
+    pub const MASKS: MaskList<N> = mask_list!(N, W);
+}
+
 
 
 #[cfg(test)]
