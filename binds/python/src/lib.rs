@@ -31,6 +31,7 @@ mod filter {
         res.into_pyarray(py)
     }  
 
+    /*
     #[pyfunction]
     fn e_mean_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>) -> Bound<'py, PyArray2<Complex32>>{
         let matrix = ptr.as_array();
@@ -41,7 +42,7 @@ mod filter {
        let res = lib::e_mean_phase::<f32, {lib::model::vieira::window9x9::N}>(ptr.as_slice().expect("Acess to memory is not contigounos"), cols, rows);
 
         PyArray2::from_vec2(py, &res).unwrap()
-    }  
+    }*/
 
     #[pyfunction]
     fn sar_filter<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>) {
