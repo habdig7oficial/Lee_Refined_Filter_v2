@@ -26,12 +26,9 @@ mod filter {
     fn e_pow_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<f32>) -> Bound<'py, PyArray2<Complex<f32>>>{
         let matrix = ptr.as_array();
 
-        let shape = matrix.shape();
-        let (_rows, cols) = (shape[0], shape[1]);
+        let res = lib::e_pow_phase(&matrix);
 
-       let res = lib::e_pow_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), cols);
-
-        PyArray2::from_vec2(py, &res).unwrap()
+        res.into_pyarray(py)
     }  
 
     #[pyfunction]
