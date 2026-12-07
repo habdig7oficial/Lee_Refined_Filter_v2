@@ -1,7 +1,7 @@
 #[pyo3::pymodule] 
 mod filter {
     use pyo3::prelude::*;
-    use numpy::{PyReadonlyArray2, PyArray2};
+    use numpy::{PyReadonlyArray2, PyArray2, IntoPyArray};
     use num_complex::{Complex32, Complex};
 
     #[pyo3::pymodule] 
@@ -14,11 +14,11 @@ mod filter {
             let matrix = ptr.as_array();
 
             let shape = matrix.shape();
-            let (_rows, cols) = (shape[0], shape[1]);
+            let (rows, cols) = (shape[0], shape[1]);
 
-            let res = lib::interferogram::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), cols);
+            let res = lib::interferogram::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), rows, cols);
 
-            PyArray2::from_vec2(py, &res).unwrap()
+            res.into_pyarray(py)
         }  
     }
 
@@ -51,9 +51,9 @@ mod filter {
         let matrix = ptr.as_array();
 
         let shape = matrix.shape();
-        let (_rows, cols) = (shape[0], shape[1]);
+        let (rows, cols) = (shape[0], shape[1]);
 
-        let res = lib::interferogram::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), cols);
+        let res = lib::interferogram::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), rows, cols);
     
     }  
 }
