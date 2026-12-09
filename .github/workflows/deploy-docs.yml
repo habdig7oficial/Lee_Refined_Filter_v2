@@ -30,11 +30,6 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Copy doc assets to target/doc
-      run: |
-        mkdir -p target/doc/assets
-        cp -r lib/docs/assets/. target/doc/assets/
-
       - name: Build documentation
         env:
           RUSTDOCFLAGS: "--html-in-header lib/docs/header.html"
