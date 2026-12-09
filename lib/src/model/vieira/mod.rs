@@ -15,6 +15,9 @@
 //! Needs Rust 1.82+ (floating point in `const fn`).
 
 use core::f64::consts::{PI, TAU};
+use num_traits::Float;
+use ndarray::{ArrayBase, Ix2, Data};
+use std::ops::{Deref};
 
 // ---------------------------------------------------------------------------
 // const sin / cos (f64::sin / f64::cos are not const)
@@ -245,7 +248,7 @@ impl<const N: usize> MaskList<N> {
 
     /// Visit every relative coordinate (x, y) of S1 for window q.
     #[inline]
-    pub fn for_each(&self, q: usize, mut f: impl FnMut(i32, i32)) {
+    pub fn iter_win(&self, q: usize, mut f: impl FnMut(i32, i32)) {
         let r = self.resolve(q);
         f(0, 0); // hard-coded centre
         for &(px, py) in &self.points[self.offsets[r.idx]..self.offsets[r.idx + 1]] {
@@ -258,6 +261,37 @@ impl<const N: usize> MaskList<N> {
             }
             f(x, y);
             f(-x, -y); // 180° rotation (other half-plane)
+        }
+    }
+
+    /// Visit every direction at every array position.
+    ///
+    /// The callback receives the direction, the center `(i, j)` (column, row),
+    /// and the in-bounds samples as `(dx, dy, value)` tuples. Samples outside
+    /// the array are omitted.
+    pub fn iter_all<T: Float, S>(
+        &self,
+        arr: &ArrayBase<S, Ix2>,
+        mut f: impl FnMut(usize, usize, usize, &[(i32, i32, T)]),
+    ) where S: Data<Elem = T> {
+        let (height, width) = arr.dim();
+
+        for q in 0..self.num_windows() {
+            for j in 0..height {
+                for i in 0..width {
+                    let mut samples = Vec::with_capacity(self.len(q));
+                    self.iter_win(q, |dx, dy| {
+                        let px = i as isize + dx as isize;
+                        let py = j as isize + dy as isize;
+                        if px >= 0 && py >= 0 {
+                            if let Some(&value) = arr.get((py as usize, px as usize)) {
+                                samples.push((dx, dy, value));
+                            }
+                        }
+                    });
+                    f(q, i, j, &samples);
+                }
+            }
         }
     }
 
@@ -274,7 +308,7 @@ impl<const N: usize> MaskList<N> {
         j: usize,
     ) -> f64 {
         let (mut sum, mut cnt) = (0.0, 0usize);
-        self.for_each(q, |dx, dy| {
+        self.iter_win(q, |dx, dy| {
             let px = i as isize + dx as isize;
             let py = j as isize + dy as isize;
             if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
@@ -303,20 +337,46 @@ macro_rules! mask_list {
 
 // ---------------------------------------------------------------------------
 
-pub mod window11x11 {
-    use super::*;
-    pub const N: usize = 11;
-    pub const W: f64 = 3.0;
-    pub const MASKS: MaskList<N> = mask_list!(N, W);
+/// Stores the all data to make a window 
+/// 
+/// dim is the $N\timesN$ dimension
+/// w is the thickness
+/// w is the mask structure itself
+pub struct Window<const N: usize> {
+    dim: usize,
+    w: f64,
+    mask: MaskList<N>
 }
 
-pub mod window9x9 {
-    use super::*;
-    pub const N: usize = 9;
-    pub const W: f64 = 3.0;
-    pub const MASKS: MaskList<N> = mask_list!(N, W);
+impl<const N: usize> Window<N> {
+    pub const fn new(w: f64, mask: MaskList<N>) -> Self {
+        Self {
+            dim: N,
+            w,
+            mask
+        } 
+    }
+}  
+
+// Dereferences the Window<N> structure into a MaskList<N>, this enables internal acess to MaskList methods 
+impl<const N: usize> Deref for Window<N> {
+    type Target = MaskList<N>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.mask
+    }
 }
 
+/// Makes a new Window mask
+#[macro_export]
+macro_rules! make_window {
+    ($n: expr, $w: expr) => {
+        Window::new($w, mask_list!($n, $w))
+    }
+}
+
+pub const WINDOW11X11: Window<11> = make_window!(11, 3.0);
+pub const WINDOW9X9: Window<9> = make_window!(9, 3.0);
 
 
 #[cfg(test)]
@@ -339,16 +399,16 @@ mod tests {
         v
     }
 
-    fn derived(mask_lst: &MaskList, q: usize) -> Vec<(i32, i32)> {
+    fn derived<const N: usize>(mask_lst: &MaskList<N>, q: usize) -> Vec<(i32, i32)> {
         let mut v = Vec::new();
-        mask_lst.for_each(q, |x, y| v.push((x, y)));
+        mask_lst.iter_win(q, |x, y| v.push((x, y)));
         v.sort();
         v
     }
 
     macro_rules! check {
         ($n:expr, $w:expr) => {{
-            let mask_lst = mask_lst!($n, $w);
+            let mask_lst = mask_list!($n, $w);
             for q in 0..mask_lst.num_windows() {
                 let d = derived(&mask_lst, q);
                 assert_eq!(d, direct::<{ $n }>(q, $w), "N={} w={} q={}", $n, $w, q);
@@ -364,5 +424,26 @@ mod tests {
         check!(11, 3.0);
         check!(11, 1.5);
         check!(21, 3.0);
+    }
+
+    #[test]
+    fn iter_all_provides_each_masked_window_and_its_samples() {
+        let masks = mask_list!(3, 1.0);
+        let arr = ndarray::array![[1.0, 2.0], [3.0, 4.0]];
+        let mut calls = 0;
+        let mut top_left_horizontal = None;
+
+        masks.iter_all(&arr, |q, i, j, samples| {
+            calls += 1;
+            if q == 0 && i == 0 && j == 0 {
+                top_left_horizontal = Some(samples.to_vec());
+            }
+        });
+
+        assert_eq!(calls, masks.num_windows() * arr.len());
+        assert_eq!(
+            top_left_horizontal,
+            Some(vec![(0, 0, 1.0), (1, 0, 2.0)])
+        );
     }
 }

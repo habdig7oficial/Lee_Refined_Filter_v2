@@ -2,7 +2,7 @@
 
 use num_complex::Complex;
 use num_traits::float::*;
-use ndarray::ArrayView2;
+use ndarray::{ArrayView2, Array2, ArrayBase, Ix2, Data};
 
 pub mod interferogram;
 pub mod model;
@@ -10,16 +10,13 @@ pub mod model;
 // Implements ${e^\psi z}$
 ///
 /// Calculates $e^{\psi z}$, necessary for $e^{j \gamma \(kx, ky\)}$
-pub fn e_pow_phase<T: Clone + Float>(arr: &[T], cols: usize) -> Vec<Vec<Complex<T>>> {
-    arr
-        .chunks(cols)
-        .map(|row|
-            row.iter().map(|&x| Complex::new(x.cos(), x.sin())).collect()
-        ).collect()
+pub fn e_pow_phase<T: Float, S>(arr: &ArrayBase<S, Ix2>) -> Array2<Complex<T>> where S: Data<Elem = T> {
+    arr.mapv(|x| Complex::new(x.cos(), x.sin()))
 }
 
 
 /// Calculates mean for all directional windows
+/*
 pub fn e_mean_phase<T: Clone + Float, const N : usize>(arr: &[Complex<T>], cols: usize, rows: usize) -> Vec<Vec<Complex<T>>> {
     let arr_view = ArrayView2::from_shape((rows, cols), arr).unwrap();
 
@@ -33,7 +30,7 @@ pub fn e_mean_phase<T: Clone + Float, const N : usize>(arr: &[Complex<T>], cols:
         .map(|row| row.to_vec())
         .collect();
     res
-}
+}*/
 
 const fn sqrt(val : f64) -> f64 {
     if val == 0.0 {
@@ -52,7 +49,7 @@ const fn sqrt(val : f64) -> f64 {
 
 
 
-pub fn sar_filter<T: Float>(arr: &[Complex<T>], cols: usize) {
-    let phase = crate::interferogram::gen_phase(arr, cols);
-    //let e_pow_phase = e_pow_phase(&phase, cols);
+pub fn sar_filter<T: Float>(arr: &[Complex<T>], rows: usize, cols: usize) {
+    let phase = crate::interferogram::gen_phase(arr, rows, cols);
+    let e_pow_ph = e_pow_phase(&phase);
 }
