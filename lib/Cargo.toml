@@ -11,4 +11,4 @@ ndarray = "0.17.2"
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "lib/src/docs_header.html"]
 
-#RUSTDOCFLAGS="--html-in-header docs/header.html" cargo doc --no-deps --open
+#cargo run --package docs && RUSTDOCFLAGS="--html-in-header lib/docs/header.html" cargo doc --no-deps --open
