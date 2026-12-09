@@ -55,7 +55,7 @@ const fn cos(theta: f64) -> f64 {
 // Geometry
 // ---------------------------------------------------------------------------
 
-/// total_windows = m = 2 * (N - 1)
+/// total_windows $= m = 2 \cdot (N - 1)$
 pub const fn total_windows(n: usize) -> usize {
     assert!(n >= 2, "N must be at least 2");
     2 * (n - 1)
@@ -264,34 +264,36 @@ impl<const N: usize> MaskList<N> {
         }
     }
 
-    /// Visit every direction at every array position.
-    ///
-    /// The callback receives the direction, the center `(i, j)` (column, row),
-    /// and the in-bounds samples as `(dx, dy, value)` tuples. Samples outside
-    /// the array are omitted.
-    pub fn iter_all<T: Float, S>(
-        &self,
-        arr: &ArrayBase<S, Ix2>,
-        mut f: impl FnMut(usize, usize, usize, &[(i32, i32, T)]),
-    ) where S: Data<Elem = T> {
-        let (height, width) = arr.dim();
+    /// Visit every relative coordinate (x, y) of S1 for all window
+    #[inline]
+    pub fn iter_all(&self, mut f: impl FnMut(i32, i32)) {
+        for i in 0..self.num_windows() {
+            self.iter_win(i, &mut f);
+        }
+    }
 
-        for q in 0..self.num_windows() {
-            for j in 0..height {
-                for i in 0..width {
-                    let mut samples = Vec::with_capacity(self.len(q));
-                    self.iter_win(q, |dx, dy| {
-                        let px = i as isize + dx as isize;
-                        let py = j as isize + dy as isize;
-                        if px >= 0 && py >= 0 {
-                            if let Some(&value) = arr.get((py as usize, px as usize)) {
-                                samples.push((dx, dy, value));
-                            }
-                        }
-                    });
-                    f(q, i, j, &samples);
-                }
+    /// Visit every relative coordinate (x, y) of S1 for window q.
+    #[inline]
+    pub fn iter_win_idx<T, const SIZE: usize>(&self, q: usize, res: &mut [T; SIZE], mut f: impl FnMut(i32, i32, &mut T)) {
+        let r = self.resolve(q);
+        f(0, 0, &mut res[0]); // hard-coded centre
+        for &(px, py) in &self.points[self.offsets[r.idx]..self.offsets[r.idx + 1]] {
+            let (mut x, mut y) = (px as i32, py as i32);
+            if r.reflect {
+                core::mem::swap(&mut x, &mut y); // reflection y = x
             }
+            if r.rotate {
+                (x, y) = (-y, x); // 90° rotation
+            }
+            f(x, y, &mut res[q]);
+            f(-x, -y, &mut res[q]); // 180° rotation (other half-plane)
+        }
+    }
+
+    #[inline]
+    pub fn iter_works<T, const SIZE: usize>(&self, res: &mut [T; SIZE], mut f: impl FnMut(i32, i32, &mut T)) {
+        for i in 0..self.num_windows() {
+            self.iter_win_idx(i, res, &mut f);
         }
     }
 
@@ -356,6 +358,12 @@ impl<const N: usize> Window<N> {
             mask
         } 
     }
+    pub const fn dim(&self) -> usize { self.dim }
+    pub const fn w(&self) -> f64 { self.w }
+
+    pub const fn num_windows(&self) -> usize {
+        self.mask.num_windows()
+    }
 }  
 
 // Dereferences the Window<N> structure into a MaskList<N>, this enables internal acess to MaskList methods 
@@ -375,7 +383,9 @@ macro_rules! make_window {
     }
 }
 
+/// Predefined $11\times11$ window
 pub const WINDOW11X11: Window<11> = make_window!(11, 3.0);
+/// Predefined $9\times9$ window
 pub const WINDOW9X9: Window<9> = make_window!(9, 3.0);
 
 
