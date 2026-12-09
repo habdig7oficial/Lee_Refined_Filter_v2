@@ -21,15 +21,6 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: "target/doc"
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -40,11 +31,22 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build documentation
-        env:
-          RUSTDOCFLAGS: "--html-in-header lib/docs/header.html"
-        run: cargo doc -p lib --no-deps
+        run: cargo doc --no-deps
+
+      - name: Add root redirect to crate docs
+        run: |
+          echo '<meta http-equiv="refresh" content="0; url=lee_filter/index.html">' > target/doc/index.html
 
       - name: Create root index.html redirect
         run: |
           mkdir -p target/doc
           printf '<!DOCTYPE html><meta http-equiv="refresh" content="0; url=lib/index.html"><a href="lee_filter/index.html">Docs</a>' > target/doc/index.html
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "target/doc"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
