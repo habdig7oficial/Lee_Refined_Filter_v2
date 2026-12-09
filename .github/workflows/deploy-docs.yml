@@ -38,12 +38,11 @@ jobs:
       - name: Create root index.html redirect
         run: |
           mkdir -p target/doc
-          printf '<!DOCTYPE html><meta http-equiv="refresh" content="0; url=lee_filter/index.html"><a href="lee_filter/index.html">Docs</a>' > target/doc/index.html
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: "target/doc"
+          printf '<!DOCTYPE html><meta http-equiv="refresh" content="0; url=lib/index.html"><a href="lib/index.html">Open lib docs</a>' > target/doc/index.html
+            - name: Upload artifact
+              uses: actions/upload-pages-artifact@v3
+              with:
+                path: "target/doc"
 
       - name: Deploy to GitHub Pages
         id: deployment
