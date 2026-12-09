@@ -14,11 +14,11 @@ fn main() {
 
     for q in [0, 5, 7, 10, 15] {
         let mut pts = Vec::new();
-        window9x9::MASKS.for_each(q, |x, y| pts.push((x, y)));
+        window9x9::MASKS.iter_win(q, |x, y| pts.push((x, y)));
         println!("q = {q:2} ({} pts): {pts:?}\n", window9x9::MASKS.len(q));
     }
 
     // constant image -> mean must be 1.0
-    let img = vec![1.0; 32 * 32];
-    println!("mean = {}", window9x9::MASKS.mean_at(3, &img, 32, 32, 16, 16));
+    //let img = vec![1.0; 32 * 32];
+    //println!("mean = {}", window9x9::MASKS.mean_at(3, &img, 32, 32, 16, 16));
 }
