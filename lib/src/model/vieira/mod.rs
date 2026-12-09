@@ -674,7 +674,7 @@ macro_rules! make_window {
 
 /// Predefined $11\times11$ window
 ///
-/// ![11x11 window](/Users/habdig7oficial/projects/IC/lee_filter/lib/docs/assets/window11x11.png)
+/// ![11x11 window](./docs/assets/window11x11.png)
 pub const WINDOW11X11: Window<11> = make_window!(11, 3.0);
 /// Predefined $9\times9$ window
 pub const WINDOW9X9: Window<9> = make_window!(9, 3.0);
