@@ -12,6 +12,11 @@
 //!     is stored (q = 0..=(N-1)/2).
 //!   * 90° rotation (x,y)->(-y,x): maps θ -> θ+π/2, i.e. q -> q + (N-1).
 //!
+//! The `PreMask` (4 coarse windows used to find the sector of the fringe
+//! direction before the 20-window refinement) uses the very same compression:
+//! a single stored base window (octant 0..π/4), reflected / rotated into the
+//! other three, each one point-symmetrised.
+//!
 //! Needs Rust 1.82+ (floating point in `const fn`).
 
 use core::f64::consts::{PI, TAU};
@@ -19,37 +24,7 @@ use num_traits::Float;
 use ndarray::{ArrayBase, Ix2, Data};
 use std::ops::{Deref};
 
-// ---------------------------------------------------------------------------
-// const sin / cos (f64::sin / f64::cos are not const)
-// ---------------------------------------------------------------------------
 
-/// Wrap angle into [-π, π).
-const fn wrap(theta: f64) -> f64 {
-    let t = theta / TAU + 0.5;
-    let mut k = t as i64;
-    if (k as f64) > t {
-        k -= 1; // floor for negatives
-    }
-    theta - (k as f64) * TAU
-}
-
-const fn sin(theta: f64) -> f64 {
-    let x = wrap(theta);
-    let x2 = x * x;
-    let (mut term, mut sum, mut n) = (x, x, 1.0);
-    let mut i = 0;
-    while i < 20 {
-        term *= -x2 / ((n + 1.0) * (n + 2.0));
-        sum += term;
-        n += 2.0;
-        i += 1;
-    }
-    sum
-}
-
-const fn cos(theta: f64) -> f64 {
-    sin(theta + PI / 2.0)
-}
 
 // ---------------------------------------------------------------------------
 // Geometry
@@ -99,7 +74,7 @@ const fn is_half(x: i32, y: i32) -> bool {
 /// Half-plane point count (origin excluded) of stored mask `idx`.
 const fn half_count<const N: usize>(idx: usize, w: f64) -> usize {
     let t = stored_angle(N, idx);
-    let (s, c) = (sin(t), cos(t));
+    let (s, c) = (crate::util::sin(t), crate::util::cos(t));
     let e = half_extent::<N>();
     let mut count = 0;
     let mut x = -e;
@@ -147,7 +122,7 @@ pub const fn build_points<const N: usize, const P: usize>(w: f64) -> [(i8, i8); 
     let mut idx = 0;
     while idx < stored_masks(N) {
         let t = stored_angle(N, idx);
-        let (s, c) = (sin(t), cos(t));
+        let (s, c) = (crate::util::sin(t), crate::util::cos(t));
         let mut x = -e;
         while x <= e {
             let mut y = -e;
@@ -193,6 +168,294 @@ pub const fn cck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
 }
 
 // ---------------------------------------------------------------------------
+// PreMask geometry: stroked right triangle (port of min.py), const-friendly
+// ---------------------------------------------------------------------------
+//
+// Base window (q = 0): triangle (0,0) - (L,0) - (L,L) with L = N/2 (e.g. 5.5
+// for N = 11, i.e. it reaches the window border), plus an outward stroke of
+// the given thickness. Lattice points are the integer pixel centres, origin =
+// centre pixel. This is the octant θ ∈ [0, π/4]; the point-symmetrised set
+// (wedge ∪ -wedge) is the "bow-tie" used as a coarse directional window.
+//
+// A single leg length is used (not leg_x / leg_y) because the y=x reflection
+// that generates q = 1 and 3 only maps the base window onto a valid
+// triangle when both legs are equal.
+
+/// Default stroke thickness of the premask (value used in min.py).
+pub const PRE_THICKNESS: f64 = 1.0;
+
+/// Number of coarse directional windows.
+pub const PRE_WINDOWS: usize = 4;
+
+type Pt = (f64, f64);
+
+const fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+const fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+const fn fabs(a: f64) -> f64 { if a < 0.0 { -a } else { a } }
+
+const fn orient(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    (px - bx) * (ay - by) - (ax - bx) * (py - by)
+}
+
+/// Point-in-triangle test, accepts either winding (same rule as min.py).
+const fn in_tri(px: f64, py: f64, v0: Pt, v1: Pt, v2: Pt) -> bool {
+    const EPS: f64 = 1e-9;
+    let d0 = orient(px, py, v0.0, v0.1, v1.0, v1.1);
+    let d1 = orient(px, py, v1.0, v1.1, v2.0, v2.1);
+    let d2 = orient(px, py, v2.0, v2.1, v0.0, v0.1);
+    let lo = fmin(d0, fmin(d1, d2));
+    let hi = fmax(d0, fmax(d1, d2));
+    !(lo < -EPS && hi > EPS)
+}
+
+/// Outward stroke: one mitred quad per triangle edge.
+const fn stroke_quads(v: [Pt; 3], t: f64) -> [[Pt; 4]; 3] {
+    let cx = (v[0].0 + v[1].0 + v[2].0) / 3.0;
+    let cy = (v[0].1 + v[1].1 + v[2].1) / 3.0;
+
+    let mut dirs = [(0.0, 0.0); 3];
+    let mut normals = [(0.0, 0.0); 3];
+    let mut i = 0;
+    while i < 3 {
+        let (ax, ay) = v[i];
+        let (bx, by) = v[(i + 1) % 3];
+        let (dx, dy) = (bx - ax, by - ay);
+        let len = crate::sqrt(dx * dx + dy * dy);
+        let (tx, ty) = (dx / len, dy / len);
+        dirs[i] = (tx, ty);
+        let (mx, my) = (0.5 * (ax + bx), 0.5 * (ay + by));
+        let (mut nx, mut ny) = (ty, -tx);
+        if nx * (mx - cx) + ny * (my - cy) < 0.0 {
+            nx = -nx;
+            ny = -ny;
+        }
+        normals[i] = (nx, ny);
+        i += 1;
+    }
+
+    let mut corners = [(0.0, 0.0); 3];
+    i = 0;
+    while i < 3 {
+        let (vx, vy) = v[i];
+        let p = (i + 2) % 3;
+        let (pnx, pny) = normals[p];
+        let (pdx, pdy) = dirs[p];
+        let (cnx, cny) = normals[i];
+        let (cdx, cdy) = dirs[i];
+        let (pax, pay) = (vx + t * pnx, vy + t * pny);
+        let (pbx, pby) = (vx + t * cnx, vy + t * cny);
+        let denom = pdx * cdy - pdy * cdx;
+        corners[i] = if fabs(denom) < 1e-9 {
+            (0.5 * (pax + pbx), 0.5 * (pay + pby))
+        } else {
+            let s = ((pbx - pax) * cdy - (pby - pay) * cdx) / denom;
+            (pax + s * pdx, pay + s * pdy)
+        };
+        i += 1;
+    }
+
+    let mut quads = [[(0.0, 0.0); 4]; 3];
+    i = 0;
+    while i < 3 {
+        quads[i] = [v[i], v[(i + 1) % 3], corners[(i + 1) % 3], corners[i]];
+        i += 1;
+    }
+    quads
+}
+
+/// Triangle + stroke membership for the base window (octant 0).
+const fn in_pre_base(x: i32, y: i32, verts: [Pt; 3], quads: [[Pt; 4]; 3], t: f64) -> bool {
+    let (px, py) = (x as f64, y as f64);
+    if in_tri(px, py, verts[0], verts[1], verts[2]) {
+        return true;
+    }
+    if t > 0.0 {
+        let mut i = 0;
+        while i < 3 {
+            let q = quads[i];
+            if in_tri(px, py, q[0], q[1], q[2]) || in_tri(px, py, q[0], q[2], q[3]) {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Base triangle for window size `n`: legs reach the window border.
+const fn pre_verts(n: usize) -> [Pt; 3] {
+    let l = (n as f64) / 2.0;
+    [(0.0, 0.0), (l, 0.0), (l, l)]
+}
+
+/// Point-symmetrised membership (wedge ∪ -wedge), so the 180° trick is exact.
+const fn in_pre(x: i32, y: i32, verts: [Pt; 3], quads: [[Pt; 4]; 3], t: f64) -> bool {
+    in_pre_base(x, y, verts, quads, t) || in_pre_base(-x, -y, verts, quads, t)
+}
+
+/// Pass 1: number of stored premask points (half-plane, origin excluded, clipped to N×N).
+pub const fn total_pre_count<const N: usize>(t: f64) -> usize {
+    assert!(t >= 0.0, "premask thickness must be >= 0");
+    let _ = stored_masks(N); // validates N
+    let e = half_extent::<N>();
+    let verts = pre_verts(N);
+    let quads = stroke_quads(verts, t);
+    let mut count = 0;
+    let mut x = -e;
+    while x <= e {
+        let mut y = -e;
+        while y <= e {
+            if is_half(x, y) && in_pre(x, y, verts, quads, t) {
+                count += 1;
+            }
+            y += 1;
+        }
+        x += 1;
+    }
+    count
+}
+
+/// Pass 2: fill the exactly-sized premask point array.
+pub const fn build_pre_points<const N: usize, const P: usize>(t: f64) -> [(i8, i8); P] {
+    let e = half_extent::<N>();
+    let verts = pre_verts(N);
+    let quads = stroke_quads(verts, t);
+    let mut out = [(0i8, 0i8); P];
+    let mut k = 0;
+    let mut x = -e;
+    while x <= e {
+        let mut y = -e;
+        while y <= e {
+            if is_half(x, y) && in_pre(x, y, verts, quads, t) {
+                assert!(k < P, "P is smaller than the number of premask points");
+                out[k] = (x as i8, y as i8);
+                k += 1;
+            }
+            y += 1;
+        }
+        x += 1;
+    }
+    assert!(k == P, "P does not match the number of premask points");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Runtime side: PreMask
+// ---------------------------------------------------------------------------
+
+/// 4 coarse directional windows, compressed with the same D4 logic as `MaskList`.
+///
+/// Window q covers fringe directions θ ∈ [q·π/4, (q+1)·π/4] (mod π):
+///   * q = 0: base                       (octant 0°..45°)
+///   * q = 1: reflection y = x           (45°..90°)
+///   * q = 2: 90° rotation               (90°..135°)
+///   * q = 3: reflection, then rotation  (135°..180°)
+/// Each window is wedge ∪ -wedge (180° rotation).
+#[derive(Clone, Copy)]
+pub struct PreMask {
+    n: usize,
+    points: &'static [(i8, i8)],
+}
+
+impl PreMask {
+    pub const fn new(n: usize, points: &'static [(i8, i8)]) -> Self {
+        Self { n, points }
+    }
+
+    pub const fn num_windows(&self) -> usize {
+        PRE_WINDOWS
+    }
+
+    /// Bytes of point storage actually kept in memory.
+    pub const fn stored_bytes(&self) -> usize {
+        self.points.len() * core::mem::size_of::<(i8, i8)>()
+    }
+
+    /// (reflect, rotate) flags for window q.
+    const fn resolve(&self, q: usize) -> (bool, bool) {
+        assert!(q < PRE_WINDOWS, "premask index out of range");
+        (q % 2 == 1, q >= 2)
+    }
+
+    /// Size of window q (origin + both halves).
+    pub const fn len(&self, q: usize) -> usize {
+        let _ = self.resolve(q);
+        1 + 2 * self.points.len()
+    }
+
+    /// Visit every relative coordinate (x, y) of premask window q.
+    #[inline]
+    pub fn iter_win(&self, q: usize, mut f: impl FnMut(i32, i32)) {
+        let (reflect, rotate) = self.resolve(q);
+        f(0, 0);
+        for &(px, py) in self.points {
+            let (mut x, mut y) = (px as i32, py as i32);
+            if reflect {
+                core::mem::swap(&mut x, &mut y);
+            }
+            if rotate {
+                (x, y) = (-y, x);
+            }
+            f(x, y);
+            f(-x, -y);
+        }
+    }
+
+    /// Visit every coordinate of all 4 premask windows.
+    #[inline]
+    pub fn iter_all(&self, mut f: impl FnMut(i32, i32)) {
+        for q in 0..PRE_WINDOWS {
+            self.iter_win(q, &mut f);
+            println!("\n")
+        }
+    }
+
+    // ---- link to the m = 2(N-1) fine windows --------------------------
+
+    /// Fine windows per sector: m/4 = (N-1)/2.
+    pub const fn windows_per_sector(&self) -> usize {
+        (self.n - 1) / 2
+    }
+
+    /// First fine window of sector `s`.
+    pub const fn sector_start(&self, s: usize) -> usize {
+        assert!(s < PRE_WINDOWS, "sector out of range");
+        s * self.windows_per_sector()
+    }
+
+    /// Number of candidate fine windows in a sector (both borders included): m/4 + 1.
+    pub const fn sector_len(&self) -> usize {
+        self.windows_per_sector() + 1
+    }
+
+    /// Candidate fine window `i` (0..sector_len) of sector `s`; wraps mod m (θ is mod π).
+    pub const fn sector_window(&self, s: usize, i: usize) -> usize {
+        assert!(i < self.sector_len(), "candidate index out of range");
+        (self.sector_start(s) + i) % total_windows(self.n)
+    }
+
+    /// Primary sector of fine window q (border windows go to the sector they start).
+    pub const fn sector_of(&self, q: usize) -> usize {
+        assert!(q < total_windows(self.n), "window index out of range");
+        q / self.windows_per_sector()
+    }
+
+    /// Whether fine window q is a candidate of sector s (border windows belong to two sectors).
+    pub const fn sector_contains(&self, s: usize, q: usize) -> bool {
+        let m = total_windows(self.n);
+        (q + m - self.sector_start(s)) % m <= self.windows_per_sector()
+    }
+
+    /// Visit the candidate fine windows of sector `s`.
+    #[inline]
+    pub fn iter_sector(&self, s: usize, mut f: impl FnMut(usize)) {
+        for i in 0..self.sector_len() {
+            f(self.sector_window(s, i));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Runtime side: tiny, cache-friendly window list + D4 reconstruction
 // ---------------------------------------------------------------------------
 
@@ -201,7 +464,9 @@ pub struct MaskList<const N: usize> {
     n: usize,
     points: &'static [(i8, i8)],
     offsets: &'static [usize],
-    pub cck: &'static [[f64; N]; N]
+    pub cck: &'static [[f64; N]; N],
+    /// 4 coarse windows that pick the sector; see `PreMask`.
+    pub pre: PreMask,
 }
 
 #[derive(Clone, Copy)]
@@ -212,8 +477,14 @@ struct Resolved {
 }
 
 impl<const N: usize> MaskList<N> {
-    pub const fn new(n: usize, points: &'static [(i8, i8)], offsets: &'static [usize], cck: &'static [[f64; N]; N]) -> Self {
-        Self { n, points, offsets, cck }
+    pub const fn new(
+        n: usize,
+        points: &'static [(i8, i8)],
+        offsets: &'static [usize],
+        cck: &'static [[f64; N]; N],
+        pre: PreMask,
+    ) -> Self {
+        Self { n, points, offsets, cck, pre }
     }
 
     /// m = 2(N-1) directional windows, q = 0..m.
@@ -221,9 +492,14 @@ impl<const N: usize> MaskList<N> {
         total_windows(self.n)
     }
 
-    /// Bytes of point storage actually kept in memory.
+    /// Bytes of point storage actually kept in memory (masks + premask).
     pub const fn stored_bytes(&self) -> usize {
-        self.points.len() * core::mem::size_of::<(i8, i8)>()
+        self.points.len() * core::mem::size_of::<(i8, i8)>() + self.pre.stored_bytes()
+    }
+
+    /// Premask (coarse window) whose sector contains fine window q.
+    pub const fn premask_of(&self, q: usize) -> usize {
+        self.pre.sector_of(q)
     }
 
     /// Map window q onto (stored mask, reflection?, rotation?).
@@ -269,6 +545,7 @@ impl<const N: usize> MaskList<N> {
     pub fn iter_all(&self, mut f: impl FnMut(i32, i32)) {
         for i in 0..self.num_windows() {
             self.iter_win(i, &mut f);
+            println!("\n")
         }
     }
 
@@ -322,18 +599,27 @@ impl<const N: usize> MaskList<N> {
     }
 }
 
-/// Build a `MaskList` entirely at compile time (N odd, w = strip width).
+/// Build a `MaskList` (with its `PreMask`) entirely at compile time (N odd, w = strip width).
 /// N and w must be const expressions.
 /// Size of the $N \times N$ Sliding window. In Lee 2020 the default size is $11 \times 11$
+///
+/// `mask_list!(n, w)` uses `PRE_THICKNESS` for the premask stroke,
+/// `mask_list!(n, w, t)` sets it explicitly.
 #[macro_export]
 macro_rules! mask_list {
-    ($n:expr, $w:expr) => {{
+    ($n:expr, $w:expr) => {
+        mask_list!($n, $w, PRE_THICKNESS)
+    };
+    ($n:expr, $w:expr, $t:expr) => {{
         const P: usize = total_half_count::<{ $n }>($w);
         const K: usize = stored_masks($n) + 1;
         const PTS: [(i8, i8); P] = build_points::<{ $n }, P>($w);
         const OFFS: [usize; K] = build_offsets::<{ $n }, K>($w);
         const CCK : [[f64; $n];  $n] = cck_matrix::<{$n}>();
-        MaskList::new($n, &PTS, &OFFS, &CCK)
+        const PP: usize = total_pre_count::<{ $n }>($t);
+        const PRE_PTS: [(i8, i8); PP] = build_pre_points::<{ $n }, PP>($t);
+        const PRE: PreMask = PreMask::new($n, &PRE_PTS);
+        MaskList::new($n, &PTS, &OFFS, &CCK, PRE)
     }};
 }
 
@@ -380,7 +666,10 @@ impl<const N: usize> Deref for Window<N> {
 macro_rules! make_window {
     ($n: expr, $w: expr) => {
         Window::new($w, mask_list!($n, $w))
-    }
+    };
+    ($n: expr, $w: expr, $t: expr) => {
+        Window::new($w, mask_list!($n, $w, $t))
+    };
 }
 
 /// Predefined $11\times11$ window
@@ -395,7 +684,7 @@ mod tests {
 
     fn direct<const N: usize>(q: usize, w: f64) -> Vec<(i32, i32)> {
         let t = (q as f64) * PI / (total_windows(N) as f64);
-        let (s, c) = (sin(t), cos(t));
+        let (s, c) = (crate::util::sin(t), crate::util::cos(t));
         let e = (N / 2) as i32;
         let mut v = Vec::new();
         for x in -e..=e {
@@ -436,24 +725,77 @@ mod tests {
         check!(21, 3.0);
     }
 
-    #[test]
-    fn iter_all_provides_each_masked_window_and_its_samples() {
-        let masks = mask_list!(3, 1.0);
-        let arr = ndarray::array![[1.0, 2.0], [3.0, 4.0]];
-        let mut calls = 0;
-        let mut top_left_horizontal = None;
+    // ---- PreMask ------------------------------------------------------
 
-        masks.iter_all(&arr, |q, i, j, samples| {
-            calls += 1;
-            if q == 0 && i == 0 && j == 0 {
-                top_left_horizontal = Some(samples.to_vec());
+    /// Brute force: build the triangle of window q explicitly (no D4 tricks),
+    /// stroke it, and symmetrise by 180°.
+    fn direct_pre<const N: usize>(q: usize, t: f64) -> Vec<(i32, i32)> {
+        let l = N as f64 / 2.0;
+        let verts = match q {
+            0 => [(0.0, 0.0), (l, 0.0), (l, l)],
+            1 => [(0.0, 0.0), (0.0, l), (l, l)],
+            2 => [(0.0, 0.0), (0.0, l), (-l, l)],
+            _ => [(0.0, 0.0), (-l, 0.0), (-l, l)],
+        };
+        let quads = stroke_quads(verts, t);
+        let hit = |x: i32, y: i32| {
+            let (px, py) = (x as f64, y as f64);
+            in_tri(px, py, verts[0], verts[1], verts[2])
+                || (t > 0.0
+                    && quads.iter().any(|qd| {
+                        in_tri(px, py, qd[0], qd[1], qd[2]) || in_tri(px, py, qd[0], qd[2], qd[3])
+                    }))
+        };
+        let e = (N / 2) as i32;
+        let mut v = Vec::new();
+        for x in -e..=e {
+            for y in -e..=e {
+                if hit(x, y) || hit(-x, -y) {
+                    v.push((x, y));
+                }
             }
-        });
+        }
+        v.sort();
+        v
+    }
 
-        assert_eq!(calls, masks.num_windows() * arr.len());
-        assert_eq!(
-            top_left_horizontal,
-            Some(vec![(0, 0, 1.0), (1, 0, 2.0)])
-        );
+    macro_rules! check_pre {
+        ($n:expr, $w:expr, $t:expr) => {{
+            let m = mask_list!($n, $w, $t);
+            for q in 0..PRE_WINDOWS {
+                let mut d = Vec::new();
+                m.pre.iter_win(q, |x, y| d.push((x, y)));
+                d.sort();
+                assert_eq!(d, direct_pre::<{ $n }>(q, $t), "N={} t={} q={}", $n, $t, q);
+                assert_eq!(m.pre.len(q), d.len());
+            }
+        }};
+    }
+
+    #[test]
+    fn premask_matches_brute_force() {
+        check_pre!(11, 3.0, 1.0);
+        check_pre!(11, 3.0, 0.0);
+        check_pre!(9, 3.0, 1.0);
+        check_pre!(21, 3.0, 2.0);
+    }
+
+    #[test]
+    fn premask_sectors_cover_fine_windows() {
+        let m = mask_list!(11, 3.0);
+        let mm = m.num_windows();
+        for q in 0..mm {
+            let s = m.premask_of(q);
+            assert!(m.pre.sector_contains(s, q));
+            // angle of window q lies inside the angular range of its sector
+            let th = q as f64 * PI / mm as f64;
+            assert!(th >= s as f64 * PI / 4.0 - 1e-12 && th <= (s + 1) as f64 * PI / 4.0 + 1e-12);
+        }
+        for s in 0..PRE_WINDOWS {
+            let mut got = Vec::new();
+            m.pre.iter_sector(s, |q| got.push(q));
+            assert_eq!(got.len(), m.pre.sector_len());
+            assert!(got.iter().all(|&q| m.pre.sector_contains(s, q)));
+        }
     }
 }

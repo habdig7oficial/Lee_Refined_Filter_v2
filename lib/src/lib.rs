@@ -6,6 +6,7 @@ use ndarray::{ArrayView2, Array2, ArrayBase, Ix2, Data};
 
 pub mod interferogram;
 pub mod model;
+pub mod util;
 
 // Implements ${e^\psi z}$
 ///
