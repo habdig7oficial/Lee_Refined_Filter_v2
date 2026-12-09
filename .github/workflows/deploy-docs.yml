@@ -30,17 +30,6 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Copy assets to doc root
-        run: |
-          mkdir -p target/doc
-          if [ -d "lib/docs/assets" ]; then
-            cp -r lib/docs/assets/. target/doc/
-            ls -la lib/docs/assets target/doc
-          else
-            echo "lib/docs/assets not found; listing repo root:"
-            ls -la
-          fi
-
       - name: Build documentation
         env: 
           RUSTDOCFLAGS: "--html-in-header lib/docs/header.html"
