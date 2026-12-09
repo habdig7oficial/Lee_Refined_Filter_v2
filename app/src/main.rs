@@ -21,8 +21,12 @@ fn main() {
         println!("q = {q:2} ({} pts): {pts:?}\n", WINDOW11X11.len(q));
     }*/
 
-    let mut windows_res: [usize; WINDOW11X11.dim()] = [0; WINDOW11X11.dim()];
-    //WINDOW11X11.iter_all(|x, y| teste += x);
+    let mut windows_res: [i32; WINDOW11X11.num_windows()] = [0; WINDOW11X11.num_windows()];
+    WINDOW11X11.iter_works(&mut windows_res, |x, y, res| *res += 1);
+
+
+    println!("{:?}", windows_res);
+    println!("{}", windows_res.iter().max().unwrap());
 
     // constant image -> mean must be 1.0
     //let img = vec![1.0; 32 * 32];
