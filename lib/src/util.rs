@@ -32,3 +32,18 @@ pub const fn sin(theta: f64) -> f64 {
 pub const fn cos(theta: f64) -> f64 {
     sin(theta + PI / 2.0)
 }
+
+pub const fn sqrt(val : f64) -> f64 {
+    if val == 0.0 {
+        return 0.0;
+    }
+    let mut x : f64 = val;
+    let mut i = 0;
+
+    while i < 10 {
+        x = 0.5 * (x + val / x);
+        i += 1;
+    }
+    return x;
+}
+

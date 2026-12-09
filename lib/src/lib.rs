@@ -1,4 +1,5 @@
-#![feature(generic_const_exprs)]
+#![allow(incomplete_features)]
+#![feature(generic_const_exprs)] // needs rust nightly features
 
 use num_complex::Complex;
 use num_traits::float::*;
@@ -6,7 +7,7 @@ use ndarray::{ArrayView2, Array2, ArrayBase, Ix2, Data};
 
 pub mod interferogram;
 pub mod model;
-pub mod util;
+mod util;
 
 // Implements ${e^\psi z}$
 ///
@@ -32,22 +33,6 @@ pub fn e_mean_phase<T: Clone + Float, const N : usize>(arr: &[Complex<T>], cols:
         .collect();
     res
 }*/
-
-const fn sqrt(val : f64) -> f64 {
-    if val == 0.0 {
-        return 0.0;
-    }
-    let mut x : f64 = val;
-    let mut i = 0;
-
-    while i < 10 {
-        x = 0.5 * (x + val / x);
-        i += 1;
-    }
-    return x;
-}
-
-
 
 
 pub fn sar_filter<T: Float>(arr: &[Complex<T>], rows: usize, cols: usize) {

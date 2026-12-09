@@ -19,7 +19,7 @@
 //!
 //! Needs Rust 1.82+ (floating point in `const fn`).
 
-use core::f64::consts::{PI, TAU};
+use core::f64::consts::PI;
 use num_traits::Float;
 use ndarray::{ArrayBase, Ix2, Data};
 use std::ops::{Deref};
@@ -114,8 +114,10 @@ pub const fn build_offsets<const N: usize, const K: usize>(w: f64) -> [usize; K]
     out
 }
 
+pub type Point<T> = (T, T);
+
 /// Pass 3: fill the flat, exactly-sized point array (P = total_half_count).
-pub const fn build_points<const N: usize, const P: usize>(w: f64) -> [(i8, i8); P] {
+pub const fn build_points<const N: usize, const P: usize>(w: f64) -> [Point<i8>; P] {
     let e = half_extent::<N>();
     let mut out = [(0i8, 0i8); P];
     let mut k = 0;
@@ -158,7 +160,7 @@ pub const fn cck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
         while j < SIZE {
             let x = (center - i as isize) as f64;
             let y = (center - j as isize) as f64;
-            matrix[i][j] = 1.0 / crate::sqrt(x * x + y * y);
+            matrix[i][j] = 1.0 / crate::util::sqrt(x * x + y * y);
             j += 1;
         }
         i += 1;
@@ -187,8 +189,6 @@ pub const PRE_THICKNESS: f64 = 1.0;
 /// Number of coarse directional windows.
 pub const PRE_WINDOWS: usize = 4;
 
-type Pt = (f64, f64);
-
 const fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 const fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
 const fn fabs(a: f64) -> f64 { if a < 0.0 { -a } else { a } }
@@ -198,7 +198,7 @@ const fn orient(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
 }
 
 /// Point-in-triangle test, accepts either winding (same rule as min.py).
-const fn in_tri(px: f64, py: f64, v0: Pt, v1: Pt, v2: Pt) -> bool {
+const fn in_tri(px: f64, py: f64, v0: Point<f64>, v1: Point<f64>, v2: Point<f64>) -> bool {
     const EPS: f64 = 1e-9;
     let d0 = orient(px, py, v0.0, v0.1, v1.0, v1.1);
     let d1 = orient(px, py, v1.0, v1.1, v2.0, v2.1);
@@ -209,7 +209,7 @@ const fn in_tri(px: f64, py: f64, v0: Pt, v1: Pt, v2: Pt) -> bool {
 }
 
 /// Outward stroke: one mitred quad per triangle edge.
-const fn stroke_quads(v: [Pt; 3], t: f64) -> [[Pt; 4]; 3] {
+const fn stroke_quads(v: [Point<f64>; 3], t: f64) -> [[Point<f64>; 4]; 3] {
     let cx = (v[0].0 + v[1].0 + v[2].0) / 3.0;
     let cy = (v[0].1 + v[1].1 + v[2].1) / 3.0;
 
@@ -220,7 +220,7 @@ const fn stroke_quads(v: [Pt; 3], t: f64) -> [[Pt; 4]; 3] {
         let (ax, ay) = v[i];
         let (bx, by) = v[(i + 1) % 3];
         let (dx, dy) = (bx - ax, by - ay);
-        let len = crate::sqrt(dx * dx + dy * dy);
+        let len = crate::util::sqrt(dx * dx + dy * dy);
         let (tx, ty) = (dx / len, dy / len);
         dirs[i] = (tx, ty);
         let (mx, my) = (0.5 * (ax + bx), 0.5 * (ay + by));
@@ -264,7 +264,7 @@ const fn stroke_quads(v: [Pt; 3], t: f64) -> [[Pt; 4]; 3] {
 }
 
 /// Triangle + stroke membership for the base window (octant 0).
-const fn in_pre_base(x: i32, y: i32, verts: [Pt; 3], quads: [[Pt; 4]; 3], t: f64) -> bool {
+const fn in_pre_base(x: i32, y: i32, verts: [Point<f64>; 3], quads: [[Point<f64>; 4]; 3], t: f64) -> bool {
     let (px, py) = (x as f64, y as f64);
     if in_tri(px, py, verts[0], verts[1], verts[2]) {
         return true;
@@ -283,13 +283,13 @@ const fn in_pre_base(x: i32, y: i32, verts: [Pt; 3], quads: [[Pt; 4]; 3], t: f64
 }
 
 /// Base triangle for window size `n`: legs reach the window border.
-const fn pre_verts(n: usize) -> [Pt; 3] {
+const fn pre_verts(n: usize) -> [Point<f64>; 3] {
     let l = (n as f64) / 2.0;
     [(0.0, 0.0), (l, 0.0), (l, l)]
 }
 
 /// Point-symmetrised membership (wedge ∪ -wedge), so the 180° trick is exact.
-const fn in_pre(x: i32, y: i32, verts: [Pt; 3], quads: [[Pt; 4]; 3], t: f64) -> bool {
+const fn in_pre(x: i32, y: i32, verts: [Point<f64>; 3], quads: [[Point<f64>; 4]; 3], t: f64) -> bool {
     in_pre_base(x, y, verts, quads, t) || in_pre_base(-x, -y, verts, quads, t)
 }
 
@@ -316,7 +316,7 @@ pub const fn total_pre_count<const N: usize>(t: f64) -> usize {
 }
 
 /// Pass 2: fill the exactly-sized premask point array.
-pub const fn build_pre_points<const N: usize, const P: usize>(t: f64) -> [(i8, i8); P] {
+pub const fn build_pre_points<const N: usize, const P: usize>(t: f64) -> [Point<i8>; P] {
     let e = half_extent::<N>();
     let verts = pre_verts(N);
     let quads = stroke_quads(verts, t);
@@ -354,11 +354,11 @@ pub const fn build_pre_points<const N: usize, const P: usize>(t: f64) -> [(i8, i
 #[derive(Clone, Copy)]
 pub struct PreMask {
     n: usize,
-    points: &'static [(i8, i8)],
+    points: &'static [Point<i8>],
 }
 
 impl PreMask {
-    pub const fn new(n: usize, points: &'static [(i8, i8)]) -> Self {
+    pub const fn new(n: usize, points: &'static [Point<i8>]) -> Self {
         Self { n, points }
     }
 
@@ -368,7 +368,7 @@ impl PreMask {
 
     /// Bytes of point storage actually kept in memory.
     pub const fn stored_bytes(&self) -> usize {
-        self.points.len() * core::mem::size_of::<(i8, i8)>()
+        self.points.len() * core::mem::size_of::<Point<i8>>()
     }
 
     /// (reflect, rotate) flags for window q.
@@ -462,7 +462,7 @@ impl PreMask {
 #[derive(Clone, Copy)]
 pub struct MaskList<const N: usize> {
     n: usize,
-    points: &'static [(i8, i8)],
+    points: &'static [Point<i8>],
     offsets: &'static [usize],
     pub cck: &'static [[f64; N]; N],
     /// 4 coarse windows that pick the sector; see `PreMask`.
@@ -479,7 +479,7 @@ struct Resolved {
 impl<const N: usize> MaskList<N> {
     pub const fn new(
         n: usize,
-        points: &'static [(i8, i8)],
+        points: &'static [Point<i8>],
         offsets: &'static [usize],
         cck: &'static [[f64; N]; N],
         pre: PreMask,
@@ -494,7 +494,7 @@ impl<const N: usize> MaskList<N> {
 
     /// Bytes of point storage actually kept in memory (masks + premask).
     pub const fn stored_bytes(&self) -> usize {
-        self.points.len() * core::mem::size_of::<(i8, i8)>() + self.pre.stored_bytes()
+        self.points.len() * core::mem::size_of::<Point<i8>>() + self.pre.stored_bytes()
     }
 
     /// Premask (coarse window) whose sector contains fine window q.
@@ -613,11 +613,11 @@ macro_rules! mask_list {
     ($n:expr, $w:expr, $t:expr) => {{
         const P: usize = total_half_count::<{ $n }>($w);
         const K: usize = stored_masks($n) + 1;
-        const PTS: [(i8, i8); P] = build_points::<{ $n }, P>($w);
+        const PTS: [Point<i8>; P] = build_points::<{ $n }, P>($w);
         const OFFS: [usize; K] = build_offsets::<{ $n }, K>($w);
         const CCK : [[f64; $n];  $n] = cck_matrix::<{$n}>();
         const PP: usize = total_pre_count::<{ $n }>($t);
-        const PRE_PTS: [(i8, i8); PP] = build_pre_points::<{ $n }, PP>($t);
+        const PRE_PTS: [Point<i8>; PP] = build_pre_points::<{ $n }, PP>($t);
         const PRE: PreMask = PreMask::new($n, &PRE_PTS);
         MaskList::new($n, &PTS, &OFFS, &CCK, PRE)
     }};
@@ -675,6 +675,7 @@ macro_rules! make_window {
 /// Predefined $11\times11$ window
 pub const WINDOW11X11: Window<11> = make_window!(11, 3.0);
 /// Predefined $9\times9$ window
+/// #[image1]
 pub const WINDOW9X9: Window<9> = make_window!(9, 3.0);
 
 
