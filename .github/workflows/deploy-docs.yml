@@ -33,9 +33,10 @@ jobs:
       - name: Build documentation
         run: cargo doc --no-deps
 
-      - name: Add root redirect to crate docs
+      - name: Create root index.html redirect
         run: |
-          echo '<meta http-equiv="refresh" content="0; url=lee_filter/index.html">' > target/doc/index.html
+          mkdir -p target/doc
+          printf '<!DOCTYPE html><meta http-equiv="refresh" content="0; url=lee_filter/index.html"><a href="lee_filter/index.html">Docs</a>' > target/doc/index.html
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
