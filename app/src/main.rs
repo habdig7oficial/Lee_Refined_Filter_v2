@@ -1,24 +1,30 @@
-use lib::{*, model::{vieira::{*, window9x9::*}, lee::*}};
+use lib::{*, model::{vieira::*, lee::*}};
 
 
 
 fn main() {
-    let full: usize = (0..window9x9::MASKS.num_windows()).map(|q| window9x9::MASKS.len(q)).sum::<usize>() * 2;
+    let full: usize = (0..WINDOW11X11.num_windows()).map(|q| WINDOW11X11.len(q)).sum::<usize>() * 2;
     println!(
-        "N = {N}, w = {W}: {} windows, stored {} B vs {} B for the full table ({:.1}% saved)",
-        window9x9::MASKS.num_windows(),
-        window9x9::MASKS.stored_bytes(),
+        "N = {}, w = {}: {} windows, stored {} B vs {} B for the full table ({:.1}% saved)",
+        WINDOW11X11.dim(),
+        WINDOW11X11.w(),
+        WINDOW11X11.num_windows(),
+        WINDOW11X11.stored_bytes(),
         full,
-        100.0 * (1.0 - window9x9::MASKS.stored_bytes() as f64 / full as f64)
+        100.0 * (1.0 - WINDOW11X11.stored_bytes() as f64 / full as f64)
     );
 
-    for q in [0, 5, 7, 10, 15] {
+    /*
+    for q in 0..WINDOW11X11.num_windows() {
         let mut pts = Vec::new();
-        window9x9::MASKS.iter_win(q, |x, y| pts.push((x, y)));
-        println!("q = {q:2} ({} pts): {pts:?}\n", window9x9::MASKS.len(q));
-    }
+        WINDOW11X11.iter_win(q, |x, y| pts.push((x, y)));
+        println!("q = {q:2} ({} pts): {pts:?}\n", WINDOW11X11.len(q));
+    }*/
+
+    let mut windows_res: [usize; WINDOW11X11.dim()] = [0; WINDOW11X11.dim()];
+    //WINDOW11X11.iter_all(|x, y| teste += x);
 
     // constant image -> mean must be 1.0
     //let img = vec![1.0; 32 * 32];
-    //println!("mean = {}", window9x9::MASKS.mean_at(3, &img, 32, 32, 16, 16));
+    //println!("mean = {}", WINDOW11X11.mean_at(3, &img, 32, 32, 16, 16));
 }
