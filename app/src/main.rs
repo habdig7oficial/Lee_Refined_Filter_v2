@@ -24,9 +24,11 @@ fn main() {
     let mut windows_res: [i32; WINDOW11X11.num_windows()] = [0; WINDOW11X11.num_windows()];
     WINDOW11X11.iter_works(&mut windows_res, |x, y, res| *res += 1);
 
-
+    //println!("{:?}", WINDOW11X11.iter_all(|x, y| print!("({x}, {y}), ")));
     println!("{:?}", windows_res);
     println!("{}", windows_res.iter().max().unwrap());
+
+    println!("{:?}", WINDOW11X11.pre.iter_all(|x, y| print!("({x}, {y}), ")));
 
     // constant image -> mean must be 1.0
     //let img = vec![1.0; 32 * 32];
