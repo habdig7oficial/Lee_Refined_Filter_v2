@@ -31,7 +31,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build documentation
-        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: "--html-in-header lib/docs/header.html"
+        run: cargo doc -p lib --no-deps
 
       - name: Create root index.html redirect
         run: |
