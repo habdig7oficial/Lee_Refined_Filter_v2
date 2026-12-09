@@ -31,6 +31,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build documentation
+        env: 
+          RUSTDOCFLAGS: "--html-in-header lib/docs/header.html"
         run: cargo doc --no-deps
 
       - name: Add root redirect to crate docs
