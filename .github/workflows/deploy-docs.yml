@@ -36,7 +36,7 @@ jobs:
       - name: Build assets
         env:
           ASSETS_PREFIX: "target/doc"
-        run: cargo doc --no-deps
+        run: cargo run -p docs
 
       - name: Build documentation
         env: 
