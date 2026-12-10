@@ -30,6 +30,14 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Make doc
+        run: mkdir target/doc
+
+      - name: Build assets
+        env:
+          ASSETS_PREFIX: "target/doc"
+        run: cargo doc --no-deps
+
       - name: Build documentation
         env: 
           RUSTDOCFLAGS: "--html-in-header lib/docs/header.html"

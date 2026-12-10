@@ -1,5 +1,6 @@
 use plotters::prelude::*;
 use lib::model::vieira::*;
+use std::{env, path::PathBuf};
 
 /// Renders a composite grid of scatter plots for every window in `WINDOW11X11`.
 ///
@@ -82,12 +83,15 @@ where
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+
+    let path: String = env::var("ASSETS_PREFIX").unwrap_or_else(|_| "./".to_string());
+
     // For an 11x11 window centered around 0, n is typically 5 (spanning -5..=5)
     // 1. Using WINDOW11X11
     plot_windows_with(
         5,
-        4,
-        "./docs/assets/window11x11.png",
+        5,
+        &PathBuf::from(&path).join("window11x11.png").to_string_lossy(),
         || WINDOW11X11.num_windows(),
         |win_idx, push| {
             WINDOW11X11.iter_win(win_idx, |x, y| push(x as i32, y as i32));
@@ -96,8 +100,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     plot_windows_with(
         5,
-        4,
-        "./docs/assets/window_pre11x11.png",
+        5,
+        &PathBuf::from(&path).join("window11x11_pre.png").to_string_lossy(),
         || WINDOW11X11.pre.num_windows(),
         |win_idx, push| {
             WINDOW11X11.pre.iter_win(win_idx, |x, y| push(x as i32, y as i32));
@@ -107,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     plot_windows_with(
         4,
         4,
-        "./docs/assets/window9x9.png",
+        &PathBuf::from(&path).join("window9x9.png").to_string_lossy(),
         || WINDOW9X9.num_windows(),
         |win_idx, push| {
             WINDOW9X9.iter_win(win_idx, |x, y| push(x as i32, y as i32));
@@ -117,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     plot_windows_with(
         4,
         4,
-        "./docs/assets/window9x9_pre.png",
+        &PathBuf::from(&path).join("window9x9_pre.png").to_string_lossy(),
         || WINDOW9X9.pre.num_windows(),
         |win_idx, push| {
             WINDOW9X9.pre.iter_win(win_idx, |x, y| push(x as i32, y as i32));
