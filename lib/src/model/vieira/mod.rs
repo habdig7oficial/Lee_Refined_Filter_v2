@@ -36,7 +36,7 @@ pub const fn total_windows(n: usize) -> usize {
     2 * (n - 1)
 }
 
-/// Number of masks that must actually be stored: q = 0..=(N-1)/2 (θ ∈ [0, π/4]).
+/// Number of masks that must actually be stored: q = 0..=$\frac{(N-1)}{2} (0 \in [0, \frac\pi4])$.
 pub const fn stored_masks(n: usize) -> usize {
     assert!(
         n >= 3 && n % 2 == 1 && n <= 255,
