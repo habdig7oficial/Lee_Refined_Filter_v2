@@ -45,7 +45,7 @@ pub const fn stored_masks(n: usize) -> usize {
     (n - 1) / 2 + 1
 }
 
-/// Window coordinates run over -(N/2)..=(N/2).
+/// Window coordinates run over $-(\fracN2)..=(\fracN2)$.
 const fn half_extent<const N: usize>() -> i32 {
     (N / 2) as i32
 }
