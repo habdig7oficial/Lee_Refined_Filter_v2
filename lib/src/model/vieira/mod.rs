@@ -688,6 +688,8 @@ pub const WINDOW11X11: Window<11> = make_window!(11, 3.0);
 pub const WINDOW9X9: Window<9> = make_window!(9, 3.0);
 
 
+pub const WINDOW7X7: Window<9> = make_window!(7, 3.0);
+
 #[cfg(test)]
 mod tests {
     use super::*;
