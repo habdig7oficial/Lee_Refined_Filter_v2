@@ -2,22 +2,22 @@
 //! Directional strip masks for the refined Lee filter, built at compile time
 //! and stored using $D_4$ symmetry
 //!
-//! $S_1 = {(x, y) \in \mathbb{Z}^2 \; \middle\vert{} \; \vert x \: \sin \, \theta - y \: \cos \, \theta \vert \leq \frac{w}{2}}$
+//! $S_1 =$ { $(x, y) \in \mathbb{Z}^2 \vert x \sin \theta - y \cos \theta \vert$ }
 //!
-//! Symmetries used (N odd, so the window is centred on the origin):
-//!   * 180° rotation (x,y)->(-x,-y): every strip is point-symmetric, so only
+//! Symmetries used ($N$ odd, so the window is centred on the origin):
+//!   * 180° rotation $(x,y)$ $\xrightarrow{}$ $(-x,-y)$: every strip is point-symmetric, so only
 //!     one half-plane of points is stored; the other half is -p. Origin is
 //!     hard-coded.
-//!   * reflection y=x, (x,y)->(y,x): maps θ -> π/2-θ, so only θ in [0, π/4]
-//!     is stored (q = 0..=(N-1)/2).
-//!   * 90° rotation (x,y)->(-y,x): maps θ -> θ+π/2, i.e. q -> q + (N-1).
+//!   * reflection $y = x, (x,y)$ $\xrightarrow{}$ $(y,x)$: maps   $\theta\xrightarrow{}$  $\frac{\pi}{2 - \theta}$, so only $\theta$ in [0, $\frac\pi4$]
+//!     is stored (q = 0..=$\frac{(N-1)}{2}$).
+//!   * 90° rotation (x,y) $\xrightarrow{}$ $(-y,x)$: maps $\theta\xrightarrow{}$ $\theta + \frac\pi2$, i.e. q  $\xrightarrow{}  q + (N-1)$.
 //!
 //! The `PreMask` (4 coarse windows used to find the sector of the fringe
 //! direction before the 20-window refinement) uses the very same compression:
-//! a single stored base window (octant 0..π/4), reflected / rotated into the
+//! a single stored base window (octant 0..$\frac\pi4$), reflected / rotated into the
 //! other three, each one point-symmetrised.
 //!
-//! Needs Rust 1.82+ (floating point in `const fn`).
+//! Needs Rust Nightly (floating point and generics in `const fn`).
 
 use core::f64::consts::PI;
 use num_traits::Float;
@@ -428,7 +428,7 @@ impl PreMask {
         self.windows_per_sector() + 1
     }
 
-    /// Candidate fine window `i` (0..sector_len) of sector `s`; wraps mod m (θ is mod π).
+    /// Candidate fine window `i` (0..sector_len) of sector `s`; wraps mod m ($\theta$ is mod $\pi$).
     pub const fn sector_window(&self, s: usize, i: usize) -> usize {
         assert!(i < self.sector_len(), "candidate index out of range");
         (self.sector_start(s) + i) % total_windows(self.n)
@@ -686,9 +686,6 @@ pub const WINDOW11X11: Window<11> = make_window!(11, 3.0);
 /// # $9 \times 9$ Pre Windows
 /// ![# 9 \times 9$](https://habdig7oficial.github.io/Lee_Refined_Filter_v2/window9x9_pre.png)
 pub const WINDOW9X9: Window<9> = make_window!(9, 3.0);
-
-
-pub const WINDOW7X7: Window<7> = make_window!(7, 3.0);
 
 #[cfg(test)]
 mod tests {
