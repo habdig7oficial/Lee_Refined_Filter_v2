@@ -10,7 +10,7 @@
 //!     hard-coded.
 //!   * reflection $y = x, (x,y)$ $\xrightarrow{}$ $(y,x)$: maps   $\theta\xrightarrow{}$  $\frac{\pi}{2 - \theta}$, so only $\theta$ in [0, $\frac\pi4$]
 //!     is stored (q = 0..=$\frac{(N-1)}{2}$).
-//!   * 90° rotation (x,y) $\xrightarrow{}$ $(-y,x)$: maps $\theta\xrightarrow{}$ $\theta + \frac\pi2$, i.e. q  $\xrightarrow{}  q + (N-1)$.
+//!   * 90° rotation $(x,y) \xrightarrow{} (-y,x)$: maps $\theta\xrightarrow{}$ $\theta + \frac\pi2$, i.e. q  $\xrightarrow{}  q + (N-1)$.
 //!
 //! The `PreMask` (4 coarse windows used to find the sector of the fringe
 //! direction before the 20-window refinement) uses the very same compression:
@@ -62,7 +62,7 @@ const fn in_strip(x: i32, y: i32, s: f64, c: f64, w: f64) -> bool {
     d <= w / 2.0 + 1e-9
 }
 
-/// One half-plane of Z² \ {0}; the other half is the 180° rotation of it.
+/// One half-plane of \mathbb{Z}^2 \ {0}; the other half is the 180° rotation of it.
 const fn is_half(x: i32, y: i32) -> bool {
     x > 0 || (x == 0 && y > 0)
 }
@@ -114,6 +114,7 @@ pub const fn build_offsets<const N: usize, const K: usize>(w: f64) -> [usize; K]
     out
 }
 
+/// alias to $(T, T)$
 pub type Point<T> = (T, T);
 
 /// Pass 3: fill the flat, exactly-sized point array (P = total_half_count).
@@ -293,7 +294,7 @@ const fn in_pre(x: i32, y: i32, verts: [Point<f64>; 3], quads: [[Point<f64>; 4];
     in_pre_base(x, y, verts, quads, t) || in_pre_base(-x, -y, verts, quads, t)
 }
 
-/// Pass 1: number of stored premask points (half-plane, origin excluded, clipped to N×N).
+/// Pass 1: number of stored premask points (half-plane, origin excluded, clipped to $N \times N$).
 pub const fn total_pre_count<const N: usize>(t: f64) -> usize {
     assert!(t >= 0.0, "premask thickness must be >= 0");
     let _ = stored_masks(N); // validates N
