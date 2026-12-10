@@ -31,7 +31,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Make doc
-        run: mkdir target/doc
+        run: mkdir --parent target/doc
 
       - name: Build assets
         env:
