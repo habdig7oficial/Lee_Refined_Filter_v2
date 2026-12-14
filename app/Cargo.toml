@@ -6,4 +6,13 @@ edition = "2024"
 [dependencies]
 hdf5-pure = "0.47.0"
 opencv = "0.101.1"
-lib = { path = "../lib" }
+lib = { path = "../lib", features = ["gpu"] }
+num-complex = "0.4.6"
+ndarray = "0.17.2"
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "narrow_down"
+harness = false

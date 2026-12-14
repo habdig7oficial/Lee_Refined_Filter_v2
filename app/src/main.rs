@@ -1,8 +1,37 @@
 use lib::{*, model::{vieira::*, lee::*}};
+use lib::parallel::{Device, narrow_down_burn};
+use ndarray::Array2;
+use num_complex::Complex64;
+use std::time::{Duration, Instant};
+
+/// Best of `reps` runs of `f` (after one warm-up run).
+fn best_of<R>(reps: usize, mut f: impl FnMut() -> R) -> Duration {
+    std::hint::black_box(f());
+    (0..reps).map(|_| { let t = Instant::now(); std::hint::black_box(f()); t.elapsed() }).min().unwrap()
+}
+
+/// Quick comparison of `narrow_down` single thread / CPU (rayon) / GPU (Burn, wgpu)
+/// on an $S \times S$ fringe image. For statistically sound numbers use `cargo bench -p app`.
+fn quick_bench() {
+    let pre = &WINDOW11X11.pre;
+    let gpu = Device::wgpu(Default::default());
+    println!("narrow_down 11x11 (best of 3, GPU includes upload + readback)");
+    println!("{:>6} | {:>13} | {:>13} | {:>13}", "size", "single_thread", "cpu", "gpu");
+    for size in [256usize, 1024, 2048] {
+        let z = Array2::from_shape_fn((size, size), |(y, x)| Complex64::from_polar(1.0, 0.8 * x as f64 - 0.3 * y as f64));
+        let t1 = best_of(3, || pre.narrow_down_all(&z));
+        let tc = best_of(3, || pre.narrow_down_par(&z, DEFAULT_BLOCK));
+        let tg = best_of(3, || narrow_down_burn(pre, &z, &gpu));
+        println!("{size:>6} | {:>13.3?} | {:>13.3?} | {:>13.3?}", t1, tc, tg);
+    }
+    println!();
+}
 
 
 
 fn main() {
+    quick_bench();
+
     let full: usize = (0..WINDOW11X11.num_windows()).map(|q| WINDOW11X11.len(q)).sum::<usize>() * 2;
     println!(
         "N = {}, w = {}: {} windows, stored {} B vs {} B for the full table ({:.1}% saved)",
