@@ -52,5 +52,5 @@ import numpy as np
 padded_img = np.pad(np.array(data["img"]), pad_width=int(11/2), mode="symmetric")
 padded_coherence = np.pad(np.array(data["coherence"]), pad_width=int(11/2), mode="symmetric")
 
-filter.sar_filter(padded_img)
+filter.sar_filter(padded_img, size=11, device="single")
 

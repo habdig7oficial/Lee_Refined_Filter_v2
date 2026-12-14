@@ -14,8 +14,10 @@ num-complex = "0.4.6"
 lib = { path = "../../lib" }
 
 [features]
-default = []
+default = ["gpu"]
 ## Enables `parallel=True` in `gen_phase` / `e_pow_phase` (Burn, CPU).
 burn = ["lib/burn"]
 ## Same, preferring the GPU (wgpu: Metal / Vulkan / DX12).
 gpu = ["burn", "lib/gpu"]
+## Debug only: progress report of `sar_filter` on stderr.
+progress = ["lib/progress"]

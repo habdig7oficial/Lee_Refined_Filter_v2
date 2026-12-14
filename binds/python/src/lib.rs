@@ -5,7 +5,9 @@ mod filter {
     use numpy::{PyReadonlyArray2, PyArray2, IntoPyArray, PyArrayMethods, PyUntypedArrayMethods};
     use num_complex::{Complex32, Complex64, Complex};
     use numpy::ndarray::Array2;
-    use lib::{mask_list, model::vieira::{*, geometry::*}};
+    use lib::{mask_list, Cancelled, model::vieira::{*, geometry::*}};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     /// Strip width $w$ used by every precomputed mask (Lee et al., 2020 default).
     const STRIP_WIDTH: f64 = 3.0;
@@ -29,7 +31,12 @@ mod filter {
         fn cck(&self) -> Vec<f64>;
         fn stored_bytes(&self) -> usize;
         /// [`lib::sar_filter`] with this mask set as the window.
-        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize) -> Array2<Narrowed>;
+        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled>;
+        /// [`lib::sar_filter_par`] with this mask set as the window.
+        fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled>;
+        /// [`lib::sar_filter_burn`] with this mask set as the window.
+        #[cfg(feature = "burn")]
+        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled>;
     }
 
     impl<const N: usize, const PP: usize> DynMask for MaskList<N, PP> {
@@ -68,8 +75,15 @@ mod filter {
                 .collect()
         }
         fn stored_bytes(&self) -> usize { MaskList::stored_bytes(self) }
-        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize) -> Array2<Narrowed> {
-            lib::sar_filter(self, arr, rows, cols)
+        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled> {
+            lib::sar_filter_cancellable(self, arr, rows, cols, cancel)
+        }
+        fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled> {
+            lib::sar_filter_par_cancellable(self, arr, rows, cols, block, cancel)
+        }
+        #[cfg(feature = "burn")]
+        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled> {
+            lib::sar_filter_burn_cancellable(self, arr, rows, cols, dev, cancel)
         }
     }
 
@@ -82,6 +96,100 @@ mod filter {
     #[cfg(not(feature = "burn"))]
     fn no_burn<T>() -> PyResult<T> {
         Err(PyValueError::new_err("parallel=True needs the module built with `--features burn` (or `gpu`)"))
+    }
+
+    /// Execution targets of `sar_filter`, in fallback order:
+    /// $\text{gpu} \to \text{cpu} \to \text{single}$.
+    const DEVICES: [&str; 3] = ["gpu", "cpu", "single"];
+
+    /// The GPU, probed once with a tiny `narrow_down_burn`; `None` if the module was built
+    /// without `gpu` or no adapter works.
+    #[cfg(feature = "gpu")]
+    fn gpu_device() -> Option<&'static lib::parallel::Device> {
+        static GPU: std::sync::OnceLock<Option<lib::parallel::Device>> = std::sync::OnceLock::new();
+        GPU.get_or_init(|| {
+            std::panic::catch_unwind(|| {
+                let d = lib::parallel::Device::wgpu(Default::default());
+                let z = numpy::ndarray::Array2::from_elem((11, 11), Complex64::new(1.0, 0.0));
+                static M: MaskList<11, { total_pre_count::<11>(PRE_THICKNESS) }> = mask_list!(11, STRIP_WIDTH);
+                lib::parallel::narrow_down_burn(&M.pre, &z, &d);
+                d
+            })
+            .ok()
+        })
+        .as_ref()
+    }
+    #[cfg(not(feature = "gpu"))]
+    fn gpu_device() -> Option<&'static ()> { None }
+
+    /// Outcome of [`run_with_fallback`].
+    enum Run {
+        /// Result and the device that produced it.
+        Done(Array2<Narrowed>, &'static str),
+        /// The cancel flag was set (Ctrl-C).
+        Cancelled,
+        /// Every device failed.
+        Failed,
+    }
+
+    /// Runs `sar_filter` on `device`, falling back along [`DEVICES`] on failure; stops at once
+    /// when `cancel` is set. Returns the outcome and the reasons of each fallback.
+    fn run_with_fallback(
+        m: &'static dyn DynMask,
+        data: &[Complex32],
+        rows: usize,
+        cols: usize,
+        block: (usize, usize),
+        device: &str,
+        cancel: &AtomicBool,
+    ) -> (Run, Vec<String>) {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let start = DEVICES.iter().position(|d| *d == device).unwrap_or(0);
+        let mut why = Vec::new();
+        for &dev in &DEVICES[start..] {
+            let r = match dev {
+                "gpu" => match gpu_device() {
+                    #[cfg(feature = "gpu")]
+                    Some(g) => catch_unwind(AssertUnwindSafe(|| m.sar_filter_burn(data, rows, cols, g, cancel))).ok(),
+                    #[cfg(not(feature = "gpu"))]
+                    Some(_) => None,
+                    None => { why.push("gpu unavailable (module built without `gpu`, or no working adapter)".into()); continue; }
+                },
+                "cpu" => catch_unwind(AssertUnwindSafe(|| m.sar_filter_par(data, rows, cols, block, cancel))).ok(),
+                _ => catch_unwind(AssertUnwindSafe(|| m.sar_filter(data, rows, cols, cancel))).ok(),
+            };
+            match r {
+                Some(Ok(r)) => return (Run::Done(r, dev), why),
+                Some(Err(Cancelled)) => return (Run::Cancelled, why),
+                None => why.push(format!("{dev} failed (panicked)")),
+            }
+        }
+        (Run::Failed, why)
+    }
+
+    /// Runs `job` on a worker thread while this thread, without the GIL most of the time,
+    /// polls Python's signal handlers every 20 ms. On Ctrl-C (`KeyboardInterrupt`, or any
+    /// exception a signal handler raises) `cancel` is set, the worker is joined (it stops at its
+    /// next check) and the exception is returned.
+    fn interruptible<R: Send>(py: Python<'_>, cancel: &AtomicBool, job: impl FnOnce() -> R + Send) -> PyResult<R> {
+        std::thread::scope(|sc| {
+            let h = sc.spawn(job);
+            let mut interrupted = None;
+            while !h.is_finished() {
+                py.detach(|| std::thread::sleep(Duration::from_millis(20)));
+                if let Err(e) = py.check_signals() {
+                    cancel.store(true, Ordering::Relaxed);
+                    interrupted = Some(e);
+                    break;
+                }
+            }
+            let r = py.detach(|| h.join());
+            match (interrupted, r) {
+                (Some(e), _) => Err(e),
+                (None, Ok(r)) => Ok(r),
+                (None, Err(p)) => std::panic::resume_unwind(p),
+            }
+        })
     }
 
     /// Splits [`Narrowed`] results into `(sector, window, magnitude)` NumPy arrays.
@@ -226,9 +334,33 @@ mod filter {
         fn stored_bytes(&self) -> usize { self.inner.stored_bytes() }
 
         /// [`sar_filter`] with this window; see the module function.
-        fn sar_filter<'py>(&self, py: Python<'py>, z: PyReadonlyArray2<Complex32>) -> PyResult<NarrowedArrays<'py>> {
+        #[pyo3(signature = (z, device = "gpu", block = lib::DEFAULT_BLOCK))]
+        fn sar_filter<'py>(
+            &self,
+            py: Python<'py>,
+            z: PyReadonlyArray2<Complex32>,
+            device: &str,
+            block: (usize, usize),
+        ) -> PyResult<NarrowedArrays<'py>> {
+            if !DEVICES.contains(&device) {
+                return Err(PyValueError::new_err(format!("device must be one of {DEVICES:?}, got {device:?}")));
+            }
             let (rows, cols) = { let s = z.shape(); (s[0], s[1]) };
-            Ok(narrowed_to_py(py, self.inner.sar_filter(contiguous(&z)?, rows, cols)))
+            let data = contiguous(&z)?;
+            let inner = self.inner;
+            // Runs on a worker thread without the GIL; Ctrl-C cancels it.
+            let cancel = AtomicBool::new(false);
+            let (r, why) = interruptible(py, &cancel, || run_with_fallback(inner, data, rows, cols, block, device, &cancel))?;
+            if let Run::Done(_, used) = &r && *used != device {
+                let msg = std::ffi::CString::new(format!("sar_filter: {}; fell back to {used:?}", why.join("; "))).unwrap();
+                PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), &msg, 1)?;
+            }
+            match r {
+                Run::Done(r, _) => Ok(narrowed_to_py(py, r)),
+                // Only reachable if the flag was set without a pending signal exception.
+                Run::Cancelled => Err(pyo3::exceptions::PyKeyboardInterrupt::new_err("sar_filter cancelled")),
+                Run::Failed => Err(pyo3::exceptions::PyRuntimeError::new_err(format!("sar_filter failed: {}", why.join("; ")))),
+            }
         }
 
         fn __repr__(&self) -> String {
@@ -305,10 +437,31 @@ mod filter {
     /// `[r, c]` belongs to pixel $(j, i) = (r + e, c + e)$ (empty if the image is smaller than
     /// the window). Pad the input by $e$ (e.g. `numpy.pad(z, e, mode="symmetric")`) to get one
     /// result per original pixel.
+    ///
+    /// `device` selects where it runs, falling back in the order
+    /// $\text{gpu} \to \text{cpu} \to \text{single}$ (with a `RuntimeWarning`) if it fails:
+    ///
+    /// * `"gpu"` (default): Burn `conv2d` on wgpu, $f_{32}$; magnitudes within $\approx 10^{-5}$
+    ///   of the CPU versions, sectors may differ only on numerical ties.
+    /// * `"cpu"`: all cores (rayon) in tiles of `block` $= (b_h, b_w)$ centres, $f_{64}$,
+    ///   bit-identical to `"single"`.
+    /// * `"single"`: one thread, $f_{64}$.
     #[pyfunction]
-    #[pyo3(signature = (ptr, size = 11))]
-    fn sar_filter<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>, size: usize) -> PyResult<NarrowedArrays<'py>> {
-        PyMaskList::new(size)?.sar_filter(py, ptr)
+    #[pyo3(signature = (ptr, size = 11, device = "gpu", block = lib::DEFAULT_BLOCK))]
+    fn sar_filter<'py>(
+        py: Python<'py>,
+        ptr: PyReadonlyArray2<Complex32>,
+        size: usize,
+        device: &str,
+        block: (usize, usize),
+    ) -> PyResult<NarrowedArrays<'py>> {
+        PyMaskList::new(size)?.sar_filter(py, ptr, device, block)
+    }
+
+    /// Devices `sar_filter` can use right now, in fallback order.
+    #[pyfunction]
+    fn available_devices() -> Vec<&'static str> {
+        DEVICES.into_iter().filter(|d| *d != "gpu" || gpu_device().is_some()).collect()
     }
 }
 

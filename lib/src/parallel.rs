@@ -30,9 +30,11 @@
 //! approximations: expect an absolute error of order $10^{-6}$ against the sequential
 //! version for $f_{32}$, not bit-exact results.
 
-use burn::tensor::{DType, Element, Tensor, TensorData};
+use burn::tensor::{module::conv2d, ops::ConvOptions, DType, Element, Int, Tensor, TensorData};
 use ndarray::{Array2, ArrayBase, Data, Ix2};
-use num_complex::Complex;
+use num_complex::{Complex, Complex64};
+
+use crate::model::vieira::{Narrowed, PreMask, PRE_WINDOWS};
 use num_traits::float::Float;
 
 pub use burn::tensor::Device;
@@ -110,6 +112,69 @@ where
 
     let z: Vec<Complex<T>> = cs.chunks_exact(2).map(|c| Complex::new(c[0], c[1])).collect();
     Array2::from_shape_vec((rows, cols), z).unwrap()
+}
+
+/// [`PreMask::narrow_down_all`] on `device` (GPU with feature `gpu`), computed in $f_{32}$.
+///
+/// At an interior centre every sample is inside the image, so each premask mean is a 2-D
+/// cross-correlation with the 0/1 kernel $K_s$ of sector $s$:
+///
+/// $$\langle e^{j\psi} \rangle_s(j, i) = \frac{1}{\vert K_s \vert}
+///   \sum_{\Delta y, \Delta x} K_s(\Delta y + e, \Delta x + e)\, e^{j\psi(j + \Delta y,\ i + \Delta x)}$$
+///
+/// evaluated as a single `conv2d` of the batch $(\Re, \Im)$ against the 4 kernels
+/// ($[2, 1, R, C] \star [4, 1, N, N] \to [2, 4, R - 2e, C - 2e]$), followed by
+/// $\vert \cdot \vert^2 = \Re^2 + \Im^2$ and an `argmax` over the sectors.
+///
+/// Results agree with the $f_{64}$ CPU versions up to $f_{32}$ rounding: magnitudes to
+/// $\approx 10^{-6}$, and the sector may differ only where two sectors are (numerically) tied.
+pub fn narrow_down_burn<const N: usize, const PP: usize, S>(
+    pre: &PreMask<N, PP>,
+    z: &ArrayBase<S, Ix2>,
+    device: &Device,
+) -> Array2<Narrowed>
+where
+    S: Data<Elem = Complex64>,
+{
+    let (rows, cols) = z.dim();
+    let (out_r, out_c) = PreMask::<N, PP>::interior(rows, cols);
+    if out_r * out_c == 0 {
+        return Array2::default((out_r, out_c));
+    }
+    let e = (N / 2) as i32;
+
+    // $K_s$, accumulated so a repeated offset would count twice, as in the sequential sum.
+    let mut k = vec![0f32; PRE_WINDOWS * N * N];
+    for q in 0..PRE_WINDOWS {
+        pre.iter_win(q, |dx, dy| k[(q * N + (dy + e) as usize) * N + (dx + e) as usize] += 1.0);
+    }
+    let n = pre.len(0) as f32; // $\vert K_s \vert$, equal for all sectors
+
+    let f = |v: Vec<f32>, shape: [usize; 4]| Tensor::<4>::from_data(TensorData::new(v, shape), (device, DType::F32));
+    let mut x: Vec<f32> = z.iter().map(|v| v.re as f32).collect();
+    x.extend(z.iter().map(|v| v.im as f32));
+    let x = f(x, [2, 1, rows, cols]);
+    let w = f(k, [PRE_WINDOWS, 1, N, N]);
+
+    // $[2, 4, R', C']$ sums -> $\vert \text{mean} \vert^2$ as $[4, R', C']$.
+    let sums = conv2d(x, w, None, ConvOptions::new([1, 1], [0, 0], [1, 1], 1)) / n;
+    let m2 = sums.powi_scalar(2).sum_dim(0).reshape([PRE_WINDOWS, out_r, out_c]);
+
+    let sector: Tensor<3, Int> = m2.clone().argmax(0);
+    let best = m2.max_dim(0).sqrt();
+
+    let sector = sector.into_data().convert::<i64>().try_into_vec::<i64>().expect("sector readback");
+    let mag = best.into_data().try_into_vec::<f32>().expect("magnitude readback");
+
+    let out: Vec<Narrowed> = sector
+        .into_iter()
+        .zip(mag)
+        .map(|(s, m)| {
+            let s = s as usize;
+            Narrowed { sector: s, window: pre.sector_center_window(s), magnitude: m as f64 }
+        })
+        .collect();
+    Array2::from_shape_vec((out_r, out_c), out).unwrap()
 }
 
 #[cfg(test)]
@@ -231,6 +296,33 @@ mod tests {
         gen_phase(&image::<f32>(2, 2), 3, 3, &Device::flex());
     }
 
+    /// `narrow_down_burn` vs the sequential `narrow_down_all`: magnitudes within $f_{32}$
+    /// rounding, sectors equal except on numerical ties.
+    fn check_narrow_down(device: &Device) {
+        use crate::model::vieira::WINDOW11X11;
+        let pre = &WINDOW11X11.pre;
+        for (rows, cols) in [(11, 11), (40, 57), (5, 30)] {
+            let mut seed = 3;
+            let z = Array2::from_shape_fn((rows, cols), |(y, x)| {
+                let (x, y) = (x as f64, y as f64);
+                Complex64::from_polar(1.0, 0.8 * x - 0.3 * y + 0.4 * lcg(&mut seed))
+            });
+            let seq = pre.narrow_down_all(&z);
+            let gpu = narrow_down_burn(pre, &z, device);
+            assert_eq!(seq.dim(), gpu.dim());
+            let mut differ = 0;
+            for ((idx, a), b) in seq.indexed_iter().zip(gpu.iter()) {
+                assert!((a.magnitude - b.magnitude).abs() < 1e-5, "{idx:?}: {a:?} vs {b:?}");
+                if a.sector != b.sector { differ += 1; }
+                else { assert_eq!(a.window, b.window); }
+            }
+            assert!(differ * 100 <= seq.len(), "{differ} sector mismatches of {}", seq.len());
+        }
+    }
+
+    #[test]
+    fn narrow_down_burn_cpu() { check_narrow_down(&Device::flex()); }
+
     #[cfg(feature = "gpu")]
     mod gpu {
         use super::*;
@@ -243,5 +335,8 @@ mod tests {
 
         #[test]
         fn e_pow_phase_gpu_f32() { check_e_pow_phase::<f32>(&gpu(), 1e-5); }
+
+        #[test]
+        fn narrow_down_burn_gpu() { check_narrow_down(&gpu()); }
     }
 }

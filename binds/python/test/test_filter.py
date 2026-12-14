@@ -64,6 +64,53 @@ def test_sar_filter_small_and_invalid():
         filter.sar_filter(image(20, 20)[:, ::2])  # not C-contiguous
 
 
+@pytest.mark.parametrize("size", [9, 11])
+@pytest.mark.parametrize("block", [(1, 1), (5, 7), (32, 64), (1000, 1000)])
+def test_sar_filter_cpu_matches_single(size, block):
+    z = image(57, 83, seed=size)
+    seq = filter.sar_filter(z, size=size, device="single")
+    par = filter.sar_filter(z, size=size, device="cpu", block=block)
+    for a, b in zip(seq, par):
+        np.testing.assert_array_equal(a, b)  # bit-identical
+    for a, b in zip(seq, filter.MaskList(size).sar_filter(z, device="cpu")):
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.skipif("gpu" not in filter.available_devices(), reason="no GPU")
+@pytest.mark.parametrize("size", [9, 11])
+def test_sar_filter_gpu_default_matches_single(size):
+    # smooth fringes + noise: no exact ties between sectors
+    y, x = np.mgrid[0:60, 0:70]
+    rng = np.random.default_rng(size)
+    z = np.exp(1j * (0.8 * x - 0.3 * y + 0.4 * rng.standard_normal(x.shape))).astype(np.complex64)
+    s1, w1, m1 = filter.sar_filter(z, size=size, device="single")
+    sg, wg, mg = filter.sar_filter(z, size=size)  # default: gpu
+    np.testing.assert_allclose(mg, m1, atol=1e-5)
+    same = sg == s1
+    assert same.mean() >= 0.99
+    np.testing.assert_array_equal(wg[same], w1[same])
+
+
+def test_sar_filter_devices():
+    assert filter.available_devices()[-2:] == ["cpu", "single"]
+    with pytest.raises(ValueError):
+        filter.sar_filter(image(20, 20), device="tpu")
+
+
+@pytest.mark.parametrize("device", ["single", "cpu"])
+def test_sar_filter_ctrl_c(device):
+    """SIGINT while Rust runs raises KeyboardInterrupt promptly instead of waiting."""
+    import os, signal, threading, time
+    z = image(3000, 3000)
+    threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+    t = time.perf_counter()
+    with pytest.raises(KeyboardInterrupt):
+        filter.sar_filter(z, device=device)
+    assert time.perf_counter() - t < 2.0
+    # still usable afterwards
+    assert filter.sar_filter(image(20, 20), device=device)[0].shape == (10, 10)
+
+
 @pytest.mark.skipif(not has_parallel(), reason="built without the `burn` feature")
 def test_parallel_matches_sequential():
     z = image(64, 48)

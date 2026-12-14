@@ -6,11 +6,26 @@ use num_traits::float::*;
 use ndarray::{Array2, ArrayBase, Ix2, Data};
 
 use model::vieira::{MaskList, Narrowed};
+use std::sync::atomic::AtomicBool;
+
+/// A computation was stopped because its cancel flag was set (e.g. Ctrl-C from Python).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 pub mod interferogram;
 pub mod model;
 #[cfg(feature = "burn")]
 pub mod parallel;
+#[cfg(feature = "progress")]
+pub mod progress;
 mod util;
 
 // Implements ${e^\psi z}$
@@ -20,6 +35,26 @@ mod util;
 /// Sequential; see `parallel::e_pow_phase` (feature `burn`) for the Burn version.
 pub fn e_pow_phase<T: Float, S>(arr: &ArrayBase<S, Ix2>) -> Array2<Complex<T>> where S: Data<Elem = T> {
     arr.mapv(|x| Complex::new(x.cos(), x.sin()))
+}
+
+/// $e^{j\psi}$ with $\psi = \arg z$, computed in `T` (as [`interferogram::gen_phase`] then
+/// [`e_pow_phase`]) and widened to $\mathbb{C}_{64}$, the input of
+/// [`PreMask::narrow_down`](model::vieira::PreMask::narrow_down).
+#[inline]
+fn phasor<T: Float>(z: &Complex<T>) -> Complex64 {
+    let psi = z.arg();
+    Complex64::new(psi.cos().to_f64().unwrap(), psi.sin().to_f64().unwrap())
+}
+
+/// Debug header (feature `progress`): window data and image size.
+#[cfg(feature = "progress")]
+fn report_header<const N: usize, const PP: usize>(window: &MaskList<N, PP>, rows: usize, cols: usize, kind: &str) {
+    let (out_r, out_c) = model::vieira::PreMask::<N, PP>::interior(rows, cols);
+    eprintln!(
+        "[sar_filter {kind}] window N = {N} (e = {}), {} premask windows of {} samples, {} fine windows",
+        N / 2, window.pre.num_windows(), window.pre.len(0), window.num_windows()
+    );
+    eprintln!("[sar_filter {kind}] image {rows} x {cols} -> {out_r} x {out_c} centres ({} pixels)", out_r * out_c);
 }
 
 /// Coarse (premask) direction selection of the refined Lee filter over the whole image.
@@ -37,30 +72,118 @@ pub fn e_pow_phase<T: Float, S>(arr: &ArrayBase<S, Ix2>) -> Array2<Complex<T>> w
 ///
 /// Returns an array of shape $(\text{rows} - 2e,\ \text{cols} - 2e)$ (empty when the image is
 /// smaller than the window), whose element $[r, c]$ belongs to pixel $(j, i) = (r + e,\ c + e)$.
+///
+/// Sequential; [`sar_filter_par`] gives the same result in parallel.
 pub fn sar_filter<T: Float, const N: usize, const PP: usize>(
     window: &MaskList<N, PP>,
     arr: &[Complex<T>],
     rows: usize,
     cols: usize,
 ) -> Array2<Narrowed> {
+    sar_filter_cancellable(window, arr, rows, cols, &AtomicBool::new(false)).unwrap()
+}
+
+/// [`sar_filter`] that stops with [`Cancelled`] once `cancel` is set.
+pub fn sar_filter_cancellable<T: Float, const N: usize, const PP: usize>(
+    window: &MaskList<N, PP>,
+    arr: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+    cancel: &AtomicBool,
+) -> Result<Array2<Narrowed>, Cancelled> {
+    #[cfg(feature = "progress")]
+    let t0 = { report_header(window, rows, cols, "sequential"); std::time::Instant::now() };
+
     let phase = crate::interferogram::gen_phase(arr, rows, cols);
-    let e_pow_ph = e_pow_phase(&phase);
+    let z = e_pow_phase(&phase).mapv(|v| Complex64::new(v.re.to_f64().unwrap(), v.im.to_f64().unwrap()));
+    let out = window.pre.narrow_down_all_cancellable(&z, cancel)?;
 
-    // $e = \lfloor N/2 \rfloor$; saturating so images smaller than the window yield an empty result.
-    let e = N / 2;
-    let (out_rows, out_cols) = (rows.saturating_sub(2 * e), cols.saturating_sub(2 * e));
+    #[cfg(feature = "progress")]
+    eprintln!("[sar_filter sequential] total time {:.3?}", t0.elapsed());
+    Ok(out)
+}
 
-    Array2::from_shape_fn((out_rows, out_cols), |(r, c)| {
-        // Centre $(i, j)$ = (column, row) in image coordinates.
-        let (i, j) = (c + e, r + e);
-        window.pre.narrow_down_with(|dx, dy| {
-            // $\vert \Delta x \vert, \vert \Delta y \vert \le e$, so this is always inside the image.
-            let px = i.checked_add_signed(dx as isize)?;
-            let py = j.checked_add_signed(dy as isize)?;
-            let v = e_pow_ph.get((py, px))?;
-            Some(Complex64::new(v.re.to_f64()?, v.im.to_f64()?))
-        })
-    })
+/// Default tile $b_h \times b_w$ of [`sar_filter_par`]: $32 \times 64$ centres, an input patch
+/// of $\approx 50$ KiB for $N = 11$.
+pub const DEFAULT_BLOCK: (usize, usize) = (32, 64);
+
+/// Parallel [`sar_filter`] (rayon), bit-identical results.
+///
+/// $e^{j\psi}$ is computed in parallel per pixel, then
+/// [`PreMask::narrow_down_par`](model::vieira::PreMask::narrow_down_par) processes tiles of
+/// `block` $= (b_h, b_w)$ centres (see [`DEFAULT_BLOCK`]) on the rayon pool.
+pub fn sar_filter_par<T: Float + Send + Sync, const N: usize, const PP: usize>(
+    window: &MaskList<N, PP>,
+    arr: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+    block: (usize, usize),
+) -> Array2<Narrowed> {
+    sar_filter_par_cancellable(window, arr, rows, cols, block, &AtomicBool::new(false)).unwrap()
+}
+
+/// [`sar_filter_par`] that stops with [`Cancelled`] once `cancel` is set.
+pub fn sar_filter_par_cancellable<T: Float + Send + Sync, const N: usize, const PP: usize>(
+    window: &MaskList<N, PP>,
+    arr: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+    block: (usize, usize),
+    cancel: &AtomicBool,
+) -> Result<Array2<Narrowed>, Cancelled> {
+    use rayon::prelude::*;
+    #[cfg(feature = "progress")]
+    let t0 = { report_header(window, rows, cols, "parallel"); std::time::Instant::now() };
+
+    let z: Vec<Complex64> = arr.par_iter().map(phasor).collect();
+    let z = Array2::from_shape_vec((rows, cols), z).expect("Array dimensions do not match input lenght");
+    let out = window.pre.narrow_down_par_cancellable(&z, block, cancel)?;
+
+    #[cfg(feature = "progress")]
+    eprintln!("[sar_filter parallel] total time {:.3?}", t0.elapsed());
+    Ok(out)
+}
+
+/// [`sar_filter`] on a Burn `device` (GPU with feature `gpu`) via
+/// [`parallel::narrow_down_burn`]: $e^{j\psi}$ on the CPU (rayon), then the 4 premask means as
+/// one `conv2d` in $f_{32}$. Same output layout; see `narrow_down_burn` for the precision.
+#[cfg(feature = "burn")]
+pub fn sar_filter_burn<T: Float + Send + Sync, const N: usize, const PP: usize>(
+    window: &MaskList<N, PP>,
+    arr: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+    device: &parallel::Device,
+) -> Array2<Narrowed> {
+    sar_filter_burn_cancellable(window, arr, rows, cols, device, &AtomicBool::new(false)).unwrap()
+}
+
+/// [`sar_filter_burn`] that stops with [`Cancelled`] once `cancel` is set. The GPU kernel
+/// itself cannot be interrupted, so the flag is checked before and after it.
+#[cfg(feature = "burn")]
+pub fn sar_filter_burn_cancellable<T: Float + Send + Sync, const N: usize, const PP: usize>(
+    window: &MaskList<N, PP>,
+    arr: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+    device: &parallel::Device,
+    cancel: &AtomicBool,
+) -> Result<Array2<Narrowed>, Cancelled> {
+    use rayon::prelude::*;
+    let check = || if cancel.load(std::sync::atomic::Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) };
+    #[cfg(feature = "progress")]
+    let t0 = { report_header(window, rows, cols, "burn"); std::time::Instant::now() };
+
+    let z: Vec<Complex64> = arr.par_iter().map(phasor).collect();
+    let z = Array2::from_shape_vec((rows, cols), z).expect("Array dimensions do not match input lenght");
+    check()?;
+    let out = parallel::narrow_down_burn(&window.pre, &z, device);
+    check()?;
+
+    #[cfg(feature = "progress")]
+    eprintln!("[sar_filter burn] {device:?}: {}, total time {:.3?}",
+        progress::Stats::of(out.iter()), t0.elapsed());
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -107,6 +230,23 @@ mod tests {
                 if (0..cols as i32).contains(&px) && (0..rows as i32).contains(&py) { cnt += 1; }
             });
             assert_eq!(cnt, w.pre.len(got.sector));
+        }
+    }
+
+    /// `sar_filter_par` equals `sar_filter` bit for bit (f32 and f64 input, several tilings).
+    #[test]
+    fn sar_filter_par_matches_sequential() {
+        for (rows, cols) in [(11, 11), (24, 31), (70, 45), (8, 30)] {
+            let z = fringes(rows, cols);
+            let seq = sar_filter(&WINDOW11X11, &z, rows, cols);
+            for block in [(1, 1), (4, 9), DEFAULT_BLOCK, (500, 500)] {
+                assert_eq!(sar_filter_par(&WINDOW11X11, &z, rows, cols, block), seq);
+            }
+            let z64: Vec<Complex<f64>> = z.iter().map(|v| Complex::new(v.re as f64, v.im as f64)).collect();
+            assert_eq!(
+                sar_filter_par(&WINDOW9X9, &z64, rows, cols, (7, 5)),
+                sar_filter(&WINDOW9X9, &z64, rows, cols)
+            );
         }
     }
 

@@ -7,6 +7,7 @@ edition = "2024"
 num-complex = "0.4.6"
 num-traits = "0.2.19"
 ndarray = "0.17.2"
+rayon = "1.12"
 burn = { version = "0.22.1", optional = true, default-features = false, features = ["std"] }
 
 [features]
@@ -15,6 +16,8 @@ default = []
 burn = ["dep:burn", "burn/flex", "burn/rayon"]
 ## Same, on the GPU through `wgpu` (Metal / Vulkan / DX12). Implies `burn`.
 gpu = ["burn", "burn/wgpu"]
+## Debug only: `sar_filter` prints the window data and the remaining rows / pixels to stderr.
+progress = []
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "lib/src/docs_header.html"]
