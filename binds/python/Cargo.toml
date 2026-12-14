@@ -12,3 +12,10 @@ pyo3 = { version = "0.30.0", features = ["num-complex"]}
 numpy = "0.30.0"
 num-complex = "0.4.6"
 lib = { path = "../../lib" }
+
+[features]
+default = []
+## Enables `parallel=True` in `gen_phase` / `e_pow_phase` (Burn, CPU).
+burn = ["lib/burn"]
+## Same, preferring the GPU (wgpu: Metal / Vulkan / DX12).
+gpu = ["burn", "lib/gpu"]

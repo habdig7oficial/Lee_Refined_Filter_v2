@@ -4,6 +4,7 @@ mod filter {
     use pyo3::exceptions::{PyIndexError, PyValueError};
     use numpy::{PyReadonlyArray2, PyArray2, IntoPyArray, PyArrayMethods, PyUntypedArrayMethods};
     use num_complex::{Complex32, Complex64, Complex};
+    use numpy::ndarray::Array2;
     use lib::{mask_list, model::vieira::{*, geometry::*}};
 
     /// Strip width $w$ used by every precomputed mask (Lee et al., 2020 default).
@@ -27,6 +28,8 @@ mod filter {
         fn mean_at(&self, q: usize, img: &[f64], width: usize, height: usize, i: usize, j: usize) -> f64;
         fn cck(&self) -> Vec<f64>;
         fn stored_bytes(&self) -> usize;
+        /// [`lib::sar_filter`] with this mask set as the window.
+        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize) -> Array2<Narrowed>;
     }
 
     impl<const N: usize, const PP: usize> DynMask for MaskList<N, PP> {
@@ -65,7 +68,32 @@ mod filter {
                 .collect()
         }
         fn stored_bytes(&self) -> usize { MaskList::stored_bytes(self) }
+        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize) -> Array2<Narrowed> {
+            lib::sar_filter(self, arr, rows, cols)
+        }
     }
+
+    /// Contiguous row-major view of a 2-D array, or a Python `ValueError`.
+    fn contiguous<'a, T: numpy::Element>(a: &'a PyReadonlyArray2<'_, T>) -> PyResult<&'a [T]> {
+        a.as_slice().map_err(|_| PyValueError::new_err("array must be C-contiguous (use numpy.ascontiguousarray)"))
+    }
+
+    /// Error raised by `parallel=True` when the module was built without the `burn` feature.
+    #[cfg(not(feature = "burn"))]
+    fn no_burn<T>() -> PyResult<T> {
+        Err(PyValueError::new_err("parallel=True needs the module built with `--features burn` (or `gpu`)"))
+    }
+
+    /// Splits [`Narrowed`] results into `(sector, window, magnitude)` NumPy arrays.
+    fn narrowed_to_py<'py>(py: Python<'py>, r: Array2<Narrowed>) -> NarrowedArrays<'py> {
+        (
+            r.mapv(|n| n.sector).into_pyarray(py),
+            r.mapv(|n| n.window).into_pyarray(py),
+            r.mapv(|n| n.magnitude).into_pyarray(py),
+        )
+    }
+
+    type NarrowedArrays<'py> = (Bound<'py, PyArray2<usize>>, Bound<'py, PyArray2<usize>>, Bound<'py, PyArray2<f64>>);
 
     /// Generates `lookup(n)`: one `static` `MaskList<n, PP>` per supported $N$,
     /// all built at compile time.
@@ -197,6 +225,12 @@ mod filter {
         /// Bytes of point storage kept in memory.
         fn stored_bytes(&self) -> usize { self.inner.stored_bytes() }
 
+        /// [`sar_filter`] with this window; see the module function.
+        fn sar_filter<'py>(&self, py: Python<'py>, z: PyReadonlyArray2<Complex32>) -> PyResult<NarrowedArrays<'py>> {
+            let (rows, cols) = { let s = z.shape(); (s[0], s[1]) };
+            Ok(narrowed_to_py(py, self.inner.sar_filter(contiguous(&z)?, rows, cols)))
+        }
+
         fn __repr__(&self) -> String {
             format!("MaskList(size={}, width={STRIP_WIDTH})", self.inner.size())
         }
@@ -206,28 +240,48 @@ mod filter {
     mod interferogram {
         use super::*;
 
-        /// Rust Complex32 is Python Complex64
+        /// $\psi = \arg z = \operatorname{atan2}(\Im z, \Re z)$ per pixel.
+        ///
+        /// Rust Complex32 is Python Complex64 (`numpy.complex64`).
+        /// `parallel=True` runs it with Burn (GPU when built with `--features gpu`).
         #[pyfunction]
-        fn gen_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>) -> Bound<'py, PyArray2<f32>>{
-            let matrix = ptr.as_array();
+        #[pyo3(signature = (ptr, parallel = false))]
+        fn gen_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>, parallel: bool) -> PyResult<Bound<'py, PyArray2<f32>>> {
+            let (rows, cols) = { let s = ptr.shape(); (s[0], s[1]) };
+            let data = contiguous(&ptr)?;
 
-            let shape = matrix.shape();
-            let (rows, cols) = (shape[0], shape[1]);
+            let res = if parallel {
+                #[cfg(feature = "burn")]
+                { lib::parallel::gen_phase(data, rows, cols, &lib::parallel::default_device()) }
+                #[cfg(not(feature = "burn"))]
+                { return no_burn(); }
+            } else {
+                lib::interferogram::gen_phase(data, rows, cols)
+            };
 
-            let res = lib::interferogram::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), rows, cols);
-
-            res.into_pyarray(py)
-        }  
+            Ok(res.into_pyarray(py))
+        }
     }
 
+    /// $e^{j\psi} = \cos\psi + j\sin\psi$ per pixel.
+    ///
+    /// `parallel=True` runs it with Burn (GPU when built with `--features gpu`).
     #[pyfunction]
-    fn e_pow_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<f32>) -> Bound<'py, PyArray2<Complex<f32>>>{
+    #[pyo3(signature = (ptr, parallel = false))]
+    fn e_pow_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<f32>, parallel: bool) -> PyResult<Bound<'py, PyArray2<Complex<f32>>>> {
         let matrix = ptr.as_array();
 
-        let res = lib::e_pow_phase(&matrix);
+        let res = if parallel {
+            #[cfg(feature = "burn")]
+            { lib::parallel::e_pow_phase(&matrix, &lib::parallel::default_device()) }
+            #[cfg(not(feature = "burn"))]
+            { return no_burn(); }
+        } else {
+            lib::e_pow_phase(&matrix)
+        };
 
-        res.into_pyarray(py)
-    }  
+        Ok(res.into_pyarray(py))
+    }
 
     /*
     #[pyfunction]
@@ -242,16 +296,20 @@ mod filter {
         PyArray2::from_vec2(py, &res).unwrap()
     }*/
 
+    /// Coarse direction selection of the refined Lee filter with an $N \times N$ window
+    /// (`size` $= N$, odd, in `MaskList.supported_sizes()`).
+    ///
+    /// With $e = \lfloor N/2 \rfloor$, only the centres whose whole window lies inside the image
+    /// are visited: column $i \in [e, C - e)$, row $j \in [e, R - e)$. Returns
+    /// `(sector, window, magnitude)`, three arrays of shape $(R - 2e, C - 2e)$ where
+    /// `[r, c]` belongs to pixel $(j, i) = (r + e, c + e)$ (empty if the image is smaller than
+    /// the window). Pad the input by $e$ (e.g. `numpy.pad(z, e, mode="symmetric")`) to get one
+    /// result per original pixel.
     #[pyfunction]
-    fn sar_filter<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>) {
-        let matrix = ptr.as_array();
-
-        let shape = matrix.shape();
-        let (rows, cols) = (shape[0], shape[1]);
-
-        let res = lib::interferogram::gen_phase(ptr.as_slice().expect("Acess to memory is not contigounos"), rows, cols);
-    
-    }  
+    #[pyo3(signature = (ptr, size = 11))]
+    fn sar_filter<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>, size: usize) -> PyResult<NarrowedArrays<'py>> {
+        PyMaskList::new(size)?.sar_filter(py, ptr)
+    }
 }
 
 
