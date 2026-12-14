@@ -25,7 +25,7 @@ pub const fn half_extent<const N: usize>() -> i32 {
     (N / 2) as i32
 }
 
-/// Angle of stored mask `idx`: $idx * \frac\pi{}m$.
+/// Angle of stored mask `idx`: $idx \cdot \frac{\pi}{m}$.
 pub const fn stored_angle(n: usize, idx: usize) -> f64 {
     (idx as f64) * PI / (total_windows(n) as f64)
 }
