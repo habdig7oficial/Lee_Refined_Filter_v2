@@ -20,6 +20,9 @@
 //! [`PreMask`] and the [`cck`](super::cck) table.
 
 use super::{Point, PreMask, cck::cck_len, geometry::*, symmetry::{dispatch, Kind}};
+use core::ops::{AddAssign, Div};
+use ndarray::{ArrayBase, Data, Ix2};
+use num_traits::Zero;
 
 // ---------------------------------------------------------------------------
 // Compile-time passes
@@ -156,6 +159,7 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         pre: PreMask<N, PP>,
     ) -> Self {
         assert!(cck.len() == cck_len(N), "cck table must have 2e^2 + 1 entries");
+        assert!(N >= OMNI_SIZE, "N must be at least the omnidirectional window size (5)");
         Self { points, plans, cck, pre }
     }
 
@@ -176,6 +180,16 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         total_windows(N)
     }
 
+    /// Index of the $5 \times 5$ omnidirectional window $\Omega$ (Lee et al., 2020, Fig. 3):
+    /// $q_\Omega = m$, right after the $m$ directional ones, so $q \in [0, m]$ covers all
+    /// $m + 1$ candidate windows (21 for $N = 11$). [`iter_win`](Self::iter_win),
+    /// [`len`](Self::len), [`sum_at_unchecked`](Self::sum_at_unchecked) and
+    /// [`mean_at`](Self::mean_at) accept it; [`angle`](Self::angle) does not ($\Omega$ has
+    /// no direction).
+    pub const fn omni(&self) -> usize {
+        total_windows(N)
+    }
+
     /// Angle of window $q$: $\theta_q = \frac{q\pi}{m}$.
     pub const fn angle(&self, q: usize) -> f64 {
         stored_angle(N, q)
@@ -192,15 +206,24 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         self.pre.sector_of(q)
     }
 
-    /// |S1| for window q (origin + both halves).
+    /// $\vert S_1(\theta_q) \vert$ for window $q$ (origin + both halves), or
+    /// $\vert \Omega \vert = 25$ for $q = $ [`omni`](Self::omni).
     pub const fn len(&self, q: usize) -> usize {
+        if q == self.omni() {
+            return OMNI_LEN;
+        }
         let p = self.plans[q];
         2 * (p.end - p.start) as usize - 1
     }
 
-    /// Visit every relative coordinate (x, y) of S1 for window q.
+    /// Visit every relative coordinate $(\Delta x, \Delta y)$ of $S_1(\theta_q)$, or of
+    /// $\Omega$ for $q = $ [`omni`](Self::omni). The window is resolved once per call (one
+    /// branch per window, none per point).
     #[inline]
     pub fn iter_win(&self, q: usize, mut f: impl FnMut(i32, i32)) {
+        if q == self.omni() {
+            return iter_omni(&mut f);
+        }
         let p = self.plans[q];
         dispatch(p.kind, &self.points[p.start as usize..p.end as usize], &mut f);
     }
@@ -228,29 +251,73 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         }
     }
 
-    /// Mean of `img` over S1 centred at column `i`, row `j` (eq. 3 of the paper).
-    /// Points falling outside the image are skipped and the mean uses the
-    /// number of valid samples.
-    pub fn mean_at(
-        &self,
-        q: usize,
-        img: &[f64],
-        width: usize,
-        height: usize,
-        i: usize,
-        j: usize,
-    ) -> f64 {
-        let (mut sum, mut cnt) = (0.0, 0usize);
+    /// Sum of `img` over window $q$ centred at column `i`, row `j`:
+    ///
+    /// $$\Sigma_q(i, j) = \sum_{(\Delta x, \Delta y) \in S_1(\theta_q)} \mathrm{img}(j + \Delta y,\ i + \Delta x)$$
+    ///
+    /// with the same [`iter_win`](Self::iter_win) walk as every other window loop, and **no
+    /// bounds check per point**: each sample is read with `uget`. `A` is the pixel type,
+    /// e.g. $e^{j\psi} \in \mathbb{C}_{64}$ or $\psi \in \mathbb{R}$.
+    ///
+    /// # Safety
+    ///
+    /// The whole $N \times N$ window must lie inside `img` (rows $\times$ cols):
+    /// $e \le i < \text{cols} - e$ and $e \le j < \text{rows} - e$, $e = \lfloor N/2 \rfloor$.
+    /// This holds for every interior centre visited by `sar_filter`.
+    #[inline(always)]
+    pub unsafe fn sum_at_unchecked<A, S>(&self, q: usize, img: &ArrayBase<S, Ix2>, i: usize, j: usize) -> A
+    where
+        A: Copy + Zero + AddAssign,
+        S: Data<Elem = A>,
+    {
+        debug_assert!(Self::fits(img.dim(), i, j), "window centred at ({i}, {j}) leaves the image");
+        let mut acc = A::zero();
         self.iter_win(q, |dx, dy| {
-            // $(p_x, p_y) = (i + \Delta x,\ j + \Delta y) \in [0, W) \times [0, H)$
-            if let (Some(px), Some(py)) = (i.checked_add_signed(dx as isize), j.checked_add_signed(dy as isize))
-                && px < width && py < height
-            {
-                sum += img[py * width + px];
-                cnt += 1;
-            }
+            let (px, py) = (i.wrapping_add_signed(dx as isize), j.wrapping_add_signed(dy as isize));
+            // SAFETY: $\vert \Delta x \vert, \vert \Delta y \vert \le e$ and the caller guarantees the window fits.
+            acc += unsafe { *img.uget((py, px)) };
         });
-        sum / cnt as f64
+        acc
+    }
+
+    /// Whether the $N \times N$ window centred at column `i`, row `j` lies inside an image of
+    /// shape `(rows, cols)`.
+    #[inline(always)]
+    pub const fn fits((rows, cols): (usize, usize), i: usize, j: usize) -> bool {
+        let e = N / 2;
+        i >= e && j >= e && i + e < cols && j + e < rows
+    }
+
+    /// Mean of `img` over window $q$ centred at column `i`, row `j` (eq. 3 of the paper):
+    ///
+    /// $$\overline{\psi_z} = \frac{1}{\vert S_1 \vert} \sum_{(x, y) \in S_1} \psi_z(i + x,\ j + y)$$
+    ///
+    /// The window is checked **once** to fit the image, then summed with
+    /// [`sum_at_unchecked`](Self::sum_at_unchecked).
+    ///
+    /// # Panics
+    ///
+    /// If the window does not fit the image (see [`fits`](Self::fits)).
+    #[inline]
+    pub fn mean_at<A, S>(&self, q: usize, img: &ArrayBase<S, Ix2>, i: usize, j: usize) -> A
+    where
+        A: Copy + Zero + AddAssign + Div<f64, Output = A>,
+        S: Data<Elem = A>,
+    {
+        assert!(Self::fits(img.dim(), i, j), "window centred at ({i}, {j}) leaves the {:?} image", img.dim());
+        // SAFETY: checked just above.
+        unsafe { self.sum_at_unchecked(q, img, i, j) / self.len(q) as f64 }
+    }
+}
+
+/// Walk of the omnidirectional window $\Omega = [-2, 2]^2$, row-major. Both bounds are
+/// constants, so the compiler fully unrolls the $25$ calls.
+#[inline(always)]
+fn iter_omni(f: &mut impl FnMut(i32, i32)) {
+    for dy in -OMNI_HALF..=OMNI_HALF {
+        for dx in -OMNI_HALF..=OMNI_HALF {
+            f(dx, dy);
+        }
     }
 }
 

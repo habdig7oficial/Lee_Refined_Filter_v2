@@ -41,3 +41,13 @@ pub const fn in_strip(x: i32, y: i32, s: f64, c: f64, w: f64) -> bool {
 pub const fn is_half(x: i32, y: i32) -> bool {
     x > 0 || (x == 0 && y > 0)
 }
+
+/// Side of the omnidirectional window of (Lee et al., 2020), Fig. 3: a $5 \times 5$ square.
+pub const OMNI_SIZE: usize = 5;
+
+/// $\vert \Omega \vert = 5^2$ points of the omnidirectional window
+/// $\Omega = [-2, 2]^2 \cap \mathbb{Z}^2$.
+pub const OMNI_LEN: usize = OMNI_SIZE * OMNI_SIZE;
+
+/// Half extent of $\Omega$: offsets run over $-2..=2$.
+pub const OMNI_HALF: i32 = (OMNI_SIZE / 2) as i32;

@@ -34,7 +34,7 @@ use burn::tensor::{module::conv2d, ops::ConvOptions, DType, Element, Int, Tensor
 use ndarray::{Array2, ArrayBase, Data, Ix2};
 use num_complex::{Complex, Complex64};
 
-use crate::model::vieira::{Narrowed, PreMask, PRE_WINDOWS};
+use crate::model::vieira::{MaskList, Narrowed, PreMask, Selected, PRE_WINDOWS};
 use num_traits::float::Float;
 
 pub use burn::tensor::Device;
@@ -172,6 +172,79 @@ where
         .map(|(s, m)| {
             let s = s as usize;
             Narrowed { sector: s, window: pre.sector_center_window(s), magnitude: m as f64 }
+        })
+        .collect();
+    Array2::from_shape_vec((out_r, out_c), out).unwrap()
+}
+
+/// [`MaskList::select_all`] on `device` (GPU with feature `gpu`), computed in $f_{32}$.
+///
+/// The directional window $q$ differs per centre, so all $m + 1$ candidate means (the $m$
+/// strips and $\Omega$) are evaluated as one `conv2d` with the normalised kernels
+/// $K_q / \vert K_q \vert$:
+///
+/// $$[2, 1, R, C] \star [m + 1, 1, N, N] \to [2, m + 1, R', C'] \xrightarrow{\ \Re^2 + \Im^2\ } h^2 \in [m + 1, R', C']$$
+///
+/// then $h_q^2$ is picked per centre with a `gather` on the window index from `coarse`, and
+/// $h_\Omega^2$ is channel $m$. Only those two $R' \times C'$ planes are read back. The
+/// comparison $h_\Omega > h_q$ runs on the CPU, as in the sequential kernel.
+///
+/// `z` is the same $e^{j\psi}$ image passed to [`narrow_down_burn`]. Results agree with the
+/// $f_{64}$ CPU versions up to $f_{32}$ rounding; the chosen window may differ only where
+/// $h_q \approx h_\Omega$.
+///
+/// # Panics
+///
+/// If `coarse` is not the interior map of `z`.
+pub fn select_burn<const N: usize, const PP: usize, S>(
+    mask: &MaskList<N, PP>,
+    z: &ArrayBase<S, Ix2>,
+    coarse: &Array2<Narrowed>,
+    device: &Device,
+) -> Array2<Selected>
+where
+    S: Data<Elem = Complex64>,
+{
+    let (rows, cols) = z.dim();
+    let (out_r, out_c) = PreMask::<N, PP>::interior(rows, cols);
+    assert_eq!(coarse.dim(), (out_r, out_c), "coarse map is not the interior of z");
+    if out_r * out_c == 0 {
+        return Array2::default((out_r, out_c));
+    }
+    let (e, nw) = ((N / 2) as i32, mask.omni() + 1);
+    assert!(coarse.iter().all(|n| n.window < nw), "coarse map holds an out-of-range window");
+
+    // $K_q / \vert K_q \vert$ for $q \in [0, m]$, $\Omega$ last.
+    let mut k = vec![0f32; nw * N * N];
+    for q in 0..nw {
+        let inv = 1.0 / mask.len(q) as f32;
+        mask.iter_win(q, |dx, dy| k[(q * N + (dy + e) as usize) * N + (dx + e) as usize] += inv);
+    }
+
+    let f = |v: Vec<f32>, shape: [usize; 4]| Tensor::<4>::from_data(TensorData::new(v, shape), (device, DType::F32));
+    let mut x: Vec<f32> = z.iter().map(|v| v.re as f32).collect();
+    x.extend(z.iter().map(|v| v.im as f32));
+    let x = f(x, [2, 1, rows, cols]);
+    let w = f(k, [nw, 1, N, N]);
+
+    // $[2, m + 1, R', C']$ means -> $h^2$ as $[m + 1, R', C']$.
+    let means = conv2d(x, w, None, ConvOptions::new([1, 1], [0, 0], [1, 1], 1));
+    let h2 = means.powi_scalar(2).sum_dim(0).reshape([nw, out_r, out_c]);
+
+    let idx: Vec<i64> = coarse.iter().map(|n| n.window as i64).collect();
+    let idx = Tensor::<3, Int>::from_data(TensorData::new(idx, [1, out_r, out_c]), device);
+    let hq = h2.clone().gather(0, idx);
+    let ho = h2.narrow(0, nw - 1, 1);
+
+    let hq = hq.into_data().try_into_vec::<f32>().expect("h_q readback");
+    let ho = ho.into_data().try_into_vec::<f32>().expect("h_omega readback");
+
+    let out: Vec<Selected> = coarse
+        .iter()
+        .zip(hq.into_iter().zip(ho))
+        .map(|(n, (hq, ho))| {
+            let (window, h2) = if ho > hq { (nw - 1, ho) } else { (n.window, hq) };
+            Selected { coarse: *n, window, magnitude: (h2 as f64).sqrt() }
         })
         .collect();
     Array2::from_shape_vec((out_r, out_c), out).unwrap()
@@ -323,6 +396,34 @@ mod tests {
     #[test]
     fn narrow_down_burn_cpu() { check_narrow_down(&Device::flex()); }
 
+    /// `select_burn` vs the sequential `select_all` on the same coarse map: magnitudes within
+    /// $f_{32}$ rounding, windows equal except where $h_q \approx h_\Omega$.
+    fn check_select(device: &Device) {
+        use crate::model::vieira::WINDOW11X11;
+        let m = &*WINDOW11X11;
+        for (rows, cols) in [(11, 11), (40, 57), (5, 30)] {
+            let mut seed = 5;
+            let z = Array2::from_shape_fn((rows, cols), |(y, x)| {
+                let (x, y) = (x as f64, y as f64);
+                Complex64::from_polar(1.0, 0.6 * x - 0.3 * y + 0.8 * lcg(&mut seed))
+            });
+            let coarse = m.pre.narrow_down_all(&z);
+            let seq = m.select_all(&z, &coarse);
+            let gpu = select_burn(m, &z, &coarse, device);
+            assert_eq!(seq.dim(), gpu.dim());
+            let mut differ = 0;
+            for ((idx, a), b) in seq.indexed_iter().zip(gpu.iter()) {
+                assert_eq!(a.coarse, b.coarse);
+                if a.window != b.window { differ += 1; continue; }
+                assert!((a.magnitude - b.magnitude).abs() < 1e-5, "{idx:?}: {a:?} vs {b:?}");
+            }
+            assert!(differ * 100 <= seq.len(), "{differ} window mismatches of {}", seq.len());
+        }
+    }
+
+    #[test]
+    fn select_burn_cpu() { check_select(&Device::flex()); }
+
     #[cfg(feature = "gpu")]
     mod gpu {
         use super::*;
@@ -338,5 +439,8 @@ mod tests {
 
         #[test]
         fn narrow_down_burn_gpu() { check_narrow_down(&gpu()); }
+
+        #[test]
+        fn select_burn_gpu() { check_select(&gpu()); }
     }
 }

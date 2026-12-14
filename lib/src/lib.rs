@@ -5,7 +5,7 @@ use num_complex::{Complex, Complex64};
 use num_traits::float::*;
 use ndarray::{Array2, ArrayBase, Ix2, Data};
 
-use model::vieira::{MaskList, Narrowed};
+use model::vieira::{MaskList, Selected};
 use std::sync::atomic::AtomicBool;
 
 /// A computation was stopped because its cancel flag was set (e.g. Ctrl-C from Python).
@@ -57,7 +57,14 @@ fn report_header<const N: usize, const PP: usize>(window: &MaskList<N, PP>, rows
     eprintln!("[sar_filter {kind}] image {rows} x {cols} -> {out_r} x {out_c} centres ({} pixels)", out_r * out_c);
 }
 
-/// Coarse (premask) direction selection of the refined Lee filter over the whole image.
+/// Window selection of the refined Lee filter (Lee et al., 2020, Fig. 4) over the whole image.
+///
+/// Two stages run on the same $e^{j\psi}$ image, computed once:
+/// 1. coarse direction: [`PreMask::narrow_down`](model::vieira::PreMask::narrow_down), the best
+///    of the 4 premask sectors, which gives the initial window angle;
+/// 2. directional vs. omnidirectional: [`MaskList::select`] keeps the directional window $q$ or
+///    switches to the $5 \times 5$ window $\Omega$ when $h_\Omega > h_q$ (see
+///    [`select`](model::vieira::select)).
 ///
 /// `arr` is the row-major complex image $z$ of shape $(\text{rows}, \text{cols})$, and
 /// `window` the $N \times N$ mask set (e.g. `&WINDOW11X11` or `&WINDOW9X9`). With
@@ -66,12 +73,11 @@ fn report_header<const N: usize, const PP: usize>(window: &MaskList<N, PP>, rows
 ///
 /// $$i \in [e,\ \text{cols} - e), \qquad j \in [e,\ \text{rows} - e)$$
 ///
-/// keep the whole window inside the image. Those are the pixels visited, and for each one
-/// [`PreMask::narrow_down`](model::vieira::PreMask::narrow_down) picks the sector maximising
-/// $\vert \langle e^{j\psi_z} \rangle \vert$ on $e^{j\psi}$, with $\psi = \arg z$.
+/// keep the whole window inside the image. Those are the pixels visited.
 ///
 /// Returns an array of shape $(\text{rows} - 2e,\ \text{cols} - 2e)$ (empty when the image is
-/// smaller than the window), whose element $[r, c]$ belongs to pixel $(j, i) = (r + e,\ c + e)$.
+/// smaller than the window), whose element $[r, c]$ belongs to pixel $(j, i) = (r + e,\ c + e)$:
+/// a [`Selected`] holding the coarse result and the chosen window with its homogeneity.
 ///
 /// Sequential; [`sar_filter_par`] gives the same result in parallel.
 pub fn sar_filter<T: Float, const N: usize, const PP: usize>(
@@ -79,7 +85,7 @@ pub fn sar_filter<T: Float, const N: usize, const PP: usize>(
     arr: &[Complex<T>],
     rows: usize,
     cols: usize,
-) -> Array2<Narrowed> {
+) -> Array2<Selected> {
     sar_filter_cancellable(window, arr, rows, cols, &AtomicBool::new(false)).unwrap()
 }
 
@@ -90,13 +96,14 @@ pub fn sar_filter_cancellable<T: Float, const N: usize, const PP: usize>(
     rows: usize,
     cols: usize,
     cancel: &AtomicBool,
-) -> Result<Array2<Narrowed>, Cancelled> {
+) -> Result<Array2<Selected>, Cancelled> {
     #[cfg(feature = "progress")]
     let t0 = { report_header(window, rows, cols, "sequential"); std::time::Instant::now() };
 
     let phase = crate::interferogram::gen_phase(arr, rows, cols);
     let z = e_pow_phase(&phase).mapv(|v| Complex64::new(v.re.to_f64().unwrap(), v.im.to_f64().unwrap()));
-    let out = window.pre.narrow_down_all_cancellable(&z, cancel)?;
+    let coarse = window.pre.narrow_down_all_cancellable(&z, cancel)?;
+    let out = window.select_all_cancellable(&z, &coarse, cancel)?;
 
     #[cfg(feature = "progress")]
     eprintln!("[sar_filter sequential] total time {:.3?}", t0.elapsed());
@@ -111,14 +118,15 @@ pub const DEFAULT_BLOCK: (usize, usize) = (32, 64);
 ///
 /// $e^{j\psi}$ is computed in parallel per pixel, then
 /// [`PreMask::narrow_down_par`](model::vieira::PreMask::narrow_down_par) processes tiles of
-/// `block` $= (b_h, b_w)$ centres (see [`DEFAULT_BLOCK`]) on the rayon pool.
+/// `block` $= (b_h, b_w)$ centres (see [`DEFAULT_BLOCK`]) on the rayon pool, and
+/// [`MaskList::select_par`] picks the window, one row per task.
 pub fn sar_filter_par<T: Float + Send + Sync, const N: usize, const PP: usize>(
     window: &MaskList<N, PP>,
     arr: &[Complex<T>],
     rows: usize,
     cols: usize,
     block: (usize, usize),
-) -> Array2<Narrowed> {
+) -> Array2<Selected> {
     sar_filter_par_cancellable(window, arr, rows, cols, block, &AtomicBool::new(false)).unwrap()
 }
 
@@ -130,14 +138,15 @@ pub fn sar_filter_par_cancellable<T: Float + Send + Sync, const N: usize, const 
     cols: usize,
     block: (usize, usize),
     cancel: &AtomicBool,
-) -> Result<Array2<Narrowed>, Cancelled> {
+) -> Result<Array2<Selected>, Cancelled> {
     use rayon::prelude::*;
     #[cfg(feature = "progress")]
     let t0 = { report_header(window, rows, cols, "parallel"); std::time::Instant::now() };
 
     let z: Vec<Complex64> = arr.par_iter().map(phasor).collect();
     let z = Array2::from_shape_vec((rows, cols), z).expect("Array dimensions do not match input lenght");
-    let out = window.pre.narrow_down_par_cancellable(&z, block, cancel)?;
+    let coarse = window.pre.narrow_down_par_cancellable(&z, block, cancel)?;
+    let out = window.select_par_cancellable(&z, &coarse, cancel)?;
 
     #[cfg(feature = "progress")]
     eprintln!("[sar_filter parallel] total time {:.3?}", t0.elapsed());
@@ -145,8 +154,9 @@ pub fn sar_filter_par_cancellable<T: Float + Send + Sync, const N: usize, const 
 }
 
 /// [`sar_filter`] on a Burn `device` (GPU with feature `gpu`) via
-/// [`parallel::narrow_down_burn`]: $e^{j\psi}$ on the CPU (rayon), then the 4 premask means as
-/// one `conv2d` in $f_{32}$. Same output layout; see `narrow_down_burn` for the precision.
+/// [`parallel::narrow_down_burn`] and [`parallel::select_burn`]: $e^{j\psi}$ on the CPU (rayon),
+/// then the 4 premask means as one `conv2d` and the $m + 1$ window means as another, in
+/// $f_{32}$. Same output layout; see those functions for the precision.
 #[cfg(feature = "burn")]
 pub fn sar_filter_burn<T: Float + Send + Sync, const N: usize, const PP: usize>(
     window: &MaskList<N, PP>,
@@ -154,7 +164,7 @@ pub fn sar_filter_burn<T: Float + Send + Sync, const N: usize, const PP: usize>(
     rows: usize,
     cols: usize,
     device: &parallel::Device,
-) -> Array2<Narrowed> {
+) -> Array2<Selected> {
     sar_filter_burn_cancellable(window, arr, rows, cols, device, &AtomicBool::new(false)).unwrap()
 }
 
@@ -168,7 +178,7 @@ pub fn sar_filter_burn_cancellable<T: Float + Send + Sync, const N: usize, const
     cols: usize,
     device: &parallel::Device,
     cancel: &AtomicBool,
-) -> Result<Array2<Narrowed>, Cancelled> {
+) -> Result<Array2<Selected>, Cancelled> {
     use rayon::prelude::*;
     let check = || if cancel.load(std::sync::atomic::Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) };
     #[cfg(feature = "progress")]
@@ -177,12 +187,14 @@ pub fn sar_filter_burn_cancellable<T: Float + Send + Sync, const N: usize, const
     let z: Vec<Complex64> = arr.par_iter().map(phasor).collect();
     let z = Array2::from_shape_vec((rows, cols), z).expect("Array dimensions do not match input lenght");
     check()?;
-    let out = parallel::narrow_down_burn(&window.pre, &z, device);
+    let coarse = parallel::narrow_down_burn(&window.pre, &z, device);
+    check()?;
+    let out = parallel::select_burn(window, &z, &coarse, device);
     check()?;
 
     #[cfg(feature = "progress")]
     eprintln!("[sar_filter burn] {device:?}: {}, total time {:.3?}",
-        progress::Stats::of(out.iter()), t0.elapsed());
+        progress::Stats::of(coarse.iter()), t0.elapsed());
     Ok(out)
 }
 
@@ -209,7 +221,7 @@ mod tests {
         }
     }
 
-    /// Shape, coverage and per-pixel agreement with `narrow_down` on the full image.
+    /// Shape, coverage and per-pixel agreement with `narrow_down` + `select` on the full image.
     fn check<const N: usize, const PP: usize>(w: &MaskList<N, PP>, rows: usize, cols: usize) {
         offsets_in_window(w);
         let e = N / 2;
@@ -219,9 +231,12 @@ mod tests {
 
         let psi = interferogram::gen_phase(&z, rows, cols);
         let ez = e_pow_phase(&psi).mapv(|v| Complex64::new(v.re as f64, v.im as f64));
-        for ((r, c), got) in out.indexed_iter() {
+        for ((r, c), sel) in out.indexed_iter() {
             let (i, j) = (c + e, r + e);
+            let got = &sel.coarse;
             assert_eq!(*got, w.pre.narrow_down(&ez, i, j), "pixel (col {i}, row {j})");
+            assert_eq!(*sel, w.select(&ez, i, j, *got), "pixel (col {i}, row {j})");
+            assert!(sel.window == got.window || sel.window == w.omni());
 
             // All $2PP - 1$ samples of the winning window were valid: none fell outside.
             let mut cnt = 0;
@@ -275,8 +290,11 @@ mod tests {
         // Constant phase: every window is fully coherent, $\vert \langle e^{j\psi} \rangle \vert = 1$.
         let (rows, cols) = (15, 15);
         let z = vec![Complex::new(0.5f64, 0.5); rows * cols];
-        for n in sar_filter(&WINDOW11X11, &z, rows, cols) {
-            assert!((n.magnitude - 1.0).abs() < 1e-12);
+        for s in sar_filter(&WINDOW11X11, &z, rows, cols) {
+            assert!((s.coarse.magnitude - 1.0).abs() < 1e-12);
+            assert!((s.magnitude - 1.0).abs() < 1e-12);
+            // $h_q = h_\Omega = 1$ up to rounding: either window is a valid choice.
+            assert!(s.window == s.coarse.window || s.window == WINDOW11X11.omni());
         }
     }
 }

@@ -25,6 +25,7 @@
 //! | [`mask_list`] | fine windows $S_1(\theta_q)$: const passes, [`MaskList`], [`mask_list!`](crate::mask_list) |
 //! | [`premask`] | 4 coarse sector windows, closed-form geometry, per-pixel [`PreMask::narrow_down`] |
 //! | [`image`] | whole-image `narrow_down` (sequential / tiled parallel, cancellable) |
+//! | [`select`] | directional vs. $5 \times 5$ omnidirectional window per centre, [`Selected`] |
 //! | [`window`] | [`Window`], [`make_window!`](crate::make_window), predefined $9 \times 9$ / $11 \times 11$ |
 //!
 //! Everything is re-exported here, so `use lib::model::vieira::*` keeps working.
@@ -36,12 +37,14 @@ pub mod geometry;
 pub mod image;
 pub mod mask_list;
 pub mod premask;
+pub mod select;
 pub mod symmetry;
 pub mod window;
 
 pub use cck::*;
 pub use mask_list::*;
 pub use premask::*;
+pub use select::*;
 pub use symmetry::Kind;
 pub use window::*;
 
