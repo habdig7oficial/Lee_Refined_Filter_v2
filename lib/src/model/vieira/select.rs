@@ -22,6 +22,12 @@
 //! $h_{\hat q}$ is kept in [`Selected::magnitude`]: it is the local coherence estimate
 //! $\vert \hat\rho \vert$ used by the sigma / MMSE steps when no coherence raster is given.
 //!
+//! # Where $h_\Omega$ comes from
+//!
+//! $\Sigma_\Omega$ does not depend on $q$, so [`PreMask::narrow_down`] accumulates it while the
+//! $N \times N$ neighbourhood is already in cache and stores $h_\Omega^2$ in
+//! [`Narrowed::omni_h2`]. The selection itself only sums the directional strip.
+//!
 //! # Input reuse
 //!
 //! The kernel reads the same $z = e^{j\psi}$ image that [`PreMask::narrow_down`] used, which
@@ -68,13 +74,13 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
     where
         S: Data<Elem = Complex64>,
     {
-        let (q, o) = (n.window, self.omni());
+        let q = n.window;
         // SAFETY: forwarded from the caller.
-        let (sq, so): (Complex64, Complex64) = unsafe { (self.sum_at_unchecked(q, z, i, j), self.sum_at_unchecked(o, z, i, j)) };
-        // $h^2 = \vert \Sigma \vert^2 / \vert W \vert^2$
-        let (lq, lo) = (self.len(q) as f64, self.len(o) as f64);
-        let (hq2, ho2) = (sq.norm_sqr() / (lq * lq), so.norm_sqr() / (lo * lo));
-        let (window, h2) = if ho2 > hq2 { (o, ho2) } else { (q, hq2) };
+        let sq: Complex64 = unsafe { self.sum_at_unchecked(q, z, i, j) };
+        // $h_q^2 = \vert \Sigma_q \vert^2 / \vert S_1 \vert^2$; $h_\Omega^2$ was computed by `narrow_down`.
+        let lq = self.len(q) as f64;
+        let hq2 = sq.norm_sqr() / (lq * lq);
+        let (window, h2) = if n.omni_h2 > hq2 { (self.omni(), n.omni_h2) } else { (q, hq2) };
         Selected { coarse: n, window, magnitude: h2.sqrt() }
     }
 
@@ -233,7 +239,8 @@ mod tests {
     fn picks_more_homogeneous_window() {
         let m = mask_list!(11, 3.0);
         let z = image(15, 15, |x, _| 0.5 * x);
-        let n = |q| Narrowed { sector: 0, window: q, magnitude: 0.0 };
+        let base = m.pre.narrow_down(&z, 7, 7); // carries $h_\Omega^2$
+        let n = |q| Narrowed { window: q, ..base };
         assert_eq!(m.select(&z, 7, 7, n(10)).window, 10);
         assert_eq!(m.select(&z, 7, 7, n(0)).window, m.omni());
         let s = m.select(&z, 7, 7, n(0));

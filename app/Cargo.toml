@@ -14,5 +14,5 @@ ndarray = "0.17.2"
 criterion = "0.8.2"
 
 [[bench]]
-name = "narrow_down"
+name = "sar_filter"
 harness = false

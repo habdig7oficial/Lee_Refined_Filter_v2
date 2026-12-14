@@ -106,13 +106,14 @@ def test_sar_filter_cpu_matches_single(size, block):
 
 @pytest.mark.skipif("gpu" not in filter.available_devices(), reason="no GPU")
 @pytest.mark.parametrize("size", [9, 11])
-def test_sar_filter_gpu_default_matches_single(size):
+@pytest.mark.parametrize("device", ["gpu", "burn"])
+def test_sar_filter_gpu_default_matches_single(size, device):
     # smooth fringes + noise: no exact ties between sectors
     y, x = np.mgrid[0:60, 0:70]
     rng = np.random.default_rng(size)
     z = np.exp(1j * (0.8 * x - 0.3 * y + 0.4 * rng.standard_normal(x.shape))).astype(np.complex64)
     s1, w1, m1, q1, h1 = filter.sar_filter(z, size=size, device="single")
-    sg, wg, mg, qg, hg = filter.sar_filter(z, size=size)  # default: gpu
+    sg, wg, mg, qg, hg = filter.sar_filter(z, size=size, device=device)
     np.testing.assert_allclose(mg, m1, atol=1e-5)
     same = sg == s1
     assert same.mean() >= 0.99

@@ -24,6 +24,8 @@ pub mod interferogram;
 pub mod model;
 #[cfg(feature = "burn")]
 pub mod parallel;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 #[cfg(feature = "progress")]
 pub mod progress;
 mod util;
@@ -154,9 +156,11 @@ pub fn sar_filter_par_cancellable<T: Float + Send + Sync, const N: usize, const 
 }
 
 /// [`sar_filter`] on a Burn `device` (GPU with feature `gpu`) via
-/// [`parallel::narrow_down_burn`] and [`parallel::select_burn`]: $e^{j\psi}$ on the CPU (rayon),
-/// then the 4 premask means as one `conv2d` and the $m + 1$ window means as another, in
-/// $f_{32}$. Same output layout; see those functions for the precision.
+/// [`parallel::narrow_select_burn_raw`]: one upload of $z$, $e^{j\psi}$ computed on the device
+/// ([`parallel::phasor_on_device`]), then one `conv2d` with the 4 premask, $m$ strip and
+/// $\Omega$ kernels, in $f_{32}$. Same output layout; see that function for the precision.
+///
+/// [`gpu::sar_filter_gpu`] (feature `gpu`) is the faster native kernel.
 #[cfg(feature = "burn")]
 pub fn sar_filter_burn<T: Float + Send + Sync, const N: usize, const PP: usize>(
     window: &MaskList<N, PP>,
@@ -179,22 +183,17 @@ pub fn sar_filter_burn_cancellable<T: Float + Send + Sync, const N: usize, const
     device: &parallel::Device,
     cancel: &AtomicBool,
 ) -> Result<Array2<Selected>, Cancelled> {
-    use rayon::prelude::*;
     let check = || if cancel.load(std::sync::atomic::Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) };
     #[cfg(feature = "progress")]
     let t0 = { report_header(window, rows, cols, "burn"); std::time::Instant::now() };
 
-    let z: Vec<Complex64> = arr.par_iter().map(phasor).collect();
-    let z = Array2::from_shape_vec((rows, cols), z).expect("Array dimensions do not match input lenght");
     check()?;
-    let coarse = parallel::narrow_down_burn(&window.pre, &z, device);
-    check()?;
-    let out = parallel::select_burn(window, &z, &coarse, device);
+    let out = parallel::narrow_select_burn_raw(window, arr, rows, cols, device);
     check()?;
 
     #[cfg(feature = "progress")]
     eprintln!("[sar_filter burn] {device:?}: {}, total time {:.3?}",
-        progress::Stats::of(coarse.iter()), t0.elapsed());
+        progress::Stats::of(out.iter().map(|s| &s.coarse)), t0.elapsed());
     Ok(out)
 }
 

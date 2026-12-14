@@ -105,6 +105,105 @@ pub const fn build_pre_points<const N: usize, const PP: usize>(t: f64) -> [Point
     out
 }
 
+// ---------------------------------------------------------------------------
+// Shared points: atoms
+// ---------------------------------------------------------------------------
+
+/// Bit of $\Omega$ in an atom mask; bits $0..4$ are the sectors.
+pub const OMNI_BIT: usize = 1 << PRE_WINDOWS;
+/// Number of possible atom masks ($2^5$, mask $0$ = in no window).
+pub const ATOM_MASKS: usize = 2 * OMNI_BIT;
+/// Length of an atom start table, `ATOM_MASKS + 1` (a named constant so array types stay
+/// non-generic expressions for downstream crates).
+pub const ATOM_STARTS: usize = ATOM_MASKS + 1;
+const _: () = assert!(ATOM_STARTS == 33, "build_atoms hard-codes 33 starts");
+
+/// $(x, y) \in g_s(W \cup -W)$, tested as $g_s^{-1}(x, y) \in W \cup -W$ with
+/// $g_0 = \mathrm{id}$, $g_1 = \sigma$, $g_2 = \rho$, $g_3 = \rho\sigma$ (see [`PreMask`]):
+/// $\sigma^{-1}(x, y) = (y, x)$, $\rho^{-1}(x, y) = (y, -x)$, $(\rho\sigma)^{-1}(x, y) = (-x, y)$.
+/// Checked against the $D_4$ walk of [`PreMask::iter_win`] in the tests.
+const fn in_sector(s: usize, x: i32, y: i32, t: f64) -> bool {
+    let (u, v) = match s {
+        0 => (x, y),
+        1 => (y, x),
+        2 => (y, -x),
+        3 => (-x, y),
+        _ => panic!("sector out of range"),
+    };
+    in_pre(u, v, t)
+}
+
+/// Atom mask of $(x, y)$: bit $s$ if it is in sector $s$, bit 4 if it is in
+/// $\Omega = [-2, 2]^2$.
+pub const fn atom_of(x: i32, y: i32, t: f64) -> usize {
+    let mut m = 0;
+    let mut s = 0;
+    while s < PRE_WINDOWS {
+        if in_sector(s, x, y, t) {
+            m |= 1 << s;
+        }
+        s += 1;
+    }
+    if x.abs() <= OMNI_HALF && y.abs() <= OMNI_HALF {
+        m |= OMNI_BIT;
+    }
+    m
+}
+
+/// $U$: points of the $N \times N$ window in at least one window (the union of the 4 sectors
+/// and $\Omega$; the whole window for the default thickness).
+pub const fn total_atom_count<const N: usize>(t: f64) -> usize {
+    let e = half_extent::<N>();
+    let mut count = 0;
+    let mut y = -e;
+    while y <= e {
+        let mut x = -e;
+        while x <= e {
+            if atom_of(x, y, t) != 0 {
+                count += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    count
+}
+
+/// The union's points grouped by atom mask (mask $1, 2, \dots, 31$; row-major inside an atom),
+/// and the start of every mask: atom $m$ is `points[start[m]..start[m + 1]]` (empty for most
+/// masks).
+/// (The start table length is the literal `33` rather than `ATOM_STARTS`: with
+/// `generic_const_exprs`, a named constant inside a generic signature cannot be evaluated by
+/// downstream crates. The assertion below keeps the two equal.)
+pub const fn build_atoms<const N: usize, const U: usize>(t: f64) -> ([Point<i8>; U], [u16; 33]) {
+    let e = half_extent::<N>();
+    let mut out = [(0i8, 0i8); U];
+    let mut start = [0u16; ATOM_MASKS + 1];
+    let mut k = 0;
+    let mut m = 1;
+    start[0] = 0;
+    start[1] = 0;
+    while m < ATOM_MASKS {
+        let mut y = -e;
+        while y <= e {
+            let mut x = -e;
+            while x <= e {
+                if atom_of(x, y, t) == m {
+                    assert!(k < U, "U is smaller than the number of atom points");
+                    out[k] = (x as i8, y as i8);
+                    k += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        start[m + 1] = k as u16;
+        m += 1;
+    }
+    assert!(k == U, "U does not match the number of atom points");
+    (out, start)
+}
+
 /// Result of [`PreMask::narrow_down`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Narrowed {
@@ -114,6 +213,11 @@ pub struct Narrowed {
     pub window: usize,
     /// $\vert \langle e^{j\psi_z} \rangle \vert_{max}$, 0 if no sample was valid.
     pub magnitude: f64,
+    /// $h_\Omega^2 = \vert \langle e^{j\psi_z} \rangle_\Omega \vert^2$ over the $5 \times 5$
+    /// omnidirectional window, computed here while the neighbourhood is in cache and consumed by
+    /// [`MaskList::select`](super::MaskList::select). Kept squared: the selection compares
+    /// $h^2$ and only the winner pays a square root. 0 if no sample was valid.
+    pub omni_h2: f64,
 }
 
 /// 4 coarse directional windows, compressed with the same $D_4$ logic as
@@ -131,6 +235,10 @@ pub struct Narrowed {
 #[derive(Clone, Copy)]
 pub struct PreMask<const N: usize, const PP: usize> {
     points: &'static [Point<i8>; PP],
+    /// The union of the 4 sectors and $\Omega$ split into atoms (see [`build_atoms`]).
+    atoms: &'static [Point<i8>],
+    /// `atoms[atom_start[m]..atom_start[m + 1]]` is atom $m$.
+    atom_start: &'static [u16],
 }
 
 const fn pre_kind(q: usize) -> Kind {
@@ -144,8 +252,28 @@ const fn pre_kind(q: usize) -> Kind {
 }
 
 impl<const N: usize, const PP: usize> PreMask<N, PP> {
-    pub const fn new(points: &'static [Point<i8>; PP]) -> Self {
-        Self { points }
+    pub const fn new(
+        points: &'static [Point<i8>; PP],
+        atoms: &'static [Point<i8>],
+        atom_start: &'static [u16],
+    ) -> Self {
+        assert!(atom_start.len() == ATOM_STARTS, "atom start table must have ATOM_MASKS + 1 entries");
+        assert!(atom_start[ATOM_MASKS] as usize == atoms.len(), "atom table does not match its points");
+        Self { points, atoms, atom_start }
+    }
+
+    /// Visit atom $m$ (`1..ATOM_MASKS`): the points whose window membership is exactly $m$.
+    #[inline]
+    pub fn iter_atom(&self, m: usize, mut f: impl FnMut(i32, i32)) {
+        let (a, b) = (self.atom_start[m] as usize, self.atom_start[m + 1] as usize);
+        for &(dx, dy) in &self.atoms[a..b] {
+            f(dx as i32, dy as i32);
+        }
+    }
+
+    /// Distinct points read per centre, $U$ (vs. $4 \vert K_s \vert + \vert \Omega \vert$ without atoms).
+    pub fn union_len(&self) -> usize {
+        self.atoms.len()
     }
 
     pub const fn num_windows(&self) -> usize {
@@ -235,21 +363,46 @@ impl<const N: usize, const PP: usize> PreMask<N, PP> {
     /// $\vert \langle e^{j\psi_z} \rangle \vert$.
     /// On ties the lowest window wins.
     pub fn narrow_down_with(&self, mut get: impl FnMut(i32, i32) -> Option<Complex64>) -> Narrowed {
-        let (mut best_q, mut best) = (0usize, -1.0f64); // best = |mean|^2
-        for q in 0..PRE_WINDOWS {
-            let (mut sum, mut cnt) = (Complex64::new(0.0, 0.0), 0u32);
-            self.iter_win(q, |dx, dy| {
-                if let Some(v) = get(dx, dy) {
-                    sum += v;
-                    cnt += 1;
+        // Shared points: each atom $A_m$ (points in exactly the windows of mask $m$) is read and
+        // summed once, then added to every window it belongs to, in increasing $m$:
+        //   $\Sigma_s = \sum_{m \ni s} \Sigma_{A_m}$, $\Sigma_\Omega = \sum_{m \ni \Omega} \Sigma_{A_m}$.
+        // Same values as summing each window point by point (each point of a window lies in
+        // exactly one of its atoms); only the grouping of the additions changes.
+        let zero = Complex64::new(0.0, 0.0);
+        let (mut sec, mut cnt) = ([zero; PRE_WINDOWS], [0u32; PRE_WINDOWS]);
+        let (mut so, mut co) = (zero, 0u32);
+        for m in 1..ATOM_MASKS {
+            let (a, b) = (self.atom_start[m] as usize, self.atom_start[m + 1] as usize);
+            if a == b {
+                continue;
+            }
+            let (mut acc, mut n) = (zero, 0u32);
+            for &(dx, dy) in &self.atoms[a..b] {
+                if let Some(v) = get(dx as i32, dy as i32) {
+                    acc += v;
+                    n += 1;
                 }
-            });
-            if cnt > 0 {
-                let n = cnt as f64;
-                let m2 = sum.norm_sqr() / (n * n);
+            }
+            for s in 0..PRE_WINDOWS {
+                if m >> s & 1 == 1 {
+                    sec[s] += acc;
+                    cnt[s] += n;
+                }
+            }
+            if m & OMNI_BIT != 0 {
+                so += acc;
+                co += n;
+            }
+        }
+        // $\hat s = \arg\max_s \vert \Sigma_s / n_s \vert^2$, lowest $s$ on ties.
+        let (mut best_q, mut best) = (0usize, -1.0f64);
+        for s in 0..PRE_WINDOWS {
+            if cnt[s] > 0 {
+                let n = cnt[s] as f64;
+                let m2 = sec[s].norm_sqr() / (n * n);
                 if m2 > best {
                     best = m2;
-                    best_q = q;
+                    best_q = s;
                 }
             }
         }
@@ -257,6 +410,7 @@ impl<const N: usize, const PP: usize> PreMask<N, PP> {
             sector: best_q,
             window: self.sector_center_window(best_q),
             magnitude: if best > 0.0 { best.sqrt() } else { 0.0 },
+            omni_h2: if co > 0 { so.norm_sqr() / (co as f64 * co as f64) } else { 0.0 },
         }
     }
 
@@ -284,6 +438,113 @@ mod tests {
     use crate::mask_list;
     use core::f64::consts::PI;
     use ndarray::Array2;
+
+    /// The atoms partition the union: every point is in exactly one atom, atom $m$ is exactly
+    /// the points whose membership is $m$, and gathering the atoms with bit $s$ rebuilds sector
+    /// $s$ as the $D_4$ walk [`PreMask::iter_win`] defines it (and bit 4 rebuilds $\Omega$).
+    /// For the default thickness the union is the whole window: $U = N^2$ reads instead of
+    /// $4 \vert K_s \vert + 25$.
+    fn check_atoms<const N: usize, const PP: usize>(pre: &PreMask<N, PP>) {
+        let set = |f: &dyn Fn(&mut dyn FnMut(i32, i32))| {
+            let mut v = Vec::new();
+            f(&mut |x, y| v.push((x, y)));
+            v.sort();
+            v
+        };
+        let mut all = set(&|f| for m in 1..ATOM_MASKS { pre.iter_atom(m, &mut *f) });
+        let n = all.len();
+        all.dedup();
+        assert_eq!(all.len(), n, "N={N}: a point is in two atoms");
+        assert_eq!(n, N * N, "N={N}: union is not the whole window");
+        for s in 0..PRE_WINDOWS {
+            let from_atoms = set(&|f| for m in (1..ATOM_MASKS).filter(|m| m >> s & 1 == 1) { pre.iter_atom(m, &mut *f) });
+            assert_eq!(from_atoms, set(&|f| pre.iter_win(s, &mut *f)), "N={N} sector {s}");
+        }
+        let omni = set(&|f| for m in (1..ATOM_MASKS).filter(|m| m & OMNI_BIT != 0) { pre.iter_atom(m, &mut *f) });
+        assert_eq!(omni, set(&|f| for y in -2..=2 { for x in -2..=2 { f(x, y) } }));
+        let e = (N / 2) as i32;
+        for m in 1..ATOM_MASKS {
+            pre.iter_atom(m, |x, y| assert_eq!(atom_of(x, y, PRE_THICKNESS), m));
+            pre.iter_atom(m, |x, y| assert!(x.abs() <= e && y.abs() <= e));
+        }
+    }
+
+    #[test]
+    fn atoms_partition_the_windows() {
+        check_atoms(&mask_list!(5, 1.0).pre);
+        check_atoms(&mask_list!(9, 3.0).pre);
+        check_atoms(&mask_list!(11, 3.0).pre);
+        check_atoms(&mask_list!(21, 3.0).pre);
+        assert_eq!(mask_list!(11, 3.0).pre.union_len(), 121); // vs 4 * 61 + 25 = 269 reads
+    }
+
+    /// Neumaier (compensated) sum: exact to $\approx \varepsilon \vert S \vert$ for these sizes,
+    /// used as the "real" sum.
+    fn exact_sum(v: impl Iterator<Item = Complex64>) -> Complex64 {
+        let (mut s, mut c) = (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0));
+        for x in v {
+            for (s, c, x) in [(&mut s.re, &mut c.re, x.re), (&mut s.im, &mut c.im, x.im)] {
+                let t = *s + x;
+                *c += if s.abs() >= x.abs() { (*s - t) + x } else { (x - t) + *s };
+                *s = t;
+            }
+        }
+        s + c
+    }
+
+    /// The grouped sums (atoms, and the $\Omega$ sum in particular) are the real sums up to
+    /// rounding, within the rigorous bound for **any** order of the $n - 1$ additions
+    /// (Higham, *Accuracy and Stability of Numerical Algorithms*, §4.2):
+    ///
+    /// $$\vert \hat\Sigma - \Sigma \vert \le \sqrt{2}\, \gamma_{n-1} \sum_k \vert u_k \vert
+    ///   = \sqrt{2}\, \gamma_{n-1}\, n, \qquad \gamma_k = \frac{k \varepsilon}{1 - k \varepsilon},$$
+    ///
+    /// ($\vert u_k \vert = 1$; $\sqrt 2$ for the two components), hence for $h^2 = \vert \Sigma \vert^2 / n^2$
+    ///
+    /// $$\vert \hat h^2 - h^2 \vert \le \frac{(2 \vert \Sigma \vert + \delta)\,\delta}{n^2} + 4 \varepsilon,
+    ///   \qquad \delta = \sqrt 2\, \gamma_{n-1}\, n.$$
+    ///
+    /// Checked against the compensated sum on random-phase images (the hardest case: terms
+    /// cancel), for $\Omega$ and for the winning sector. The observed error is also reported to
+    /// be $\le 10^{-14}$, i.e. far below anything the filter could notice.
+    #[test]
+    fn grouped_sums_match_the_real_sum() {
+        let eps = f64::EPSILON / 2.0;
+        let gamma = |k: f64| k * eps / (1.0 - k * eps);
+        let pre = &mask_list!(11, 3.0).pre;
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let z = Array2::from_shape_fn((40, 40), |_| Complex64::from_polar(1.0, 2.0 * PI * rnd()));
+        let mut worst: f64 = 0.0;
+        for j in 5..35 {
+            for i in 5..35 {
+                let got = pre.narrow_down(&z, i, j);
+                let at = |dx: i32, dy: i32| z[((j as i32 + dy) as usize, (i as i32 + dx) as usize)];
+                let h2 = |pts: Vec<(i32, i32)>| {
+                    let n = pts.len() as f64;
+                    let s = exact_sum(pts.into_iter().map(|(x, y)| at(x, y)));
+                    let d = 2f64.sqrt() * gamma(n - 1.0) * n;
+                    (s.norm_sqr() / (n * n), (2.0 * s.norm() + d) * d / (n * n) + 4.0 * eps)
+                };
+                let omni: Vec<_> = (-2..=2).flat_map(|y| (-2..=2).map(move |x| (x, y))).collect();
+                let (want, bound) = h2(omni);
+                let err = (got.omni_h2 - want).abs();
+                assert!(err <= bound, "Omega at ({i},{j}): err {err:e} > bound {bound:e}");
+                worst = worst.max(err);
+                let mut sec = Vec::new();
+                pre.iter_win(got.sector, |x, y| sec.push((x, y)));
+                let (want, bound) = h2(sec);
+                let err = (got.magnitude * got.magnitude - want).abs();
+                assert!(err <= bound + 4.0 * eps, "sector at ({i},{j}): err {err:e} > bound {bound:e}");
+                worst = worst.max(err);
+            }
+        }
+        eprintln!("grouped vs exact sums: worst |h^2 error| = {worst:e}");
+        assert!(worst < 1e-14);
+    }
 
     // ---- reference: the previous triangle + mitred stroke construction (min.py) ----
 

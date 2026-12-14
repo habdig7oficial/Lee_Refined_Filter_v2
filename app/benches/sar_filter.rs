@@ -1,0 +1,70 @@
+//! End-to-end [`lib::sar_filter`] (premask direction + directional / $\Omega$ selection) on every
+//! backend (`cargo bench -p app`):
+//!
+//! * `single_thread`: [`lib::sar_filter`], one core, $f_{64}$;
+//! * `cpu`: [`lib::sar_filter_par`], rayon tiles of [`lib::DEFAULT_BLOCK`], $f_{64}$;
+//! * `burn`: [`lib::sar_filter_burn`], Burn `conv2d`s on wgpu, $f_{32}$;
+//! * `gpu`: [`lib::gpu::sar_filter_gpu`], native WGSL kernel on wgpu, $f_{32}$.
+//!
+//! The input is the raw interferogram $z$ as `Complex<f32>` (what NumPy's `complex64` gives),
+//! so every timing **includes** computing $e^{j\psi}$, and for the GPU backends the upload and
+//! the readback: end to end as a caller sees it. Each GPU path is warmed up once first
+//! (shader compilation, device allocation).
+//!
+//! Throughput is reported in interior centres $(R - 2e)(C - 2e)$ per second.
+
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use lib::gpu::{Gpu, sar_filter_gpu};
+use lib::model::vieira::{PreMask, WINDOW11X11};
+use lib::parallel::Device;
+use num_complex::Complex;
+use std::hint::black_box;
+
+/// A noisy fringe pattern $z = A e^{j\psi}$, $\psi = 0.8x - 0.3y + \text{noise}$, random $A$.
+fn image(size: usize) -> Vec<Complex<f32>> {
+    let mut seed = 1u64;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    (0..size * size)
+        .map(|k| {
+            let (x, y) = ((k % size) as f64, (k / size) as f64);
+            let z = Complex::from_polar(0.5 + rnd(), 0.8 * x - 0.3 * y + rnd() - 0.5);
+            Complex::new(z.re as f32, z.im as f32)
+        })
+        .collect()
+}
+
+fn bench(c: &mut Criterion) {
+    let w = &*WINDOW11X11;
+    let burn = Device::wgpu(Default::default());
+    let gpu = Gpu::new().expect("no GPU adapter");
+    let mut g = c.benchmark_group("sar_filter 11x11");
+    g.sample_size(10);
+
+    for size in [256usize, 1024, 2048] {
+        let z = image(size);
+        let (r, cl) = PreMask::<11, { lib::model::vieira::PRE_POINTS_11X11 }>::interior(size, size);
+        g.throughput(Throughput::Elements((r * cl) as u64));
+
+        g.bench_with_input(BenchmarkId::new("single_thread", size), &z, |b, z| {
+            b.iter(|| black_box(lib::sar_filter(w, z, size, size)))
+        });
+        g.bench_with_input(BenchmarkId::new("cpu", size), &z, |b, z| {
+            b.iter(|| black_box(lib::sar_filter_par(w, z, size, size, lib::DEFAULT_BLOCK)))
+        });
+        lib::sar_filter_burn(w, &z, size, size, &burn); // warm up
+        g.bench_with_input(BenchmarkId::new("burn", size), &z, |b, z| {
+            b.iter(|| black_box(lib::sar_filter_burn(w, z, size, size, &burn)))
+        });
+        sar_filter_gpu(w, &z, size, size, &gpu); // warm up
+        g.bench_with_input(BenchmarkId::new("gpu", size), &z, |b, z| {
+            b.iter(|| black_box(sar_filter_gpu(w, z, size, size, &gpu)))
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(benches, bench);
+criterion_main!(benches);

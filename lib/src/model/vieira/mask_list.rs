@@ -313,7 +313,7 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
 /// Walk of the omnidirectional window $\Omega = [-2, 2]^2$, row-major. Both bounds are
 /// constants, so the compiler fully unrolls the $25$ calls.
 #[inline(always)]
-fn iter_omni(f: &mut impl FnMut(i32, i32)) {
+pub(crate) fn iter_omni(f: &mut impl FnMut(i32, i32)) {
     for dy in -OMNI_HALF..=OMNI_HALF {
         for dx in -OMNI_HALF..=OMNI_HALF {
             f(dx, dy);
@@ -342,7 +342,9 @@ macro_rules! mask_list {
         const CCK: [f64; __v::cck_len($n)] = __v::cck_table::<{ __v::cck_len($n) }>();
         const PP: usize = __v::total_pre_count::<{ $n }>($t);
         const PRE_PTS: [__v::Point<i8>; PP] = __v::build_pre_points::<{ $n }, PP>($t);
-        __v::MaskList::<{ $n }, PP>::new(&PTS, &PLANS, &CCK, __v::PreMask::new(&PRE_PTS))
+        const U: usize = __v::total_atom_count::<{ $n }>($t);
+        const ATOMS: ([__v::Point<i8>; U], [u16; 33]) = __v::build_atoms::<{ $n }, U>($t);
+        __v::MaskList::<{ $n }, PP>::new(&PTS, &PLANS, &CCK, __v::PreMask::new(&PRE_PTS, &ATOMS.0, &ATOMS.1))
     }};
 }
 

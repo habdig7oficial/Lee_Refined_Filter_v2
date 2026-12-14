@@ -39,6 +39,9 @@ mod filter {
         /// [`lib::sar_filter_burn`] with this mask set as the window.
         #[cfg(feature = "burn")]
         fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
+        /// [`lib::gpu::sar_filter_gpu`] (native WGSL kernel) with this mask set as the window.
+        #[cfg(feature = "gpu")]
+        fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
     }
 
     impl<const N: usize, const PP: usize> DynMask for MaskList<N, PP> {
@@ -89,6 +92,10 @@ mod filter {
         fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
             lib::sar_filter_burn_cancellable(self, arr, rows, cols, dev, cancel)
         }
+        #[cfg(feature = "gpu")]
+        fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
+            lib::gpu::sar_filter_gpu_cancellable(self, arr, rows, cols, gpu, cancel)
+        }
     }
 
     /// Contiguous row-major view of a 2-D array, or a Python `ValueError`.
@@ -103,11 +110,21 @@ mod filter {
     }
 
     /// Execution targets of `sar_filter`, in fallback order:
-    /// $\text{gpu} \to \text{cpu} \to \text{single}$.
-    const DEVICES: [&str; 3] = ["gpu", "cpu", "single"];
+    /// $\text{gpu} \to \text{burn} \to \text{cpu} \to \text{single}$.
+    const DEVICES: [&str; 4] = ["gpu", "burn", "cpu", "single"];
 
-    /// The GPU, probed once with a tiny `narrow_down_burn`; `None` if the module was built
-    /// without `gpu` or no adapter works.
+    /// The native GPU kernel's context, created once; `None` if the module was built without
+    /// `gpu` or no adapter works.
+    #[cfg(feature = "gpu")]
+    fn gpu_kernel() -> Option<&'static lib::gpu::Gpu> {
+        static GPU: std::sync::OnceLock<Option<lib::gpu::Gpu>> = std::sync::OnceLock::new();
+        GPU.get_or_init(|| std::panic::catch_unwind(lib::gpu::Gpu::new).ok().and_then(Result::ok)).as_ref()
+    }
+    #[cfg(not(feature = "gpu"))]
+    fn gpu_kernel() -> Option<&'static ()> { None }
+
+    /// Burn's wgpu device, probed once with a tiny `narrow_down_burn`; `None` if the module was
+    /// built without `gpu` or no adapter works.
     #[cfg(feature = "gpu")]
     fn gpu_device() -> Option<&'static lib::parallel::Device> {
         static GPU: std::sync::OnceLock<Option<lib::parallel::Device>> = std::sync::OnceLock::new();
@@ -152,12 +169,19 @@ mod filter {
         let mut why = Vec::new();
         for &dev in &DEVICES[start..] {
             let r = match dev {
-                "gpu" => match gpu_device() {
+                "gpu" => match gpu_kernel() {
+                    #[cfg(feature = "gpu")]
+                    Some(g) => catch_unwind(AssertUnwindSafe(|| m.sar_filter_gpu(data, rows, cols, g, cancel))).ok(),
+                    #[cfg(not(feature = "gpu"))]
+                    Some(_) => None,
+                    None => { why.push("gpu unavailable (module built without `gpu`, or no working adapter)".into()); continue; }
+                },
+                "burn" => match gpu_device() {
                     #[cfg(feature = "gpu")]
                     Some(g) => catch_unwind(AssertUnwindSafe(|| m.sar_filter_burn(data, rows, cols, g, cancel))).ok(),
                     #[cfg(not(feature = "gpu"))]
                     Some(_) => None,
-                    None => { why.push("gpu unavailable (module built without `gpu`, or no working adapter)".into()); continue; }
+                    None => { why.push("burn unavailable (module built without `gpu`, or no working adapter)".into()); continue; }
                 },
                 "cpu" => catch_unwind(AssertUnwindSafe(|| m.sar_filter_par(data, rows, cols, block, cancel))).ok(),
                 _ => catch_unwind(AssertUnwindSafe(|| m.sar_filter(data, rows, cols, cancel))).ok(),
@@ -471,10 +495,14 @@ mod filter {
     /// result per original pixel.
     ///
     /// `device` selects where it runs, falling back in the order
-    /// $\text{gpu} \to \text{cpu} \to \text{single}$ (with a `RuntimeWarning`) if it fails:
+    /// $\text{gpu} \to \text{burn} \to \text{cpu} \to \text{single}$ (with a `RuntimeWarning`) if it
+    /// fails:
     ///
-    /// * `"gpu"` (default): Burn `conv2d` on wgpu, $f_{32}$; magnitudes within $\approx 10^{-5}$
-    ///   of the CPU versions, sectors may differ only on numerical ties.
+    /// * `"gpu"` (default): native WGSL kernel on wgpu (`lib::gpu`), $e^{j\psi}$ computed on the
+    ///   device, $f_{32}$; values within $\approx 10^{-5}$ of the CPU versions, decisions may differ
+    ///   only on numerical near-ties.
+    /// * `"burn"`: the same selection as Burn `conv2d`s on wgpu, $f_{32}$ (slower; kept for
+    ///   comparison).
     /// * `"cpu"`: all cores (rayon) in tiles of `block` $= (b_h, b_w)$ centres, $f_{64}$,
     ///   bit-identical to `"single"`.
     /// * `"single"`: one thread, $f_{64}$.
@@ -493,7 +521,14 @@ mod filter {
     /// Devices `sar_filter` can use right now, in fallback order.
     #[pyfunction]
     fn available_devices() -> Vec<&'static str> {
-        DEVICES.into_iter().filter(|d| *d != "gpu" || gpu_device().is_some()).collect()
+        DEVICES
+            .into_iter()
+            .filter(|d| match *d {
+                "gpu" => gpu_kernel().is_some(),
+                "burn" => gpu_device().is_some(),
+                _ => true,
+            })
+            .collect()
     }
 }
 
