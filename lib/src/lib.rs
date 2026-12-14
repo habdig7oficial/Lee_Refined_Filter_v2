@@ -17,25 +17,9 @@ pub fn e_pow_phase<T: Float, S>(arr: &ArrayBase<S, Ix2>) -> Array2<Complex<T>> w
 }
 
 
-/// Calculates mean for all directional windows
-/*
-pub fn e_mean_phase<T: Clone + Float, const N : usize>(arr: &[Complex<T>], cols: usize, rows: usize) -> Vec<Vec<Complex<T>>> {
-    let arr_view = ArrayView2::from_shape((rows, cols), arr).unwrap();
-
-
-    let res: Vec<Vec<Complex<T>>> = arr_view
-        .windows((N, N))
-        .into_iter()
-        .map(|window| window[[N / 2, N / 2]].clone() * window[[N / 2, N / 2]].clone())
-        .collect::<Vec<_>>()
-        .chunks(cols - N + 1)
-        .map(|row| row.to_vec())
-        .collect();
-    res
-}*/
-
-
 pub fn sar_filter<T: Float>(arr: &[Complex<T>], rows: usize, cols: usize) {
     let phase = crate::interferogram::gen_phase(arr, rows, cols);
     let e_pow_ph = e_pow_phase(&phase);
+
+    //let r = WINDOW11X11.pre.narrow_down(&e_pow_ph, );
 }

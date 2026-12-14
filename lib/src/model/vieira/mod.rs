@@ -2,12 +2,12 @@
 //! Directional strip masks for the refined Lee filter, built at compile time
 //! and stored using $D_4$ symmetry
 //!
-//! $S_1 =$ { $(x, y) \in \mathbb{Z}^2 \vert x \sin \theta - y \cos \theta \vert$ }
+//! $S_1 =$ { $(x, y) \in \mathbb{Z}^2 \vert x \sin \theta - y \cos \theta \vert$ }
 //!
 //! Symmetries used ($N$ odd, so the window is centred on the origin):
 //!   * 180° rotation $(x,y)$ $\xrightarrow{}$ $(-x,-y)$: every strip is point-symmetric, so only
-//!     one half-plane of points is stored; the other half is -p. Origin is
-//!     hard-coded.
+//!     one half-plane of points is stored; the other half is -p. The origin is
+//!     stored once, as the first point of every stored mask.
 //!   * reflection $y = x, (x,y)$ $\xrightarrow{}$ $(y,x)$: maps   $\theta\xrightarrow{}$  $\frac{\pi}{2 - \theta}$, so only $\theta$ in [0, $\frac\pi4$]
 //!     is stored (q = 0..=$\frac{(N-1)}{2}$).
 //!   * 90° rotation $(x,y) \xrightarrow{} (-y,x)$: maps $\theta\xrightarrow{}$ $\theta + \frac\pi2$, i.e. q  $\xrightarrow{}  q + (N-1)$.
@@ -17,55 +17,23 @@
 //! a single stored base window (octant 0..$\frac\pi4$), reflected / rotated into the
 //! other three, each one point-symmetrised.
 //!
+//! Iteration order: every `iter_win` first visits all stored points `p`
+//! (transformed), then all `-p` (reverse order, so rows keep ascending). Stored
+//! points are generated row-major (y outer, x inner).
+//!
 //! Needs Rust Nightly (floating point and generics in `const fn`).
 
 use core::f64::consts::PI;
-use num_traits::Float;
+use num_complex::Complex64;
 use ndarray::{ArrayBase, Ix2, Data};
 use std::ops::{Deref};
 
 
+pub mod geometry;
+use geometry::*;
 
-// ---------------------------------------------------------------------------
-// Geometry
-// ---------------------------------------------------------------------------
-
-/// total_windows $= m = 2 \cdot (N - 1)$
-pub const fn total_windows(n: usize) -> usize {
-    assert!(n >= 2, "N must be at least 2");
-    2 * (n - 1)
-}
-
-/// Number of masks that must actually be stored: q = 0..=$\frac{(N-1)}{2} (0 \in [0, \frac\pi4])$.
-pub const fn stored_masks(n: usize) -> usize {
-    assert!(
-        n >= 3 && n % 2 == 1 && n <= 255,
-        "N must be odd and in 3..=255"
-    );
-    (n - 1) / 2 + 1
-}
-
-/// Window coordinates run over $-(\fracN2)..=(\fracN2)$.
-const fn half_extent<const N: usize>() -> i32 {
-    (N / 2) as i32
-}
-
-/// Angle of stored mask `idx`: idx * π / m.
-const fn stored_angle(n: usize, idx: usize) -> f64 {
-    (idx as f64) * PI / (total_windows(n) as f64)
-}
-
-/// Strip membership (small epsilon so boundary ties are kept consistently).
-const fn in_strip(x: i32, y: i32, s: f64, c: f64, w: f64) -> bool {
-    let d = (x as f64) * s - (y as f64) * c;
-    let d = if d < 0.0 { -d } else { d };
-    d <= w / 2.0 + 1e-9
-}
-
-/// One half-plane of \mathbb{Z}^2 \ {0}; the other half is the 180° rotation of it.
-const fn is_half(x: i32, y: i32) -> bool {
-    x > 0 || (x == 0 && y > 0)
-}
+/// alias to $(T, T)$
+pub type Point<T> = (T, T);
 
 // ---------------------------------------------------------------------------
 // Compile-time passes
@@ -77,47 +45,39 @@ const fn half_count<const N: usize>(idx: usize, w: f64) -> usize {
     let (s, c) = (crate::util::sin(t), crate::util::cos(t));
     let e = half_extent::<N>();
     let mut count = 0;
-    let mut x = -e;
-    while x <= e {
-        let mut y = -e;
-        while y <= e {
+    let mut y = -e;
+    while y <= e {
+        let mut x = -e;
+        while x <= e {
             if is_half(x, y) && in_strip(x, y, s, c, w) {
                 count += 1;
             }
-            y += 1;
+            x += 1;
         }
-        x += 1;
+        y += 1;
     }
     count
 }
 
-/// Pass 1: total number of stored points (P).
-pub const fn total_half_count<const N: usize>(w: f64) -> usize {
-    let mut total = 0;
-    let mut idx = 0;
-    while idx < stored_masks(N) {
-        total += half_count::<N>(idx, w);
-        idx += 1;
+/// Start offset of stored mask `idx` in the flat array. Each stored mask
+/// occupies `1 + half_count` slots (origin first, then the half-plane).
+const fn offset_of<const N: usize>(idx: usize, w: f64) -> usize {
+    let mut o = 0;
+    let mut i = 0;
+    while i < idx {
+        o += 1 + half_count::<N>(i, w);
+        i += 1;
     }
-    total
+    o
 }
 
-/// Pass 2: start offset of each stored mask in the flat array (K = stored_masks + 1).
-pub const fn build_offsets<const N: usize, const K: usize>(w: f64) -> [usize; K] {
-    assert!(K == stored_masks(N) + 1, "K must equal stored_masks(N) + 1");
-    let mut out = [0usize; K];
-    let mut idx = 0;
-    while idx < stored_masks(N) {
-        out[idx + 1] = out[idx] + half_count::<N>(idx, w);
-        idx += 1;
-    }
-    out
+/// Pass 1: total number of stored points (P), origins included.
+pub const fn total_points<const N: usize>(w: f64) -> usize {
+    offset_of::<N>(stored_masks(N), w)
 }
 
-/// alias to $(T, T)$
-pub type Point<T> = (T, T);
-
-/// Pass 3: fill the flat, exactly-sized point array (P = total_half_count).
+/// Pass 2: fill the flat, exactly-sized point array (P = total_points).
+/// Per stored mask: the origin, then the half-plane points in row-major order.
 pub const fn build_points<const N: usize, const P: usize>(w: f64) -> [Point<i8>; P] {
     let e = half_extent::<N>();
     let mut out = [(0i8, 0i8); P];
@@ -126,18 +86,23 @@ pub const fn build_points<const N: usize, const P: usize>(w: f64) -> [Point<i8>;
     while idx < stored_masks(N) {
         let t = stored_angle(N, idx);
         let (s, c) = (crate::util::sin(t), crate::util::cos(t));
-        let mut x = -e;
-        while x <= e {
-            let mut y = -e;
-            while y <= e {
+
+        assert!(k < P, "P is smaller than the number of points");
+        out[k] = (0, 0); // origin first
+        k += 1;
+
+        let mut y = -e;
+        while y <= e {
+            let mut x = -e;
+            while x <= e {
                 if is_half(x, y) && in_strip(x, y, s, c, w) {
                     assert!(k < P, "P is smaller than the number of points");
                     out[k] = (x as i8, y as i8);
                     k += 1;
                 }
-                y += 1;
+                x += 1;
             }
-            x += 1;
+            y += 1;
         }
         idx += 1;
     }
@@ -145,29 +110,80 @@ pub const fn build_points<const N: usize, const P: usize>(w: f64) -> [Point<i8>;
     out
 }
 
+/// Which D4 element rebuilds a window from its stored mask.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Id,
+    /// (x,y) -> (y,x)
+    Reflect,
+    /// (x,y) -> (-y,x)
+    Rotate,
+    /// reflection, then rotation: (x,y) -> (-x,y)
+    ReflectRotate,
+}
+
+/// Everything `iter_win` needs for one window, resolved at compile time.
+#[derive(Clone, Copy)]
+pub struct Plan {
+    start: u16,
+    end: u16,
+    kind: Kind,
+}
+
+/// Pass 3: one `Plan` per window q = 0..M (M = total_windows(N)).
+pub const fn build_plans<const N: usize, const M: usize>(w: f64) -> [Plan; M] {
+    let _ = stored_masks(N); // validates N
+    assert!(M == total_windows(N), "M must equal 2 * (N - 1)");
+    let h = N - 1; // m/2
+    let quarter = h / 2; // m/4 (N odd)
+    let mut out = [Plan { start: 0, end: 0, kind: Kind::Id }; M];
+    let mut q = 0;
+    while q < M {
+        let rotate = q >= h;
+        let r = if rotate { q - h } else { q };
+        let (idx, reflect) = if r <= quarter { (r, false) } else { (h - r, true) };
+        let start = offset_of::<N>(idx, w);
+        let end = offset_of::<N>(idx + 1, w);
+        assert!(end <= u16::MAX as usize, "too many points for u16 offsets");
+        let kind = match (reflect, rotate) {
+            (false, false) => Kind::Id,
+            (true, false) => Kind::Reflect,
+            (false, true) => Kind::Rotate,
+            (true, true) => Kind::ReflectRotate,
+        };
+        out[q] = Plan { start: start as u16, end: end as u16, kind };
+        q += 1;
+    }
+    out
+}
 
 /// Implements the $C_{ck}$ equation of [(Lee at al., 2020)](https://ieeexplore.ieee.org/document/8906002)
 ///
 /// Further described in: Enhanced Interferometric Phase Noise Filtering of the Refined InSAR Filter
 ///
-/// $C_{ck} = 1 / \sqrt{(cx - kx)^2 + (cy - ky)^2}$
-pub const fn cck_matrix<const SIZE : usize>() -> [[f64; SIZE]; SIZE] {
-    let mut matrix : [[f64; SIZE]; SIZE] = [[0.0; SIZE]; SIZE];
-    let center : isize = (SIZE / 2) as isize;
+/// $C_{ck} = 1 / \sqrt{(c_x - k_x)^2 + (c_y - k_y)^2}$
+///
+/// $C_{ck}$ depends only on $r^2 = \Delta x^2 + \Delta y^2$ (it is invariant under the
+/// whole $D_4$ group and more), so instead of the $N \times N$ matrix a radial table
+/// $T[r^2] = 1/\sqrt{r^2}$, $r^2 \in [0, 2e^2]$, $e = \lfloor N/2 \rfloor$, is stored.
+/// Lookup is $T[\Delta x^2 + \Delta y^2]$: no centre offset, no $|\cdot|$, no branches.
+///
+/// For $N = 11$: $2 \cdot 25 + 1 = 51$ entries instead of $121$.
+/// $T[0] = +\infty$ (centre pixel), as in the original matrix.
+pub const fn cck_len(n: usize) -> usize {
+    let e = n / 2;
+    2 * e * e + 1
+}
 
-    let mut i = 0;
-    while i < SIZE {
-        let mut j = 0;
-        while j < SIZE {
-            let x = (center - i as isize) as f64;
-            let y = (center - j as isize) as f64;
-            matrix[i][j] = 1.0 / crate::util::sqrt(x * x + y * y);
-            j += 1;
-        }
-        i += 1;
+/// Builds the radial table $T[r^2] = \frac{1}{\sqrt{r^2}}$ of length $R = $ [`cck_len`]$(N)$.
+pub const fn cck_table<const R: usize>() -> [f64; R] {
+    let mut t = [0.0; R];
+    let mut r2 = 0;
+    while r2 < R {
+        t[r2] = 1.0 / crate::util::sqrt(r2 as f64);
+        r2 += 1;
     }
-
-    return matrix;
+    t
 }
 
 // ---------------------------------------------------------------------------
@@ -294,55 +310,107 @@ const fn in_pre(x: i32, y: i32, verts: [Point<f64>; 3], quads: [[Point<f64>; 4];
     in_pre_base(x, y, verts, quads, t) || in_pre_base(-x, -y, verts, quads, t)
 }
 
-/// Pass 1: number of stored premask points (half-plane, origin excluded, clipped to $N \times N$).
+/// Pass 1: number of stored premask points: the origin + the half-plane,
+/// clipped to $N \times N$.
 pub const fn total_pre_count<const N: usize>(t: f64) -> usize {
     assert!(t >= 0.0, "premask thickness must be >= 0");
     let _ = stored_masks(N); // validates N
     let e = half_extent::<N>();
     let verts = pre_verts(N);
     let quads = stroke_quads(verts, t);
-    let mut count = 0;
-    let mut x = -e;
-    while x <= e {
-        let mut y = -e;
-        while y <= e {
+    let mut count = 1; // origin
+    let mut y = -e;
+    while y <= e {
+        let mut x = -e;
+        while x <= e {
             if is_half(x, y) && in_pre(x, y, verts, quads, t) {
                 count += 1;
             }
-            y += 1;
+            x += 1;
         }
-        x += 1;
+        y += 1;
     }
     count
 }
 
-/// Pass 2: fill the exactly-sized premask point array.
-pub const fn build_pre_points<const N: usize, const P: usize>(t: f64) -> [Point<i8>; P] {
+/// Pass 2: fill the exactly-sized premask point array (origin first, then row-major).
+pub const fn build_pre_points<const N: usize, const PP: usize>(t: f64) -> [Point<i8>; PP] {
     let e = half_extent::<N>();
     let verts = pre_verts(N);
     let quads = stroke_quads(verts, t);
-    let mut out = [(0i8, 0i8); P];
-    let mut k = 0;
-    let mut x = -e;
-    while x <= e {
-        let mut y = -e;
-        while y <= e {
+    let mut out = [(0i8, 0i8); PP];
+    let mut k = 1; // out[0] is the origin
+    let mut y = -e;
+    while y <= e {
+        let mut x = -e;
+        while x <= e {
             if is_half(x, y) && in_pre(x, y, verts, quads, t) {
-                assert!(k < P, "P is smaller than the number of premask points");
+                assert!(k < PP, "PP is smaller than the number of premask points");
                 out[k] = (x as i8, y as i8);
                 k += 1;
             }
-            y += 1;
+            x += 1;
         }
-        x += 1;
+        y += 1;
     }
-    assert!(k == P, "P does not match the number of premask points");
+    assert!(k == PP, "PP does not match the number of premask points");
     out
+}
+
+// ---------------------------------------------------------------------------
+// Runtime side: shared D4 walk (no per-point branches)
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn tf<const REFLECT: bool, const ROTATE: bool>(px: i8, py: i8) -> (i32, i32) {
+    let (mut x, mut y) = (px as i32, py as i32);
+    if REFLECT {
+        core::mem::swap(&mut x, &mut y); // reflection y = x
+    }
+    if ROTATE {
+        (x, y) = (-y, x); // 90° rotation
+    }
+    (x, y)
+}
+
+/// `pts[0]` must be the origin. Pass 1: every point. Pass 2: the 180° images
+/// of every point except the origin, in reverse so rows keep ascending.
+#[inline(always)]
+fn walk<const REFLECT: bool, const ROTATE: bool>(pts: &[Point<i8>], f: &mut impl FnMut(i32, i32)) {
+    for &(px, py) in pts {
+        let (x, y) = tf::<REFLECT, ROTATE>(px, py);
+        f(x, y);
+    }
+    for &(px, py) in pts[1..].iter().rev() {
+        let (x, y) = tf::<REFLECT, ROTATE>(px, py);
+        f(-x, -y); // 180° rotation (other half-plane)
+    }
+}
+
+#[inline(always)]
+fn dispatch(kind: Kind, pts: &[Point<i8>], f: &mut impl FnMut(i32, i32)) {
+    match kind {
+        Kind::Id => walk::<false, false>(pts, f),
+        Kind::Reflect => walk::<true, false>(pts, f),
+        Kind::Rotate => walk::<false, true>(pts, f),
+        Kind::ReflectRotate => walk::<true, true>(pts, f),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Runtime side: PreMask
 // ---------------------------------------------------------------------------
+
+/// Result of [`PreMask::narrow_down`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Narrowed {
+    /// Winning premask window / sector, 0..4.
+    pub sector: usize,
+    /// Representative fine window (centre of the sector): the initial window angle.
+    pub window: usize,
+    /// $\vert \langle e^{j\psi_z} \rangle \vert_{max}$, 0 if no sample was valid.
+    pub magnitude: f64,
+}
 
 /// 4 coarse directional windows, compressed with the same D4 logic as `MaskList`.
 ///
@@ -352,15 +420,27 @@ pub const fn build_pre_points<const N: usize, const P: usize>(t: f64) -> [Point<
 ///   * q = 2: 90° rotation               (90°..135°)
 ///   * q = 3: reflection, then rotation  (135°..180°)
 /// Each window is wedge ∪ -wedge (180° rotation).
+///
+/// `PP` (stored points, origin included) is a const parameter, so every
+/// window has a compile-time trip count.
 #[derive(Clone, Copy)]
-pub struct PreMask {
-    n: usize,
-    points: &'static [Point<i8>],
+pub struct PreMask<const N: usize, const PP: usize> {
+    points: &'static [Point<i8>; PP],
 }
 
-impl PreMask {
-    pub const fn new(n: usize, points: &'static [Point<i8>]) -> Self {
-        Self { n, points }
+const fn pre_kind(q: usize) -> Kind {
+    match q {
+        0 => Kind::Id,
+        1 => Kind::Reflect,
+        2 => Kind::Rotate,
+        3 => Kind::ReflectRotate,
+        _ => panic!("premask index out of range"),
+    }
+}
+
+impl<const N: usize, const PP: usize> PreMask<N, PP> {
+    pub const fn new(points: &'static [Point<i8>; PP]) -> Self {
+        Self { points }
     }
 
     pub const fn num_windows(&self) -> usize {
@@ -369,37 +449,19 @@ impl PreMask {
 
     /// Bytes of point storage actually kept in memory.
     pub const fn stored_bytes(&self) -> usize {
-        self.points.len() * core::mem::size_of::<Point<i8>>()
+        PP * core::mem::size_of::<Point<i8>>()
     }
 
-    /// (reflect, rotate) flags for window q.
-    const fn resolve(&self, q: usize) -> (bool, bool) {
-        assert!(q < PRE_WINDOWS, "premask index out of range");
-        (q % 2 == 1, q >= 2)
-    }
-
-    /// Size of window q (origin + both halves).
+    /// Size of every window (origin + both halves).
     pub const fn len(&self, q: usize) -> usize {
-        let _ = self.resolve(q);
-        1 + 2 * self.points.len()
+        let _ = pre_kind(q);
+        2 * PP - 1
     }
 
     /// Visit every relative coordinate (x, y) of premask window q.
     #[inline]
     pub fn iter_win(&self, q: usize, mut f: impl FnMut(i32, i32)) {
-        let (reflect, rotate) = self.resolve(q);
-        f(0, 0);
-        for &(px, py) in self.points {
-            let (mut x, mut y) = (px as i32, py as i32);
-            if reflect {
-                core::mem::swap(&mut x, &mut y);
-            }
-            if rotate {
-                (x, y) = (-y, x);
-            }
-            f(x, y);
-            f(-x, -y);
-        }
+        dispatch(pre_kind(q), self.points, &mut f);
     }
 
     /// Visit every coordinate of all 4 premask windows.
@@ -407,7 +469,6 @@ impl PreMask {
     pub fn iter_all(&self, mut f: impl FnMut(i32, i32)) {
         for q in 0..PRE_WINDOWS {
             self.iter_win(q, &mut f);
-            println!("\n")
         }
     }
 
@@ -415,7 +476,7 @@ impl PreMask {
 
     /// Fine windows per sector: m/4 = (N-1)/2.
     pub const fn windows_per_sector(&self) -> usize {
-        (self.n - 1) / 2
+        (N - 1) / 2
     }
 
     /// First fine window of sector `s`.
@@ -432,18 +493,23 @@ impl PreMask {
     /// Candidate fine window `i` (0..sector_len) of sector `s`; wraps mod m ($\theta$ is mod $\pi$).
     pub const fn sector_window(&self, s: usize, i: usize) -> usize {
         assert!(i < self.sector_len(), "candidate index out of range");
-        (self.sector_start(s) + i) % total_windows(self.n)
+        (self.sector_start(s) + i) % total_windows(N)
+    }
+
+    /// Fine window closest to the centre of sector `s` (ties round up).
+    pub const fn sector_center_window(&self, s: usize) -> usize {
+        (self.sector_start(s) + (self.windows_per_sector() + 1) / 2) % total_windows(N)
     }
 
     /// Primary sector of fine window q (border windows go to the sector they start).
     pub const fn sector_of(&self, q: usize) -> usize {
-        assert!(q < total_windows(self.n), "window index out of range");
+        assert!(q < total_windows(N), "window index out of range");
         q / self.windows_per_sector()
     }
 
     /// Whether fine window q is a candidate of sector s (border windows belong to two sectors).
     pub const fn sector_contains(&self, s: usize, q: usize) -> bool {
-        let m = total_windows(self.n);
+        let m = total_windows(N);
         (q + m - self.sector_start(s)) % m <= self.windows_per_sector()
     }
 
@@ -454,6 +520,55 @@ impl PreMask {
             f(self.sector_window(s, i));
         }
     }
+
+    // ---- coarse selection (Lee et al., 2020, Sec. III) ----------------
+
+    /// For each premask window, averages the samples returned by
+    /// `get(dx, dy)` (relative to the centre pixel, `None` = outside the
+    /// image) and keeps the window with the largest
+    /// $\vert \langle e^{j\psi_z} \rangle \vert$.
+    /// On ties the lowest window wins.
+    pub fn narrow_down_with(&self, mut get: impl FnMut(i32, i32) -> Option<Complex64>) -> Narrowed {
+        let (mut best_q, mut best) = (0usize, -1.0f64); // best = |mean|^2
+        for q in 0..PRE_WINDOWS {
+            let (mut sum, mut cnt) = (Complex64::new(0.0, 0.0), 0u32);
+            self.iter_win(q, |dx, dy| {
+                if let Some(v) = get(dx, dy) {
+                    sum += v;
+                    cnt += 1;
+                }
+            });
+            if cnt > 0 {
+                let n = cnt as f64;
+                let m2 = sum.norm_sqr() / (n * n);
+                if m2 > best {
+                    best = m2;
+                    best_q = q;
+                }
+            }
+        }
+        Narrowed {
+            sector: best_q,
+            window: self.sector_center_window(best_q),
+            magnitude: if best > 0.0 { best.sqrt() } else { 0.0 },
+        }
+    }
+
+    /// [`narrow_down_with`](Self::narrow_down_with) on an image of
+    /// $e^{j\psi_z}$ centred at column `i`, row `j`. Pixels outside the image
+    /// are skipped and each mean uses its number of valid samples.
+    pub fn narrow_down<S: Data<Elem = Complex64>>(
+        &self,
+        z: &ArrayBase<S, Ix2>,
+        i: usize,
+        j: usize,
+    ) -> Narrowed {
+        self.narrow_down_with(|dx, dy| {
+            let px = i.checked_add_signed(dx as isize)?;
+            let py = j.checked_add_signed(dy as isize)?;
+            z.get((py, px)).copied()
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -461,41 +576,52 @@ impl PreMask {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-pub struct MaskList<const N: usize> {
-    n: usize,
+pub struct MaskList<const N: usize, const PP: usize> {
     points: &'static [Point<i8>],
-    offsets: &'static [usize],
-    pub cck: &'static [[f64; N]; N],
+    plans: &'static [Plan],
+    /// Radial $C_{ck}$ table, see [`cck_table`]; read it with [`MaskList::cck`].
+    cck: &'static [f64],
     /// 4 coarse windows that pick the sector; see `PreMask`.
-    pub pre: PreMask,
+    pub pre: PreMask<N, PP>,
 }
 
-#[derive(Clone, Copy)]
-struct Resolved {
-    idx: usize,     // which stored mask
-    reflect: bool,  // apply (x,y) -> (y,x)
-    rotate: bool,   // apply (x,y) -> (-y,x)
-}
-
-impl<const N: usize> MaskList<N> {
+impl<const N: usize, const PP: usize> MaskList<N, PP> {
     pub const fn new(
-        n: usize,
         points: &'static [Point<i8>],
-        offsets: &'static [usize],
-        cck: &'static [[f64; N]; N],
-        pre: PreMask,
+        plans: &'static [Plan],
+        cck: &'static [f64],
+        pre: PreMask<N, PP>,
     ) -> Self {
-        Self { n, points, offsets, cck, pre }
+        assert!(cck.len() == cck_len(N), "cck table must have 2e^2 + 1 entries");
+        Self { points, plans, cck, pre }
+    }
+
+    /// $C_{ck}(\Delta x, \Delta y) = \frac{1}{\sqrt{\Delta x^2 + \Delta y^2}}$ for an offset
+    /// inside the $N \times N$ window (e.g. the ones given by `iter_win`).
+    #[inline(always)]
+    pub fn cck(&self, dx: i32, dy: i32) -> f64 {
+        self.cck[(dx * dx + dy * dy) as usize]
+    }
+
+    /// The radial table $T[r^2]$ itself.
+    pub const fn cck_table(&self) -> &'static [f64] {
+        self.cck
     }
 
     /// m = 2(N-1) directional windows, q = 0..m.
     pub const fn num_windows(&self) -> usize {
-        total_windows(self.n)
+        total_windows(N)
+    }
+
+    /// Angle of window $q$: $\theta_q = \frac{q\pi}{m}$.
+    pub const fn angle(&self, q: usize) -> f64 {
+        stored_angle(N, q)
     }
 
     /// Bytes of point storage actually kept in memory (masks + premask).
     pub const fn stored_bytes(&self) -> usize {
         self.points.len() * core::mem::size_of::<Point<i8>>() + self.pre.stored_bytes()
+            + self.cck.len() * core::mem::size_of::<f64>()
     }
 
     /// Premask (coarse window) whose sector contains fine window q.
@@ -503,42 +629,17 @@ impl<const N: usize> MaskList<N> {
         self.pre.sector_of(q)
     }
 
-    /// Map window q onto (stored mask, reflection?, rotation?).
-    const fn resolve(&self, q: usize) -> Resolved {
-        let h = self.n - 1; // m/2
-        assert!(q < 2 * h, "window index out of range");
-        let quarter = h / 2; // m/4 (N odd)
-        let rotate = q >= h;
-        let r = if rotate { q - h } else { q };
-        if r <= quarter {
-            Resolved { idx: r, reflect: false, rotate }
-        } else {
-            Resolved { idx: h - r, reflect: true, rotate }
-        }
-    }
-
     /// |S1| for window q (origin + both halves).
     pub const fn len(&self, q: usize) -> usize {
-        let r = self.resolve(q);
-        1 + 2 * (self.offsets[r.idx + 1] - self.offsets[r.idx])
+        let p = self.plans[q];
+        2 * (p.end - p.start) as usize - 1
     }
 
     /// Visit every relative coordinate (x, y) of S1 for window q.
     #[inline]
     pub fn iter_win(&self, q: usize, mut f: impl FnMut(i32, i32)) {
-        let r = self.resolve(q);
-        f(0, 0); // hard-coded centre
-        for &(px, py) in &self.points[self.offsets[r.idx]..self.offsets[r.idx + 1]] {
-            let (mut x, mut y) = (px as i32, py as i32);
-            if r.reflect {
-                core::mem::swap(&mut x, &mut y); // reflection y = x
-            }
-            if r.rotate {
-                (x, y) = (-y, x); // 90° rotation
-            }
-            f(x, y);
-            f(-x, -y); // 180° rotation (other half-plane)
-        }
+        let p = self.plans[q];
+        dispatch(p.kind, &self.points[p.start as usize..p.end as usize], &mut f);
     }
 
     /// Visit every relative coordinate (x, y) of S1 for all window
@@ -546,26 +647,15 @@ impl<const N: usize> MaskList<N> {
     pub fn iter_all(&self, mut f: impl FnMut(i32, i32)) {
         for i in 0..self.num_windows() {
             self.iter_win(i, &mut f);
-            println!("\n")
         }
     }
 
-    /// Visit every relative coordinate (x, y) of S1 for window q.
+    /// Visit every relative coordinate (x, y) of S1 for window q, handing
+    /// `f` the accumulator `res[q]`.
     #[inline]
     pub fn iter_win_idx<T, const SIZE: usize>(&self, q: usize, res: &mut [T; SIZE], mut f: impl FnMut(i32, i32, &mut T)) {
-        let r = self.resolve(q);
-        f(0, 0, &mut res[0]); // hard-coded centre
-        for &(px, py) in &self.points[self.offsets[r.idx]..self.offsets[r.idx + 1]] {
-            let (mut x, mut y) = (px as i32, py as i32);
-            if r.reflect {
-                core::mem::swap(&mut x, &mut y); // reflection y = x
-            }
-            if r.rotate {
-                (x, y) = (-y, x); // 90° rotation
-            }
-            f(x, y, &mut res[q]);
-            f(-x, -y, &mut res[q]); // 180° rotation (other half-plane)
-        }
+        let acc = &mut res[q];
+        self.iter_win(q, |x, y| f(x, y, acc));
     }
 
     #[inline]
@@ -589,10 +679,11 @@ impl<const N: usize> MaskList<N> {
     ) -> f64 {
         let (mut sum, mut cnt) = (0.0, 0usize);
         self.iter_win(q, |dx, dy| {
-            let px = i as isize + dx as isize;
-            let py = j as isize + dy as isize;
-            if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
-                sum += img[py as usize * width + px as usize];
+            // $(p_x, p_y) = (i + \Delta x,\ j + \Delta y) \in [0, W) \times [0, H)$
+            if let (Some(px), Some(py)) = (i.checked_add_signed(dx as isize), j.checked_add_signed(dy as isize))
+                && px < width && py < height
+            {
+                sum += img[py * width + px];
                 cnt += 1;
             }
         });
@@ -612,15 +703,14 @@ macro_rules! mask_list {
         mask_list!($n, $w, PRE_THICKNESS)
     };
     ($n:expr, $w:expr, $t:expr) => {{
-        const P: usize = total_half_count::<{ $n }>($w);
-        const K: usize = stored_masks($n) + 1;
+        const P: usize = total_points::<{ $n }>($w);
+        const M: usize = total_windows($n);
         const PTS: [Point<i8>; P] = build_points::<{ $n }, P>($w);
-        const OFFS: [usize; K] = build_offsets::<{ $n }, K>($w);
-        const CCK : [[f64; $n];  $n] = cck_matrix::<{$n}>();
+        const PLANS: [Plan; M] = build_plans::<{ $n }, M>($w);
+        const CCK: [f64; cck_len($n)] = cck_table::<{ cck_len($n) }>();
         const PP: usize = total_pre_count::<{ $n }>($t);
         const PRE_PTS: [Point<i8>; PP] = build_pre_points::<{ $n }, PP>($t);
-        const PRE: PreMask = PreMask::new($n, &PRE_PTS);
-        MaskList::new($n, &PTS, &OFFS, &CCK, PRE)
+        MaskList::<{ $n }, PP>::new(&PTS, &PLANS, &CCK, PreMask::new(&PRE_PTS))
     }};
 }
 
@@ -631,14 +721,14 @@ macro_rules! mask_list {
 /// dim is the $N\timesN$ dimension
 /// w is the thickness
 /// w is the mask structure itself
-pub struct Window<const N: usize> {
+pub struct Window<const N: usize, const PP: usize> {
     dim: usize,
     w: f64,
-    mask: MaskList<N>
+    mask: MaskList<N, PP>
 }
 
-impl<const N: usize> Window<N> {
-    pub const fn new(w: f64, mask: MaskList<N>) -> Self {
+impl<const N: usize, const PP: usize> Window<N, PP> {
+    pub const fn new(w: f64, mask: MaskList<N, PP>) -> Self {
         Self {
             dim: N,
             w,
@@ -653,9 +743,9 @@ impl<const N: usize> Window<N> {
     }
 }  
 
-// Dereferences the Window<N> structure into a MaskList<N>, this enables internal acess to MaskList methods 
-impl<const N: usize> Deref for Window<N> {
-    type Target = MaskList<N>;
+// Dereferences the Window<N, PP> structure into a MaskList<N, PP>, this enables internal acess to MaskList methods 
+impl<const N: usize, const PP: usize> Deref for Window<N, PP> {
+    type Target = MaskList<N, PP>;
 
     fn deref(&self) -> &Self::Target {
         &self.mask
@@ -673,24 +763,30 @@ macro_rules! make_window {
     };
 }
 
+/// Premask points (origin included) of the predefined $11\times11$ window.
+pub const PRE_POINTS_11X11: usize = total_pre_count::<11>(PRE_THICKNESS);
+/// Premask points (origin included) of the predefined $9\times9$ window.
+pub const PRE_POINTS_9X9: usize = total_pre_count::<9>(PRE_THICKNESS);
+
 /// Predefined $11\times11$ window
 ///
 /// # $11 \times 11$ Windows 
 /// ![# $11 \times 11$](https://habdig7oficial.github.io/Lee_Refined_Filter_v2/window11x11.png)
 /// # $11 \times 11$ Pre Windows
 /// ![# $11 \times 11$](https://habdig7oficial.github.io/Lee_Refined_Filter_v2/window11x11_pre.png)
-pub const WINDOW11X11: Window<11> = make_window!(11, 3.0);
+pub const WINDOW11X11: Window<11, PRE_POINTS_11X11> = make_window!(11, 3.0);
 /// Predefined $9\times9$ window
 ///
 /// # $9 \times 9$ Windows 
 /// ![# $9 \times 9$](https://habdig7oficial.github.io/Lee_Refined_Filter_v2/window9x9.png)
 /// # $9 \times 9$ Pre Windows
 /// ![# 9 \times 9$](https://habdig7oficial.github.io/Lee_Refined_Filter_v2/window9x9_pre.png)
-pub const WINDOW9X9: Window<9> = make_window!(9, 3.0);
+pub const WINDOW9X9: Window<9, PRE_POINTS_9X9> = make_window!(9, 3.0);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndarray::Array2;
 
     fn direct<const N: usize>(q: usize, w: f64) -> Vec<(i32, i32)> {
         let t = (q as f64) * PI / (total_windows(N) as f64);
@@ -708,7 +804,7 @@ mod tests {
         v
     }
 
-    fn derived<const N: usize>(mask_lst: &MaskList<N>, q: usize) -> Vec<(i32, i32)> {
+    fn derived<const N: usize, const PP: usize>(mask_lst: &MaskList<N, PP>, q: usize) -> Vec<(i32, i32)> {
         let mut v = Vec::new();
         mask_lst.iter_win(q, |x, y| v.push((x, y)));
         v.sort();
@@ -733,6 +829,20 @@ mod tests {
         check!(11, 3.0);
         check!(11, 1.5);
         check!(21, 3.0);
+    }
+
+    #[test]
+    fn cck_table_matches_matrix() {
+        let m = mask_list!(11, 3.0);
+        assert_eq!(m.cck_table().len(), 51);
+        for dy in -5i32..=5 {
+            for dx in -5i32..=5 {
+                // same formula as the old $N \times N$ `cck_matrix`
+                let (x, y) = (dx as f64, dy as f64);
+                let want = 1.0 / crate::util::sqrt(x * x + y * y);
+                assert_eq!(m.cck(dx, dy), want, "dx={dx} dy={dy}");
+            }
+        }
     }
 
     // ---- PreMask ------------------------------------------------------
@@ -798,7 +908,7 @@ mod tests {
             let s = m.premask_of(q);
             assert!(m.pre.sector_contains(s, q));
             // angle of window q lies inside the angular range of its sector
-            let th = q as f64 * PI / mm as f64;
+            let th = m.angle(q);
             assert!(th >= s as f64 * PI / 4.0 - 1e-12 && th <= (s + 1) as f64 * PI / 4.0 + 1e-12);
         }
         for s in 0..PRE_WINDOWS {
@@ -806,6 +916,29 @@ mod tests {
             m.pre.iter_sector(s, |q| got.push(q));
             assert_eq!(got.len(), m.pre.sector_len());
             assert!(got.iter().all(|&q| m.pre.sector_contains(s, q)));
+            assert!(m.pre.sector_contains(s, m.pre.sector_center_window(s)));
         }
+    }
+
+    #[test]
+    fn narrow_down_picks_the_coherent_sector() {
+        let m = mask_list!(11, 3.0);
+        let (c, size) = (10i32, 21usize);
+        for target in 0..PRE_WINDOWS {
+            // +1 on the target footprint, -1 everywhere else
+            let mut z = Array2::from_elem((size, size), Complex64::new(-1.0, 0.0));
+            m.pre.iter_win(target, |dx, dy| {
+                z[((c + dy) as usize, (c + dx) as usize)] = Complex64::new(1.0, 0.0);
+            });
+            let r = m.pre.narrow_down(&z, c as usize, c as usize);
+            assert_eq!(r.sector, target);
+            assert!((r.magnitude - 1.0).abs() < 1e-12);
+            assert!(m.pre.sector_contains(r.sector, r.window));
+        }
+
+        // image corner: out-of-image samples are skipped, no panic
+        let z = Array2::from_elem((5, 5), Complex64::new(1.0, 0.0));
+        let r = m.pre.narrow_down(&z, 0, 0);
+        assert!((r.magnitude - 1.0).abs() < 1e-12);
     }
 }
