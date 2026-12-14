@@ -7,10 +7,13 @@ use std::{env, path::PathBuf};
 /// - `n`: axis bound so each subplot spans `[-n, n]` on both X and Y.
 /// - `cols`: number of columns in the composite grid (rows are computed automatically).
 /// - `out_path`: output file path (e.g. `"windows_composite.png"`).
+/// - `omni`: index of the $5 \times 5$ omnidirectional window $\Omega$ (drawn last, captioned
+///   "Omni" in red), or `None` when the set has no such window (premask).
 pub fn plot_windows_with<NW, IW>(
     n: i8,
     cols: usize,
     out_path: &str,
+    omni: Option<usize>,
     mut num_windows: NW,
     mut iter_win: IW,
 ) -> Result<(), Box<dyn std::error::Error>>
@@ -50,9 +53,11 @@ where
             points.push((x as i8, y as i8));
         });
 
+        let is_omni = omni == Some(win_idx);
+        let color = if is_omni { RED } else { BLUE };
         let mut chart = ChartBuilder::on(area)
             .caption(
-                format!("Win {win_idx}"),
+                if is_omni { format!("Omni (Win {win_idx})") } else { format!("Win {win_idx}") },
                 ("sans-serif", 14).into_font(),
             )
             .margin(8)
@@ -74,7 +79,7 @@ where
         chart.draw_series(
             points
                 .iter()
-                .map(|&(x, y)| Circle::new((x as i32, y as i32), 3, BLUE.filled())),
+                .map(|&(x, y)| Circle::new((x as i32, y as i32), 3, color.filled())),
         )?;
     }
 
@@ -92,7 +97,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         5,
         5,
         &PathBuf::from(&path).join("window11x11.png").to_string_lossy(),
-        || WINDOW11X11.num_windows(),
+        Some(WINDOW11X11.omni()),
+        // $m$ directional windows + $\Omega$ at index $m$
+        || WINDOW11X11.num_windows() + 1,
         |win_idx, push| {
             WINDOW11X11.iter_win(win_idx, |x, y| push(x as i32, y as i32));
         },
@@ -102,6 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         5,
         5,
         &PathBuf::from(&path).join("window11x11_pre.png").to_string_lossy(),
+        None,
         || WINDOW11X11.pre.num_windows(),
         |win_idx, push| {
             WINDOW11X11.pre.iter_win(win_idx, |x, y| push(x as i32, y as i32));
@@ -112,7 +120,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         4,
         4,
         &PathBuf::from(&path).join("window9x9.png").to_string_lossy(),
-        || WINDOW9X9.num_windows(),
+        Some(WINDOW9X9.omni()),
+        // $m$ directional windows + $\Omega$ at index $m$
+        || WINDOW9X9.num_windows() + 1,
         |win_idx, push| {
             WINDOW9X9.iter_win(win_idx, |x, y| push(x as i32, y as i32));
         },
@@ -122,6 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         4,
         4,
         &PathBuf::from(&path).join("window9x9_pre.png").to_string_lossy(),
+        None,
         || WINDOW9X9.pre.num_windows(),
         |win_idx, push| {
             WINDOW9X9.pre.iter_win(win_idx, |x, y| push(x as i32, y as i32));

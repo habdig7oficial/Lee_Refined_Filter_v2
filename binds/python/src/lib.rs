@@ -4,7 +4,7 @@ mod filter {
     use pyo3::exceptions::{PyIndexError, PyValueError};
     use numpy::{PyReadonlyArray2, PyArray2, IntoPyArray, PyArrayMethods, PyUntypedArrayMethods};
     use num_complex::{Complex32, Complex64, Complex};
-    use numpy::ndarray::Array2;
+    use numpy::ndarray::{Array2, ArrayView2};
     use lib::{mask_list, Cancelled, model::vieira::{*, geometry::*}};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -27,16 +27,18 @@ mod filter {
         fn premask_of(&self, q: usize) -> usize;
         fn sector_windows(&self, s: usize) -> Vec<usize>;
         fn narrow_down(&self, get: &mut dyn FnMut(i32, i32) -> Option<Complex64>) -> Narrowed;
-        fn mean_at(&self, q: usize, img: &[f64], width: usize, height: usize, i: usize, j: usize) -> f64;
+        fn omni(&self) -> usize;
+        fn fits(&self, dim: (usize, usize), i: usize, j: usize) -> bool;
+        fn mean_at(&self, q: usize, img: ArrayView2<'_, f64>, i: usize, j: usize) -> f64;
         fn cck(&self) -> Vec<f64>;
         fn stored_bytes(&self) -> usize;
         /// [`lib::sar_filter`] with this mask set as the window.
-        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled>;
+        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
         /// [`lib::sar_filter_par`] with this mask set as the window.
-        fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled>;
+        fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
         /// [`lib::sar_filter_burn`] with this mask set as the window.
         #[cfg(feature = "burn")]
-        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled>;
+        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
     }
 
     impl<const N: usize, const PP: usize> DynMask for MaskList<N, PP> {
@@ -64,8 +66,10 @@ mod filter {
         fn narrow_down(&self, get: &mut dyn FnMut(i32, i32) -> Option<Complex64>) -> Narrowed {
             self.pre.narrow_down_with(get)
         }
-        fn mean_at(&self, q: usize, img: &[f64], width: usize, height: usize, i: usize, j: usize) -> f64 {
-            MaskList::mean_at(self, q, img, width, height, i, j)
+        fn omni(&self) -> usize { MaskList::omni(self) }
+        fn fits(&self, dim: (usize, usize), i: usize, j: usize) -> bool { MaskList::<N, PP>::fits(dim, i, j) }
+        fn mean_at(&self, q: usize, img: ArrayView2<'_, f64>, i: usize, j: usize) -> f64 {
+            MaskList::mean_at(self, q, &img, i, j)
         }
         /// Expands the radial table back to the $N \times N$ matrix (row $= \Delta y$).
         fn cck(&self) -> Vec<f64> {
@@ -75,14 +79,14 @@ mod filter {
                 .collect()
         }
         fn stored_bytes(&self) -> usize { MaskList::stored_bytes(self) }
-        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled> {
+        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
             lib::sar_filter_cancellable(self, arr, rows, cols, cancel)
         }
-        fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled> {
+        fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
             lib::sar_filter_par_cancellable(self, arr, rows, cols, block, cancel)
         }
         #[cfg(feature = "burn")]
-        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled> {
+        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
             lib::sar_filter_burn_cancellable(self, arr, rows, cols, dev, cancel)
         }
     }
@@ -125,7 +129,7 @@ mod filter {
     /// Outcome of [`run_with_fallback`].
     enum Run {
         /// Result and the device that produced it.
-        Done(Array2<Narrowed>, &'static str),
+        Done(Array2<Selected>, &'static str),
         /// The cancel flag was set (Ctrl-C).
         Cancelled,
         /// Every device failed.
@@ -192,16 +196,21 @@ mod filter {
         })
     }
 
-    /// Splits [`Narrowed`] results into `(sector, window, magnitude)` NumPy arrays.
-    fn narrowed_to_py<'py>(py: Python<'py>, r: Array2<Narrowed>) -> NarrowedArrays<'py> {
+    /// Splits [`Selected`] results into the NumPy arrays
+    /// `(sector, initial_window, premask_magnitude, window, magnitude)`.
+    fn selected_to_py<'py>(py: Python<'py>, r: Array2<Selected>) -> SelectedArrays<'py> {
         (
-            r.mapv(|n| n.sector).into_pyarray(py),
-            r.mapv(|n| n.window).into_pyarray(py),
-            r.mapv(|n| n.magnitude).into_pyarray(py),
+            r.mapv(|s| s.coarse.sector).into_pyarray(py),
+            r.mapv(|s| s.coarse.window).into_pyarray(py),
+            r.mapv(|s| s.coarse.magnitude).into_pyarray(py),
+            r.mapv(|s| s.window).into_pyarray(py),
+            r.mapv(|s| s.magnitude).into_pyarray(py),
         )
     }
 
-    type NarrowedArrays<'py> = (Bound<'py, PyArray2<usize>>, Bound<'py, PyArray2<usize>>, Bound<'py, PyArray2<f64>>);
+    type UsizeArray<'py> = Bound<'py, PyArray2<usize>>;
+    type F64Array<'py> = Bound<'py, PyArray2<f64>>;
+    type SelectedArrays<'py> = (UsizeArray<'py>, UsizeArray<'py>, F64Array<'py>, UsizeArray<'py>, F64Array<'py>);
 
     /// Generates `lookup(n)`: one `static` `MaskList<n, PP>` per supported $N$,
     /// all built at compile time.
@@ -241,6 +250,11 @@ mod filter {
             if q < self.inner.num_windows() { Ok(()) }
             else { Err(PyIndexError::new_err(format!("window {q} out of range 0..{}", self.inner.num_windows()))) }
         }
+        /// Like `check_q`, but also accepts the omnidirectional window $q_\Omega = m$.
+        fn check_q_omni(&self, q: usize) -> PyResult<()> {
+            if q <= self.inner.omni() { Ok(()) }
+            else { Err(PyIndexError::new_err(format!("window {q} out of range 0..={}", self.inner.omni()))) }
+        }
         fn check_s(s: usize) -> PyResult<()> {
             if s < PRE_WINDOWS { Ok(()) }
             else { Err(PyIndexError::new_err(format!("sector {s} out of range 0..{PRE_WINDOWS}"))) }
@@ -277,11 +291,15 @@ mod filter {
         /// $\theta_q = \frac{q\pi}{m}$.
         fn angle(&self, q: usize) -> PyResult<f64> { self.check_q(q)?; Ok(self.inner.angle(q)) }
 
-        /// $\vert S_1(\theta_q) \vert$.
-        fn len(&self, q: usize) -> PyResult<usize> { self.check_q(q)?; Ok(self.inner.len(q)) }
+        /// Index of the $5 \times 5$ omnidirectional window $\Omega$: $q_\Omega = m$.
+        #[getter]
+        fn omni(&self) -> usize { self.inner.omni() }
 
-        /// Relative offsets $(\Delta x, \Delta y)$ of $S_1(\theta_q)$.
-        fn window(&self, q: usize) -> PyResult<Vec<(i32, i32)>> { self.check_q(q)?; Ok(self.inner.window(q)) }
+        /// $\vert S_1(\theta_q) \vert$, or $\vert \Omega \vert = 25$ for $q = q_\Omega$.
+        fn len(&self, q: usize) -> PyResult<usize> { self.check_q_omni(q)?; Ok(self.inner.len(q)) }
+
+        /// Relative offsets $(\Delta x, \Delta y)$ of $S_1(\theta_q)$, or of $\Omega$ for $q = q_\Omega$.
+        fn window(&self, q: usize) -> PyResult<Vec<(i32, i32)>> { self.check_q_omni(q)?; Ok(self.inner.window(q)) }
 
         fn __getitem__(&self, q: usize) -> PyResult<Vec<(i32, i32)>> { self.window(q) }
 
@@ -315,13 +333,18 @@ mod filter {
             (r.sector, r.window, r.magnitude)
         }
 
-        /// Mean of `img` over $S_1(\theta_q)$ centred at column `i`, row `j`
-        /// (out-of-image samples skipped).
+        /// Mean of `img` over window $q$ ($S_1(\theta_q)$, or $\Omega$ for $q = q_\Omega$)
+        /// centred at column `i`, row `j`. The whole $N \times N$ window must lie inside `img`
+        /// (`IndexError` otherwise); any memory layout is accepted.
         fn mean_at(&self, q: usize, img: PyReadonlyArray2<f64>, i: usize, j: usize) -> PyResult<f64> {
-            self.check_q(q)?;
-            let (h, w) = { let s = img.shape(); (s[0], s[1]) };
-            let data = img.as_slice().map_err(|_| PyValueError::new_err("img must be C-contiguous"))?;
-            Ok(self.inner.mean_at(q, data, w, h, i, j))
+            self.check_q_omni(q)?;
+            let img = img.as_array();
+            if !self.inner.fits(img.dim(), i, j) {
+                return Err(PyIndexError::new_err(format!(
+                    "window centred at (col {i}, row {j}) leaves the {:?} image", img.dim()
+                )));
+            }
+            Ok(self.inner.mean_at(q, img, i, j))
         }
 
         /// $C_{ck} = \frac{1}{\sqrt{(c_x - k_x)^2 + (c_y - k_y)^2}}$ as an $N \times N$ array.
@@ -341,7 +364,7 @@ mod filter {
             z: PyReadonlyArray2<Complex32>,
             device: &str,
             block: (usize, usize),
-        ) -> PyResult<NarrowedArrays<'py>> {
+        ) -> PyResult<SelectedArrays<'py>> {
             if !DEVICES.contains(&device) {
                 return Err(PyValueError::new_err(format!("device must be one of {DEVICES:?}, got {device:?}")));
             }
@@ -356,7 +379,7 @@ mod filter {
                 PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), &msg, 1)?;
             }
             match r {
-                Run::Done(r, _) => Ok(narrowed_to_py(py, r)),
+                Run::Done(r, _) => Ok(selected_to_py(py, r)),
                 // Only reachable if the flag was set without a pending signal exception.
                 Run::Cancelled => Err(pyo3::exceptions::PyKeyboardInterrupt::new_err("sar_filter cancelled")),
                 Run::Failed => Err(pyo3::exceptions::PyRuntimeError::new_err(format!("sar_filter failed: {}", why.join("; ")))),
@@ -428,12 +451,21 @@ mod filter {
         PyArray2::from_vec2(py, &res).unwrap()
     }*/
 
-    /// Coarse direction selection of the refined Lee filter with an $N \times N$ window
-    /// (`size` $= N$, odd, in `MaskList.supported_sizes()`).
+    /// Window selection of the refined Lee filter (Lee et al., 2020) with an $N \times N$ window
+    /// (`size` $= N$, odd, in `MaskList.supported_sizes()`): the coarse premask direction, then
+    /// directional window vs. the $5 \times 5$ omnidirectional one.
     ///
     /// With $e = \lfloor N/2 \rfloor$, only the centres whose whole window lies inside the image
     /// are visited: column $i \in [e, C - e)$, row $j \in [e, R - e)$. Returns
-    /// `(sector, window, magnitude)`, three arrays of shape $(R - 2e, C - 2e)$ where
+    /// `(sector, initial_window, premask_magnitude, window, magnitude)`:
+    ///
+    /// * `sector`, `initial_window`, `premask_magnitude`: the coarse step,
+    ///   $\vert \langle e^{j\psi_z} \rangle \vert_{max}$ over the 4 premask windows;
+    /// * `window`: the window used for filtering, a directional $q \in [0, m)$ or
+    ///   $q_\Omega = m$ (`MaskList.omni`);
+    /// * `magnitude`: $\vert \langle e^{j\psi_z} \rangle \vert$ over `window`;
+    ///
+    /// five arrays of shape $(R - 2e, C - 2e)$ where
     /// `[r, c]` belongs to pixel $(j, i) = (r + e, c + e)$ (empty if the image is smaller than
     /// the window). Pad the input by $e$ (e.g. `numpy.pad(z, e, mode="symmetric")`) to get one
     /// result per original pixel.
@@ -454,7 +486,7 @@ mod filter {
         size: usize,
         device: &str,
         block: (usize, usize),
-    ) -> PyResult<NarrowedArrays<'py>> {
+    ) -> PyResult<SelectedArrays<'py>> {
         PyMaskList::new(size)?.sar_filter(py, ptr, device, block)
     }
 

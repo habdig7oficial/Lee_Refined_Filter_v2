@@ -28,11 +28,16 @@ def has_parallel():
 def test_sar_filter_shape_and_bounds(size):
     e = size // 2
     rows, cols = 3 * size, 2 * size + 3
-    sector, window, magnitude = filter.sar_filter(image(rows, cols), size=size)
+    out = filter.sar_filter(image(rows, cols), size=size)
+    sector, initial, pre_mag, window, magnitude = out
     # Only centres $i \in [e, C - e)$, $j \in [e, R - e)$ are visited.
-    assert sector.shape == window.shape == magnitude.shape == (rows - 2 * e, cols - 2 * e)
+    assert all(a.shape == (rows - 2 * e, cols - 2 * e) for a in out)
     assert ((0 <= sector) & (sector < 4)).all()
-    assert ((0 <= magnitude) & (magnitude <= 1 + 1e-9)).all()
+    for mag in (pre_mag, magnitude):
+        assert ((0 <= mag) & (mag <= 1 + 1e-9)).all()
+    # the filtering window is the directional one or $\Omega$
+    omni = filter.MaskList(size).omni
+    assert ((window == initial) | (window == omni)).all()
 
 
 def test_sar_filter_matches_narrow_down():
@@ -40,18 +45,41 @@ def test_sar_filter_matches_narrow_down():
     z = image(20, 17)
     m = filter.MaskList(size)
     ez = np.exp(1j * np.angle(z).astype(np.float32)).astype(np.complex64).astype(np.complex128)
-    sector, window, magnitude = filter.sar_filter(z, size=size)
+    sector, window, magnitude, chosen, homog = filter.sar_filter(z, size=size)
     for r in range(sector.shape[0]):
         for c in range(sector.shape[1]):
             s, w, mag = m.narrow_down(ez, c + e, r + e)  # (column i, row j)
             assert (sector[r, c], window[r, c]) == (s, w)
             assert abs(magnitude[r, c] - mag) < 1e-6
+            # $h = \vert \langle e^{j\psi} \rangle \vert$ over the chosen window, and $\Omega$ only when it is
+            # more homogeneous than the directional window
+            h = lambda q: abs(np.mean([ez[r + e + dy, c + e + dx] for dx, dy in m.window(q)]))
+            assert abs(homog[r, c] - h(chosen[r, c])) < 1e-5  # gpu: f32
+            if chosen[r, c] == m.omni:
+                assert h(m.omni) > h(w) - 1e-5
+            else:
+                assert chosen[r, c] == w and h(w) >= h(m.omni) - 1e-5
+
+
+def test_omni_window_and_mean_at():
+    m = filter.MaskList(11)
+    assert m.omni == m.num_windows() == 20
+    assert sorted(m.window(m.omni)) == sorted((x, y) for x in range(-2, 3) for y in range(-2, 3))
+    assert m.len(m.omni) == 25
+    img = np.arange(15 * 13, dtype=np.float64).reshape(15, 13)
+    for q in (0, 7, m.omni):
+        want = np.mean([img[6 + dy, 6 + dx] for dx, dy in m.window(q)])
+        assert abs(m.mean_at(q, img, 6, 6) - want) < 1e-9
+    with pytest.raises(IndexError):
+        m.mean_at(0, img, 4, 6)  # window leaves the image
+    with pytest.raises(IndexError):
+        m.window(m.omni + 1)
 
 
 def test_sar_filter_padded_keeps_shape():
     z = image(30, 40)
     e = 11 // 2
-    sector, _, _ = filter.sar_filter(np.pad(z, e, mode="symmetric"))
+    sector, *_ = filter.sar_filter(np.pad(z, e, mode="symmetric"))
     assert sector.shape == z.shape
     assert filter.MaskList(9).sar_filter(z)[0].shape == (30 - 8, 40 - 8)
 
@@ -83,12 +111,16 @@ def test_sar_filter_gpu_default_matches_single(size):
     y, x = np.mgrid[0:60, 0:70]
     rng = np.random.default_rng(size)
     z = np.exp(1j * (0.8 * x - 0.3 * y + 0.4 * rng.standard_normal(x.shape))).astype(np.complex64)
-    s1, w1, m1 = filter.sar_filter(z, size=size, device="single")
-    sg, wg, mg = filter.sar_filter(z, size=size)  # default: gpu
+    s1, w1, m1, q1, h1 = filter.sar_filter(z, size=size, device="single")
+    sg, wg, mg, qg, hg = filter.sar_filter(z, size=size)  # default: gpu
     np.testing.assert_allclose(mg, m1, atol=1e-5)
     same = sg == s1
     assert same.mean() >= 0.99
     np.testing.assert_array_equal(wg[same], w1[same])
+    # window selection: equal except near $h_q \approx h_\Omega$
+    same = same & (qg == q1)
+    assert same.mean() >= 0.98
+    np.testing.assert_allclose(hg[same], h1[same], atol=1e-5)
 
 
 def test_sar_filter_devices():
