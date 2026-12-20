@@ -221,12 +221,13 @@ mod filter {
     }
 
     /// Splits [`Selected`] results into the NumPy arrays
-    /// `(sector, initial_window, premask_magnitude, window, magnitude)`.
+    /// `(sector, initial_window, premask_magnitude, refined_window, window, magnitude)`.
     fn selected_to_py<'py>(py: Python<'py>, r: Array2<Selected>) -> SelectedArrays<'py> {
         (
             r.mapv(|s| s.coarse.sector).into_pyarray(py),
             r.mapv(|s| s.coarse.window).into_pyarray(py),
             r.mapv(|s| s.coarse.magnitude).into_pyarray(py),
+            r.mapv(|s| s.refined).into_pyarray(py),
             r.mapv(|s| s.window).into_pyarray(py),
             r.mapv(|s| s.magnitude).into_pyarray(py),
         )
@@ -234,7 +235,7 @@ mod filter {
 
     type UsizeArray<'py> = Bound<'py, PyArray2<usize>>;
     type F64Array<'py> = Bound<'py, PyArray2<f64>>;
-    type SelectedArrays<'py> = (UsizeArray<'py>, UsizeArray<'py>, F64Array<'py>, UsizeArray<'py>, F64Array<'py>);
+    type SelectedArrays<'py> = (UsizeArray<'py>, UsizeArray<'py>, F64Array<'py>, UsizeArray<'py>, UsizeArray<'py>, F64Array<'py>);
 
     /// Generates `lookup(n)`: one `static` `MaskList<n, PP>` per supported $N$,
     /// all built at compile time.
@@ -381,19 +382,29 @@ mod filter {
         fn stored_bytes(&self) -> usize { self.inner.stored_bytes() }
 
         /// [`sar_filter`] with this window; see the module function.
-        #[pyo3(signature = (z, device = "gpu", block = lib::DEFAULT_BLOCK))]
+        #[pyo3(signature = (z, device = "gpu", block = lib::DEFAULT_BLOCK, same = false))]
         fn sar_filter<'py>(
             &self,
             py: Python<'py>,
             z: PyReadonlyArray2<Complex32>,
             device: &str,
             block: (usize, usize),
+            same: bool,
         ) -> PyResult<SelectedArrays<'py>> {
             if !DEVICES.contains(&device) {
                 return Err(PyValueError::new_err(format!("device must be one of {DEVICES:?}, got {device:?}")));
             }
             let (rows, cols) = { let s = z.shape(); (s[0], s[1]) };
             let data = contiguous(&z)?;
+            // `same=True`: pad by $e$ first (symmetric), so the output is $(R, C)$.
+            let padded;
+            let (data, rows, cols) = if same {
+                let (v, r, c) = lib::pad_symmetric(data, rows, cols, self.inner.size() / 2);
+                padded = v;
+                (&padded[..], r, c)
+            } else {
+                (data, rows, cols)
+            };
             let inner = self.inner;
             // Runs on a worker thread without the GIL; Ctrl-C cancels it.
             let cancel = AtomicBool::new(false);
@@ -476,23 +487,27 @@ mod filter {
     }*/
 
     /// Window selection of the refined Lee filter (Lee et al., 2020) with an $N \times N$ window
-    /// (`size` $= N$, odd, in `MaskList.supported_sizes()`): the coarse premask direction, then
-    /// directional window vs. the $5 \times 5$ omnidirectional one.
+    /// (`size` $= N$, odd, in `MaskList.supported_sizes()`): the coarse premask direction, the
+    /// IDW refinement of that direction (eqs. 8–11, doubled angle), then the refined directional
+    /// window vs. the $5 \times 5$ omnidirectional one.
     ///
     /// With $e = \lfloor N/2 \rfloor$, only the centres whose whole window lies inside the image
     /// are visited: column $i \in [e, C - e)$, row $j \in [e, R - e)$. Returns
-    /// `(sector, initial_window, premask_magnitude, window, magnitude)`:
+    /// `(sector, initial_window, premask_magnitude, refined_window, window, magnitude)`:
     ///
     /// * `sector`, `initial_window`, `premask_magnitude`: the coarse step,
     ///   $\vert \langle e^{j\psi_z} \rangle \vert_{max}$ over the 4 premask windows;
-    /// * `window`: the window used for filtering, a directional $q \in [0, m)$ or
-    ///   $q_\Omega = m$ (`MaskList.omni`);
+    /// * `refined_window`: $q^* \in [0, m)$ from the IDW over the coarse map;
+    /// * `window`: the window used for filtering, $q^*$ or $q_\Omega = m$ (`MaskList.omni`);
     /// * `magnitude`: $\vert \langle e^{j\psi_z} \rangle \vert$ over `window`;
     ///
-    /// five arrays of shape $(R - 2e, C - 2e)$ where
+    /// six arrays of shape $(R - 2e, C - 2e)$ where
     /// `[r, c]` belongs to pixel $(j, i) = (r + e, c + e)$ (empty if the image is smaller than
-    /// the window). Pad the input by $e$ (e.g. `numpy.pad(z, e, mode="symmetric")`) to get one
-    /// result per original pixel.
+    /// the window).
+    ///
+    /// With `same=True` the input is first padded by $e$ with `pad_symmetric` (identical to
+    /// `numpy.pad(z, e, mode="symmetric")`), and the six arrays have the shape $(R, C)$ of the
+    /// input.
     ///
     /// `device` selects where it runs, falling back in the order
     /// $\text{gpu} \to \text{burn} \to \text{cpu} \to \text{single}$ (with a `RuntimeWarning`) if it
@@ -507,15 +522,26 @@ mod filter {
     ///   bit-identical to `"single"`.
     /// * `"single"`: one thread, $f_{64}$.
     #[pyfunction]
-    #[pyo3(signature = (ptr, size = 11, device = "gpu", block = lib::DEFAULT_BLOCK))]
+    #[pyo3(signature = (ptr, size = 11, device = "gpu", block = lib::DEFAULT_BLOCK, same = false))]
     fn sar_filter<'py>(
         py: Python<'py>,
         ptr: PyReadonlyArray2<Complex32>,
         size: usize,
         device: &str,
         block: (usize, usize),
+        same: bool,
     ) -> PyResult<SelectedArrays<'py>> {
-        PyMaskList::new(size)?.sar_filter(py, ptr, device, block)
+        PyMaskList::new(size)?.sar_filter(py, ptr, device, block, same)
+    }
+
+    /// Pads a complex image by `p` on every side, mirroring the edge sample, exactly like
+    /// `numpy.pad(z, p, mode="symmetric")`. `sar_filter(..., same=True)` uses it with
+    /// $p = \lfloor N/2 \rfloor$.
+    #[pyfunction]
+    fn pad_symmetric<'py>(py: Python<'py>, z: PyReadonlyArray2<Complex32>, p: usize) -> PyResult<Bound<'py, PyArray2<Complex32>>> {
+        let (rows, cols) = { let s = z.shape(); (s[0], s[1]) };
+        let (v, r, c) = lib::pad_symmetric(contiguous(&z)?, rows, cols, p);
+        Ok(numpy::PyArray1::from_vec(py, v).reshape([r, c])?)
     }
 
     /// Devices `sar_filter` can use right now, in fallback order.

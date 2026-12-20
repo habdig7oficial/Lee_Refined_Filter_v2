@@ -1,0 +1,456 @@
+//! IDW refinement of the window angle, (Lee et al., 2020), Sec. III, eqs. 8–11.
+//!
+//! The coarse step ([`PreMask::narrow_down`](super::PreMask::narrow_down)) gives every centre $k$ one of only 4 initial
+//! directions $\gamma_k$ (the sector-centre windows) and its homogeneity
+//! $h_k = \vert \langle e^{j\psi_z} \rangle \vert_{max}$. The refinement looks at the
+//! $N \times N$ neighbourhood of the coarse map around each centre $c$ and interpolates a direction
+//! that can be any of the $m = 2(N - 1)$ strips:
+//!
+//! $$w_{ck} = \frac{c_{ck}\, d_{ck}}{\sum_k c_{ck}\, d_{ck}}, \qquad
+//!   c_{ck} = \frac{1}{\sqrt{(c_x - k_x)^2 + (c_y - k_y)^2}}, \qquad
+//!   d_{ck} = \begin{cases} h_k & h_k > 0.3\,\mathrm{Max}_c \\ 0 & \text{otherwise} \end{cases}$$
+//!
+//! (eqs. 8, 10, 11), with $\mathrm{Max}_c = \max_k h_k$ over the neighbourhood, centre included.
+//! Strongly noisy neighbours ($h_k \le 0.3\,\mathrm{Max}_c$) do not vote, and close, homogeneous
+//! ones weigh most.
+//!
+//! # Doubled angle (deviation from the literal eq. 9)
+//!
+//! Eq. 9 averages $e^{j\gamma_k}$. A window direction is only defined modulo $\pi$, so two nearly
+//! identical directions $\gamma \approx 0$ and $\gamma \approx \pi$ would cancel and give the
+//! perpendicular $\approx \frac{\pi}{2}$. The average is taken on the doubled angle, where
+//! $\gamma$ and $\gamma + \pi$ coincide (the standard mean of axial data):
+//!
+//! $$E_c = \sum_k c_{ck}\, d_{ck}\, e^{j 2\gamma_k}, \qquad
+//!   \hat\gamma_c = \tfrac12 \arg E_c \in [0, \pi), \qquad
+//!   q^* = \operatorname{round}\!\Big(\hat\gamma_c \frac{m}{\pi}\Big) \bmod m.$$
+//!
+//! The normalisation of eq. 8 is dropped: a positive factor does not change $\arg E_c$.
+//!
+//! # Four accumulators
+//!
+//! $\gamma_k$ takes only the 4 values $\gamma_s$ of the sector-centre windows, so
+//!
+//! $$E_c = \sum_{s=0}^{3} W_s\, e^{j2\gamma_s}, \qquad W_s = \sum_{k:\ s_k = s} c_{ck}\, d_{ck}:$$
+//!
+//! the neighbourhood loop only adds real weights into 4 accumulators, with no trigonometry or
+//! complex arithmetic per neighbour; $e^{j2\gamma_s}$ is computed 4 times per call. With
+//! $\gamma_s = \theta_{q_0(s)}$ (the window angle itself), a neighbourhood that votes for one
+//! sector only reproduces its window $q_0$ exactly.
+//!
+//! # Centre, border and degenerate cases
+//!
+//! * **Centre:** $c_{cc} = 1/0$ is undefined and the centre is the pixel being estimated, so it
+//!   gets weight $0$ through [`idw_table`](super::cck::idw_table) ($T_{r^2 = 0} = 0$), not through a
+//!   test in the loop. It does count in $\mathrm{Max}_c$, as in the paper.
+//! * **Border:** at the border of the coarse map only the neighbours that exist are used (the
+//!   loop bounds are clipped once per centre). The output keeps the shape of the coarse map;
+//!   pad the input image beforehand to filter every pixel (see `pad_symmetric`).
+//! * **No vote:** if $E_c = 0$ (every weight is $0$, e.g. a map of zero magnitudes) the centre
+//!   keeps its initial window $q_0$. Weights that cancel exactly (opposite doubled angles with
+//!   equal weight) leave the direction undefined; rounding then picks one.
+//!
+//! # $\mathrm{Max}_c$ for the whole map
+//!
+//! [`max_map`] computes $\mathrm{Max}_c$ for every centre as a separable sliding maximum (a row
+//! pass, then a column pass, each over $2e + 1$ values clipped to the map). A maximum does not
+//! round, so this is exact, and it costs $2(2e + 1)$ comparisons per centre instead of $N^2$.
+
+use ndarray::{Array2, ArrayView2};
+use num_complex::Complex64;
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{MaskList, Narrowed, PRE_WINDOWS};
+use crate::Cancelled;
+
+/// Fraction of the local maximum below which a neighbour does not vote (eq. 11).
+pub const IDW_THRESHOLD: f64 = 0.3;
+
+/// $\max$ of `src[i - e ..= i + e]` (clipped) for every `i`, written to `dst`.
+#[inline]
+fn sliding_max(src: impl Fn(usize) -> f64, len: usize, e: usize, dst: &mut [f64]) {
+    for (i, d) in dst.iter_mut().enumerate().take(len) {
+        let (a, b) = (i.saturating_sub(e), (i + e).min(len - 1));
+        let mut m = f64::NEG_INFINITY;
+        for k in a..=b {
+            m = m.max(src(k));
+        }
+        *d = m;
+    }
+}
+
+/// $\mathrm{Max}_c = \max_k h_k$ over the $(2e + 1)^2$ neighbourhood of every centre of the coarse
+/// map (valid neighbours only), as a separable sliding maximum. Exact.
+pub fn max_map(coarse: ArrayView2<Narrowed>, e: usize) -> Array2<f64> {
+    let (rows, cols) = coarse.dim();
+    let mut tmp = Array2::<f64>::zeros((rows, cols));
+    for (src, mut dst) in coarse.outer_iter().zip(tmp.outer_iter_mut()) {
+        sliding_max(|k| src[k].magnitude, cols, e, dst.as_slice_mut().unwrap());
+    }
+    let mut out = Array2::<f64>::zeros((rows, cols));
+    for c in 0..cols {
+        let mut col = vec![0.0; rows];
+        sliding_max(|k| tmp[(k, c)], rows, e, &mut col);
+        for (r, v) in col.into_iter().enumerate() {
+            out[(r, c)] = v;
+        }
+    }
+    out
+}
+
+/// Parallel [`max_map`] (rayon, one row per task), bit-identical.
+pub fn max_map_par(coarse: ArrayView2<Narrowed>, e: usize) -> Array2<f64> {
+    let (rows, cols) = coarse.dim();
+    if rows * cols == 0 {
+        return Array2::zeros((rows, cols));
+    }
+    let mut tmp = vec![0.0; rows * cols];
+    tmp.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
+        let src = coarse.row(r);
+        sliding_max(|k| src[k].magnitude, cols, e, dst);
+    });
+    let mut out = vec![0.0; rows * cols];
+    out.par_chunks_mut(cols).enumerate().for_each(|(r, dst)| {
+        let (a, b) = (r.saturating_sub(e), (r + e).min(rows - 1));
+        dst.fill(f64::NEG_INFINITY);
+        for y in a..=b {
+            for (d, v) in dst.iter_mut().zip(&tmp[y * cols..(y + 1) * cols]) {
+                *d = d.max(*v);
+            }
+        }
+    });
+    Array2::from_shape_vec((rows, cols), out).unwrap()
+}
+
+impl<const N: usize, const PP: usize> MaskList<N, PP> {
+    /// $e^{j2\gamma_s}$ for the 4 sector-centre windows ($\gamma_s = \theta_{q_0(s)}$).
+    pub fn doubled_sector_phasors(&self) -> [Complex64; PRE_WINDOWS] {
+        std::array::from_fn(|s| Complex64::from_polar(1.0, 2.0 * self.angle(self.pre.sector_center_window(s))))
+    }
+
+    /// Interpolated direction of the centre at row `r`, column `c` of the coarse map, as a
+    /// fractional window index $\hat\gamma_c\, m / \pi \in [0, m)$, given $\mathrm{Max}_c$ = `max_c` and
+    /// the doubled sector phasors `e2` ([`doubled_sector_phasors`](Self::doubled_sector_phasors)).
+    /// `None` when no neighbour votes ($E_c = 0$). See the [module docs](self).
+    ///
+    /// # Panics
+    ///
+    /// If `(r, c)` is outside `coarse`.
+    #[inline]
+    pub fn idw_direction(&self, coarse: ArrayView2<Narrowed>, max_c: f64, e2: &[Complex64; PRE_WINDOWS], r: usize, c: usize) -> Option<f64> {
+        let e = N / 2;
+        let (rows, cols) = coarse.dim();
+        let thr = IDW_THRESHOLD * max_c;
+        let mut w = [0.0f64; PRE_WINDOWS];
+        // Loop bounds clipped once: only the neighbours that exist (no per-point check).
+        for y in r.saturating_sub(e)..=(r + e).min(rows - 1) {
+            let dy = y as i32 - r as i32;
+            let row = coarse.row(y);
+            for x in c.saturating_sub(e)..=(c + e).min(cols - 1) {
+                let n = row[x];
+                // $d_{ck} = h_k$ if $h_k > 0.3\,\mathrm{Max}_c$; $c_{ck} = T_{idw}[r^2]$ ($0$ at the centre)
+                let d = if n.magnitude > thr { n.magnitude } else { 0.0 };
+                w[n.sector] += self.idw(x as i32 - c as i32, dy) * d;
+            }
+        }
+        self.direction_from(&w, e2)
+    }
+
+    /// $E = \sum_s W_s e^{j2\gamma_s}$ and $\hat\gamma\, m / \pi$ (`None` if $E = 0$).
+    #[inline(always)]
+    fn direction_from(&self, w: &[f64; PRE_WINDOWS], e2: &[Complex64; PRE_WINDOWS]) -> Option<f64> {
+        let mut sum = Complex64::new(0.0, 0.0);
+        for s in 0..PRE_WINDOWS {
+            sum += e2[s] * w[s];
+        }
+        if sum.norm_sqr() == 0.0 {
+            return None;
+        }
+        // $\hat\gamma = \frac12 \arg E \in (-\frac{\pi}{2}, \frac{\pi}{2}]$, mapped to $[0, \pi)$
+        let mut g = 0.5 * sum.arg();
+        if g < 0.0 {
+            g += core::f64::consts::PI;
+        }
+        Some(g * self.num_windows() as f64 / core::f64::consts::PI)
+    }
+
+    /// $c_{ck}$ for every offset of the $N \times N$ neighbourhood, row-major
+    /// ($[(\Delta y + e) N + \Delta x + e]$), read from [`idw_table`](super::cck::idw_table).
+    fn idw_kernel(&self) -> Vec<f64> {
+        let e = (N / 2) as i32;
+        (-e..=e).flat_map(|dy| (-e..=e).map(move |dx| (dx, dy))).map(|(dx, dy)| self.idw(dx, dy)).collect()
+    }
+
+    /// Fast whole-map kernel, bit-identical to [`refine_at`](Self::refine_at): the same values
+    /// added in the same order, but read from a compact structure-of-arrays copy of the coarse
+    /// map (`h`: magnitudes, `s`: sectors as `u8`, 9 bytes per centre instead of the 32 of
+    /// [`Narrowed`]), with the weights of each neighbourhood row taken as one slice of the
+    /// precomputed kernel, no bounds checks and no data-dependent store in the inner loop.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn refine_soa(&self, h: &[f64], s: &[u8], cols: usize, rows: usize, kern: &[f64], max_c: f64, e2: &[Complex64; PRE_WINDOWS], r: usize, c: usize, q0: usize) -> usize {
+        let e = N / 2;
+        let thr = IDW_THRESHOLD * max_c;
+        let mut w = [0.0f64; PRE_WINDOWS];
+        let (x0, x1) = (c.saturating_sub(e), (c + e).min(cols - 1));
+        for y in r.saturating_sub(e)..=(r + e).min(rows - 1) {
+            let kr = &kern[(y + e - r) * N + (x0 + e - c)..][..=x1 - x0];
+            let (hr, sr) = (&h[y * cols + x0..=y * cols + x1], &s[y * cols + x0..=y * cols + x1]);
+            // Four independent accumulators instead of `w[sk] += v`: a data-dependent index makes
+            // every update wait for the previous store. Adding an exact $0.0$ to the other three
+            // leaves them unchanged, so the sums (and their order) are identical.
+            for ((&hk, &sk), &ck) in hr.iter().zip(sr).zip(kr) {
+                let v = ck * if hk > thr { hk } else { 0.0 };
+                w[0] += if sk == 0 { v } else { 0.0 };
+                w[1] += if sk == 1 { v } else { 0.0 };
+                w[2] += if sk == 2 { v } else { 0.0 };
+                w[3] += if sk == 3 { v } else { 0.0 };
+            }
+        }
+        match self.direction_from(&w, e2) {
+            Some(t) => (t.round() as usize) % self.num_windows(),
+            None => q0,
+        }
+    }
+
+    /// Refined window $q^* = \operatorname{round}(\hat\gamma_c\, m / \pi) \bmod m$ of the centre at
+    /// row `r`, column `c` ([`idw_direction`](Self::idw_direction)); the initial window $q_0$
+    /// when no neighbour votes.
+    #[inline]
+    pub fn refine_at(&self, coarse: ArrayView2<Narrowed>, max_c: f64, e2: &[Complex64; PRE_WINDOWS], r: usize, c: usize) -> usize {
+        match self.idw_direction(coarse, max_c, e2, r, c) {
+            Some(t) => (t.round() as usize) % self.num_windows(),
+            None => coarse[(r, c)].window, // no vote: keep $q_0$
+        }
+    }
+
+    /// [`refine_at`](Self::refine_at) for every centre of the coarse map, sequential. Output
+    /// $[r, c]$ is $q^*$ of coarse element $[r, c]$.
+    pub fn refine_all(&self, coarse: &Array2<Narrowed>) -> Array2<usize> {
+        self.refine_all_cancellable(coarse, &AtomicBool::new(false)).unwrap()
+    }
+
+    /// [`refine_all`](Self::refine_all) that stops with [`Cancelled`] once `cancel` is set
+    /// (checked once per row).
+    pub fn refine_all_cancellable(&self, coarse: &Array2<Narrowed>, cancel: &AtomicBool) -> Result<Array2<usize>, Cancelled> {
+        let (rows, cols) = coarse.dim();
+        let maxes = max_map(coarse.view(), N / 2);
+        let (e2, kern) = (self.doubled_sector_phasors(), self.idw_kernel());
+        let (h, s): (Vec<f64>, Vec<u8>) = coarse.iter().map(|n| (n.magnitude, n.sector as u8)).unzip();
+        let mut out = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled);
+            }
+            for c in 0..cols {
+                out.push(self.refine_soa(&h, &s, cols, rows, &kern, maxes[(r, c)], &e2, r, c, coarse[(r, c)].window));
+            }
+        }
+        Ok(Array2::from_shape_vec((rows, cols), out).unwrap())
+    }
+
+    /// Parallel [`refine_all`](Self::refine_all) (rayon, one row per task), bit-identical: every
+    /// centre runs the same kernel with the same summation order.
+    pub fn refine_par(&self, coarse: &Array2<Narrowed>) -> Array2<usize> {
+        self.refine_par_cancellable(coarse, &AtomicBool::new(false)).unwrap()
+    }
+
+    /// [`refine_par`](Self::refine_par) that stops with [`Cancelled`] once `cancel` is set
+    /// (checked before every row; rows already running finish).
+    pub fn refine_par_cancellable(&self, coarse: &Array2<Narrowed>, cancel: &AtomicBool) -> Result<Array2<usize>, Cancelled> {
+        let (rows, cols) = coarse.dim();
+        let maxes = max_map_par(coarse.view(), N / 2);
+        let (e2, kern) = (self.doubled_sector_phasors(), self.idw_kernel());
+        let (h, s): (Vec<f64>, Vec<u8>) = coarse.iter().map(|n| (n.magnitude, n.sector as u8)).unzip();
+        let mut out = vec![0usize; rows * cols];
+        if cols > 0 {
+            out.par_chunks_mut(cols).enumerate().try_for_each(|(r, dst)| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Cancelled);
+                }
+                for (c, d) in dst.iter_mut().enumerate() {
+                    *d = self.refine_soa(&h, &s, cols, rows, &kern, maxes[(r, c)], &e2, r, c, coarse[(r, c)].window);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(Array2::from_shape_vec((rows, cols), out).unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mask_list;
+    use core::f64::consts::PI;
+
+    type Mask11 = MaskList<11, { crate::model::vieira::PRE_POINTS_11X11 }>;
+    fn m() -> &'static Mask11 {
+        &crate::model::vieira::WINDOW11X11
+    }
+
+    /// Coarse map from a sector map and a magnitude map.
+    fn map(rows: usize, cols: usize, f: impl Fn(usize, usize) -> (usize, f64)) -> Array2<Narrowed> {
+        Array2::from_shape_fn((rows, cols), |(r, c)| {
+            let (s, h) = f(r, c);
+            Narrowed { sector: s, window: m().pre.sector_center_window(s), magnitude: h, omni_h2: 0.0 }
+        })
+    }
+
+    /// Brute force straight from eqs. 8–11 (doubled angle): enumerates the valid neighbours,
+    /// computes $\mathrm{Max}$, the weights and $E$ with `from_polar` per neighbour.
+    fn brute(coarse: &Array2<Narrowed>, r: usize, c: usize) -> usize {
+        let (rows, cols) = coarse.dim();
+        let (e, mm) = (5i32, m().num_windows());
+        let nb: Vec<(i32, i32, Narrowed)> = (-e..=e)
+            .flat_map(|dy| (-e..=e).map(move |dx| (dx, dy)))
+            .filter_map(|(dx, dy)| {
+                let (y, x) = (r as i32 + dy, c as i32 + dx);
+                (y >= 0 && x >= 0 && (y as usize) < rows && (x as usize) < cols).then(|| (dx, dy, coarse[(y as usize, x as usize)]))
+            })
+            .collect();
+        let max = nb.iter().map(|t| t.2.magnitude).fold(f64::NEG_INFINITY, f64::max);
+        let mut sum = Complex64::new(0.0, 0.0);
+        for (dx, dy, n) in &nb {
+            if (*dx, *dy) == (0, 0) || n.magnitude <= 0.3 * max {
+                continue;
+            }
+            let cck = 1.0 / ((dx * dx + dy * dy) as f64).sqrt();
+            sum += Complex64::from_polar(cck * n.magnitude, 2.0 * m().angle(n.window));
+        }
+        if sum.norm() < 1e-12 {
+            return coarse[(r, c)].window;
+        }
+        let g = (0.5 * sum.arg()).rem_euclid(PI);
+        ((g * mm as f64 / PI).round() as usize) % mm
+    }
+
+    /// Doubled-angle mean of two directions with weights $a, b$, as a window index.
+    fn mean_window(ga: f64, a: f64, gb: f64, b: f64) -> usize {
+        let s = Complex64::from_polar(a, 2.0 * ga) + Complex64::from_polar(b, 2.0 * gb);
+        let g = (0.5 * s.arg()).rem_euclid(PI);
+        ((g * 20.0 / PI).round() as usize) % 20
+    }
+
+    #[test]
+    fn uniform_sector_keeps_its_window() {
+        for s in 0..PRE_WINDOWS {
+            let cm = map(15, 17, |_, _| (s, 0.8));
+            assert!(m().refine_all(&cm).iter().all(|&q| q == m().pre.sector_center_window(s)), "sector {s}");
+        }
+    }
+
+    /// The $0/\pi$ wrap: half the map votes $\gamma_0 = 3\pi/20$, half $\gamma_3 = 18\pi/20$, which
+    /// is $-2\pi/20$ mod $\pi$. The doubled-angle mean is $\approx \pi/40$, i.e. window 0 or 1
+    /// (near the horizontal), never $\approx m/2 = 10$ (the perpendicular) as eq. 9 taken
+    /// literally would give.
+    #[test]
+    fn wrap_is_handled() {
+        let cm = map(11, 11, |_, c| if c < 5 { (0, 0.9) } else { (3, 0.9) });
+        let q = m().refine_at(cm.view(), 0.9, &m().doubled_sector_phasors(), 5, 5);
+        assert!(q <= 1 || q == 19, "q* = {q}");
+        let (g0, g3) = (m().angle(3), m().angle(18));
+        // literal eq. 9 would point to ~ (g0 + g3) / 2 ~ pi/2
+        assert!(((g0 + g3) / 2.0 - PI / 2.0).abs() < 0.2);
+        assert_eq!(q, brute(&cm, 5, 5));
+    }
+
+    /// Two sectors in two halves of the neighbourhood with different magnitudes: the result is
+    /// the analytic doubled-angle mean of the two directions with the two total weights.
+    #[test]
+    fn two_sector_mean() {
+        let cm = map(11, 11, |r, _| if r < 5 { (1, 0.9) } else { (2, 0.5) });
+        let q = m().refine_at(cm.view(), 0.9, &m().doubled_sector_phasors(), 5, 5);
+        let (mut wa, mut wb) = (0.0, 0.0);
+        for r in 0..11i32 {
+            for c in 0..11i32 {
+                let d = ((r - 5) * (r - 5) + (c - 5) * (c - 5)) as f64;
+                if d == 0.0 { continue; }
+                if r < 5 { wa += 0.9 / d.sqrt() } else { wb += 0.5 / d.sqrt() }
+            }
+        }
+        assert_eq!(q, mean_window(m().angle(8), wa, m().angle(13), wb));
+    }
+
+    /// A neighbour with $h \le 0.3\,\mathrm{Max}$ does not vote, whatever its direction; one just
+    /// above the threshold does.
+    #[test]
+    fn threshold_excludes_noisy_pixels() {
+        let base = |s_far: usize, h_far: f64| map(11, 11, move |r, c| if (r, c) == (0, 0) { (s_far, h_far) } else if r == 5 && c == 4 { (1, 1.0) } else { (0, 0.0) });
+        let e2 = m().doubled_sector_phasors();
+        // at exactly 0.3 Max: excluded -> only the sector-1 neighbour votes
+        assert_eq!(m().refine_at(base(3, 0.3).view(), 1.0, &e2, 5, 5), m().pre.sector_center_window(1));
+        // just above: it votes and moves the result
+        let q = m().refine_at(base(3, 0.31).view(), 1.0, &e2, 5, 5);
+        assert_eq!(q, brute(&base(3, 0.31), 5, 5));
+    }
+
+    /// The centre does not vote: changing its own sector (with $h$ below the max) does not change
+    /// $q^*$.
+    #[test]
+    fn centre_does_not_vote() {
+        let with = |s| map(11, 11, move |r, c| if (r, c) == (5, 5) { (s, 0.7) } else if c < 5 { (1, 0.8) } else { (2, 0.6) });
+        let e2 = m().doubled_sector_phasors();
+        let qs: Vec<usize> = (0..PRE_WINDOWS).map(|s| m().refine_at(with(s).view(), 0.8, &e2, 5, 5)).collect();
+        assert!(qs.iter().all(|&q| q == qs[0]), "{qs:?}");
+    }
+
+    /// $1/r$: a neighbour at distance 1 outweighs one of equal $h$ at distance 5.
+    #[test]
+    fn near_outweighs_far() {
+        let cm = map(11, 11, |r, c| match (r, c) { (5, 6) => (1, 1.0), (0, 5) => (2, 1.0), _ => (0, 0.0) });
+        let q = m().refine_at(cm.view(), 1.0, &m().doubled_sector_phasors(), 5, 5);
+        assert_eq!(q, mean_window(m().angle(8), 1.0, m().angle(13), 0.2));
+        assert!((q as i32 - 8).abs() < (q as i32 - 13).abs());
+    }
+
+    #[test]
+    fn no_vote_keeps_initial_window() {
+        let cm = map(9, 9, |r, _| (r % 4, 0.0));
+        assert_eq!(m().refine_all(&cm), cm.mapv(|n| n.window));
+    }
+
+    /// Every centre, border and corners included, equals the brute-force definition on a
+    /// random map, for both window sizes; parallel equals sequential bit for bit; the max map
+    /// equals a brute-force max.
+    #[test]
+    fn matches_brute_force_everywhere() {
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let vals: Vec<(usize, f64)> = (0..23 * 31).map(|_| ((rnd() * 4.0) as usize, rnd())).collect();
+        let cm = map(23, 31, |r, c| vals[r * 31 + c]);
+        let q = m().refine_all(&cm);
+        assert_eq!(m().refine_par(&cm), q);
+        // the fast structure-of-arrays path equals the reference per-centre kernel bit for bit
+        let (mx, e2) = (max_map(cm.view(), 5), m().doubled_sector_phasors());
+        assert_eq!(q, Array2::from_shape_fn(cm.dim(), |(r, c)| m().refine_at(cm.view(), mx[(r, c)], &e2, r, c)));
+        for ((r, c), &v) in q.indexed_iter() {
+            assert_eq!(v, brute(&cm, r, c), "({r}, {c})");
+        }
+        let mx = max_map(cm.view(), 5);
+        assert_eq!(max_map_par(cm.view(), 5), mx);
+        for ((r, c), &v) in mx.indexed_iter() {
+            let want = cm.slice(ndarray::s![r.saturating_sub(5)..(r + 6).min(23), c.saturating_sub(5)..(c + 6).min(31)])
+                .iter().map(|n| n.magnitude).fold(f64::NEG_INFINITY, f64::max);
+            assert_eq!(v, want);
+        }
+        let m9 = mask_list!(9, 3.0);
+        let c9 = cm.mapv(|n| Narrowed { window: m9.pre.sector_center_window(n.sector), ..n });
+        assert_eq!(m9.refine_par(&c9), m9.refine_all(&c9));
+    }
+
+    #[test]
+    fn empty_and_cancel() {
+        let cm = map(0, 7, |_, _| (0, 0.0));
+        assert_eq!(m().refine_all(&cm).dim(), (0, 7));
+        assert_eq!(m().refine_par(&cm).dim(), (0, 7));
+        let cm = map(5, 5, |_, _| (0, 1.0));
+        let stop = AtomicBool::new(true);
+        assert_eq!(m().refine_all_cancellable(&cm, &stop), Err(Cancelled));
+        assert_eq!(m().refine_par_cancellable(&cm, &stop), Err(Cancelled));
+    }
+}

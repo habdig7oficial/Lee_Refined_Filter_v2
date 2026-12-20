@@ -29,15 +29,17 @@ def test_sar_filter_shape_and_bounds(size):
     e = size // 2
     rows, cols = 3 * size, 2 * size + 3
     out = filter.sar_filter(image(rows, cols), size=size)
-    sector, initial, pre_mag, window, magnitude = out
+    sector, initial, pre_mag, refined, window, magnitude = out
     # Only centres $i \in [e, C - e)$, $j \in [e, R - e)$ are visited.
+    assert len(out) == 6
     assert all(a.shape == (rows - 2 * e, cols - 2 * e) for a in out)
     assert ((0 <= sector) & (sector < 4)).all()
     for mag in (pre_mag, magnitude):
         assert ((0 <= mag) & (mag <= 1 + 1e-9)).all()
-    # the filtering window is the directional one or $\Omega$
-    omni = filter.MaskList(size).omni
-    assert ((window == initial) | (window == omni)).all()
+    # the refined window is a direction; the filtering window is it or $\Omega$
+    m = filter.MaskList(size)
+    assert ((0 <= refined) & (refined < m.num_windows())).all()
+    assert ((window == refined) | (window == m.omni)).all()
 
 
 def test_sar_filter_matches_narrow_down():
@@ -45,7 +47,7 @@ def test_sar_filter_matches_narrow_down():
     z = image(20, 17)
     m = filter.MaskList(size)
     ez = np.exp(1j * np.angle(z).astype(np.float32)).astype(np.complex64).astype(np.complex128)
-    sector, window, magnitude, chosen, homog = filter.sar_filter(z, size=size)
+    sector, window, magnitude, refined, chosen, homog = filter.sar_filter(z, size=size)
     for r in range(sector.shape[0]):
         for c in range(sector.shape[1]):
             s, w, mag = m.narrow_down(ez, c + e, r + e)  # (column i, row j)
@@ -55,10 +57,11 @@ def test_sar_filter_matches_narrow_down():
             # more homogeneous than the directional window
             h = lambda q: abs(np.mean([ez[r + e + dy, c + e + dx] for dx, dy in m.window(q)]))
             assert abs(homog[r, c] - h(chosen[r, c])) < 1e-5  # gpu: f32
+            q = refined[r, c]
             if chosen[r, c] == m.omni:
-                assert h(m.omni) > h(w) - 1e-5
+                assert h(m.omni) > h(q) - 1e-5
             else:
-                assert chosen[r, c] == w and h(w) >= h(m.omni) - 1e-5
+                assert chosen[r, c] == q and h(q) >= h(m.omni) - 1e-5
 
 
 def test_omni_window_and_mean_at():
@@ -82,6 +85,42 @@ def test_sar_filter_padded_keeps_shape():
     sector, *_ = filter.sar_filter(np.pad(z, e, mode="symmetric"))
     assert sector.shape == z.shape
     assert filter.MaskList(9).sar_filter(z)[0].shape == (30 - 8, 40 - 8)
+
+
+@pytest.mark.parametrize("p", [0, 1, 5, 13])
+def test_pad_symmetric_matches_numpy(p):
+    z = image(7, 9)
+    np.testing.assert_array_equal(filter.pad_symmetric(z, p), np.pad(z, p, mode="symmetric"))
+
+
+@pytest.mark.parametrize("device", ["single", "cpu"])
+@pytest.mark.parametrize("size", [9, 11])
+def test_same_equals_explicit_padding(device, size):
+    z = image(25, 31, seed=size)
+    got = filter.sar_filter(z, size=size, device=device, same=True)
+    want = filter.sar_filter(np.pad(z, size // 2, mode="symmetric"), size=size, device=device)
+    assert got[0].shape == z.shape
+    for a, b in zip(got, want):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_refinement_interpolates_where_sectors_mix():
+    """The IDW only averages the 4 coarse directions, so where the coarse map is uniform it
+    keeps q0 (a doubled-angle mean of identical directions is that direction), and between
+    sectors it produces intermediate windows. On circular fringes every direction occurs, so
+    the refined map uses more than the 4 coarse windows."""
+    m = filter.MaskList(11)
+    y, x = np.mgrid[0:120, 0:120]
+    z = np.exp(1j * 0.03 * ((x - 60.0) ** 2 + (y - 60.0) ** 2)).astype(np.complex64)
+    _, initial, _, refined, _, _ = filter.sar_filter(z, device="single")
+    assert len(np.unique(initial)) <= 4
+    assert len(np.unique(refined)) > 4
+    # a uniform coarse map is left unchanged
+    theta = m.angle(6)
+    z = np.exp(1j * 0.25 * (x * np.sin(theta) - y * np.cos(theta))).astype(np.complex64)
+    _, initial, _, refined, _, _ = filter.sar_filter(z, device="single")
+    if len(np.unique(initial)) == 1:
+        np.testing.assert_array_equal(refined, initial)
 
 
 def test_sar_filter_small_and_invalid():
@@ -112,14 +151,15 @@ def test_sar_filter_gpu_default_matches_single(size, device):
     y, x = np.mgrid[0:60, 0:70]
     rng = np.random.default_rng(size)
     z = np.exp(1j * (0.8 * x - 0.3 * y + 0.4 * rng.standard_normal(x.shape))).astype(np.complex64)
-    s1, w1, m1, q1, h1 = filter.sar_filter(z, size=size, device="single")
-    sg, wg, mg, qg, hg = filter.sar_filter(z, size=size, device=device)
+    s1, w1, m1, r1, q1, h1 = filter.sar_filter(z, size=size, device="single")
+    sg, wg, mg, rg, qg, hg = filter.sar_filter(z, size=size, device=device)
     np.testing.assert_allclose(mg, m1, atol=1e-5)
     same = sg == s1
     assert same.mean() >= 0.99
     np.testing.assert_array_equal(wg[same], w1[same])
-    # window selection: equal except near $h_q \approx h_\Omega$
-    same = same & (qg == q1)
+    # refinement and window selection: equal except near-ties (checked rigorously in Rust)
+    assert (rg == r1)[same].mean() >= 0.98
+    same = same & (rg == r1) & (qg == q1)
     assert same.mean() >= 0.98
     np.testing.assert_allclose(hg[same], h1[same], atol=1e-5)
 

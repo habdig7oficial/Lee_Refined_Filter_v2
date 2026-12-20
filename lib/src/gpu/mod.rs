@@ -3,7 +3,7 @@
 //!
 //! # Why a custom kernel instead of Burn's `conv2d`
 //!
-//! [`parallel::narrow_select_burn`](crate::parallel::narrow_select_burn) evaluates every window
+//! [`parallel::sar_filter_burn_core`](crate::parallel::sar_filter_burn_core) evaluates every window
 //! mean as a dense $N \times N$ convolution. For $N = 11$ that is
 //! $28 \times 121 \times 2 \approx 6800$ multiply-adds per pixel (25 windows padded to 28
 //! channels, real and imaginary part), although the windows are sparse. The CPU kernel only
@@ -75,6 +75,10 @@
 //!   the kernel's reads. The atoms were kept because they are not slower and keep the GPU
 //!   summation order identical to the CPU's. Next lever: a smaller output record and
 //!   overlapped bands, not fewer reads.
+//! * **The IDW refinement costs about 19 ms** at 2048² (56 → 75 ms end to end): the
+//!   `refine_select` pass reads the 16-byte coarse records of all 121 neighbours twice, once
+//!   for $\mathrm{Max}_c$ and once for the weights. Candidates: a separate max-map pass and a
+//!   tile of the coarse map in workgroup memory (see `optimizations.md`, "Open").
 //! * Raw Vulkan instead of wgpu was considered and rejected: wgpu already runs on native
 //!   Metal / Vulkan / DX12, and a different API cannot reduce transfer time.
 
@@ -98,8 +102,10 @@ const PHASOR_WG: u32 = 256;
 const SELECT_WG: u32 = 16;
 /// Largest workgroup count per dispatch dimension guaranteed by WebGPU.
 const MAX_GROUPS: u32 = 65535;
-/// Bytes of one output record (`Out` in the shader): 6 × 4.
-const OUT_BYTES: u64 = 24;
+/// Bytes of one output record (`Out` in the shader): 7 × 4.
+const OUT_BYTES: u64 = 28;
+/// Bytes of one coarse-map record (`Coarse` in the shader), kept on the device: 4 × 4.
+const COARSE_BYTES: u64 = 16;
 
 /// Error creating the GPU context.
 #[derive(Debug)]
@@ -140,6 +146,7 @@ pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     phasor: wgpu::ComputePipeline,
+    coarse: wgpu::ComputePipeline,
     select: wgpu::ComputePipeline,
     /// Largest storage buffer, bytes (min of the binding and buffer size limits).
     max_buffer: u64,
@@ -185,9 +192,9 @@ impl Gpu {
                 cache: None,
             })
         };
-        let (phasor, select) = (pipeline("phasor"), pipeline("select"));
+        let (phasor, coarse, select) = (pipeline("phasor"), pipeline("coarse_step"), pipeline("refine_select"));
         let max_buffer = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        Ok(Self { device, queue, phasor, select, max_buffer, adapter: adapter.get_info().name })
+        Ok(Self { device, queue, phasor, coarse, select, max_buffer, adapter: adapter.get_info().name })
     }
 
     /// Adapter name, e.g. `"Apple M2"`.
@@ -196,12 +203,14 @@ impl Gpu {
     }
 
     /// Output rows per band so that every buffer of the band fits [`Self::max_buffer`]:
-    /// $8 (h + 2e)\,C \le L$ (input and phasor) and $24\, h\, (C - 2e) \le L$ (output).
+    /// $8 (h + 4e)\,C \le L$ (input and phasor), $16 (h + 2e)(C - 2e) \le L$ (coarse map) and
+    /// $28\, h\, (C - 2e) \le L$ (output).
     fn band_rows(&self, cols: usize, out_c: usize, e: usize) -> usize {
         let l = self.max_buffer as usize;
-        let by_in = (l / (8 * cols.max(1))).saturating_sub(2 * e);
+        let by_in = (l / (8 * cols.max(1))).saturating_sub(4 * e);
+        let by_coarse = (l / (COARSE_BYTES as usize * out_c.max(1))).saturating_sub(2 * e);
         let by_out = l / (OUT_BYTES as usize * out_c.max(1));
-        by_in.min(by_out).max(1)
+        by_in.min(by_coarse).min(by_out).max(1)
     }
 }
 
@@ -212,6 +221,8 @@ struct Lists {
     fine: Vec<i32>,       // all m strips, pairs
     fine_start: Vec<u32>, // m + 1 prefix offsets (in pairs)
     centre: [u32; 4],
+    idw: Vec<f32>,        // T_idw[r^2], T_idw[0] = 0
+    e2: [f32; 8],         // e^{j 2 gamma_s}, s = 0..4, as (re, im) pairs
 }
 
 impl Lists {
@@ -227,7 +238,10 @@ impl Lists {
             fine_start.push((fine.len() / 2) as u32);
         }
         let centre = std::array::from_fn(|s| mask.pre.sector_center_window(s) as u32);
-        Self { atoms, atom_start, fine, fine_start, centre }
+        let idw = mask.idw_table().iter().map(|&v| v as f32).collect();
+        let p = mask.doubled_sector_phasors();
+        let e2 = std::array::from_fn(|k| if k % 2 == 0 { p[k / 2].re as f32 } else { p[k / 2].im as f32 });
+        Self { atoms, atom_start, fine, fine_start, centre, idw, e2 }
     }
 }
 
@@ -311,34 +325,44 @@ where
     let fine = storage("fine", &words(&lists.fine));
     let fine_start = storage("fine_start", &lists.fine_start.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>());
 
+    let idw = storage("idw", &lists.idw.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>());
+
     let mut out = Vec::with_capacity(out_r * out_c);
     for r0 in (0..out_r).step_by(band.max(1)) {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled);
         }
-        let h = band.min(out_r - r0); // output rows of this band
-        let in_rows = h + 2 * e; // input rows r0 .. r0 + h + 2e
+        // Output rows [r0, r0 + h) need the coarse map rows [cr0, cr1) (halo e, clipped to the
+        // map: the valid-neighbours rule), which need the input rows [cr0, cr1 + 2e).
+        let h = band.min(out_r - r0);
+        let (cr0, cr1) = (r0.saturating_sub(e), (r0 + h + e).min(out_r));
+        let coarse_rows = cr1 - cr0;
+        let in_rows = coarse_rows + 2 * e;
         let n_in = in_rows * cols;
-        let z_band = &z[8 * r0 * cols..8 * (r0 * cols + n_in)];
+        let z_band = &z[8 * cr0 * cols..8 * (cr0 * cols + n_in)];
 
-        let params: [u32; 12] = [
+        let mut params: Vec<u8> = [
             in_rows as u32, cols as u32, out_c as u32, h as u32,
-            e as u32, 0, n_in as u32, 0,
+            e as u32, n_in as u32, coarse_rows as u32, (r0 - cr0) as u32,
             lists.centre[0], lists.centre[1], lists.centre[2], lists.centre[3],
-        ];
+        ]
+        .iter()
+        .flat_map(|x| x.to_ne_bytes())
+        .collect();
+        params.extend(lists.e2.iter().flat_map(|x| x.to_ne_bytes()));
         let params = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("params"),
-            contents: &params.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>(),
+            contents: &params,
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let zb = storage("z", z_band);
-        let u = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("u"), size: 8 * n_in as u64, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
-        });
+        let scratch = |label, size: u64, extra: wgpu::BufferUsages| {
+            dev.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE | extra, mapped_at_creation: false })
+        };
+        let u = scratch("u", 8 * n_in as u64, wgpu::BufferUsages::empty());
+        let cb = scratch("coarse", COARSE_BYTES * (coarse_rows * out_c) as u64, wgpu::BufferUsages::empty());
         let out_size = OUT_BYTES * (h * out_c) as u64;
-        let ob = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("out"), size: out_size, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
-        });
+        let ob = scratch("out", out_size, wgpu::BufferUsages::COPY_SRC);
         let staging = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("staging"), size: out_size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
@@ -348,23 +372,21 @@ where
             dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &p.get_bind_group_layout(0), entries: &entries })
         };
         let bg_phasor = bind(&gpu.phasor, &[(0, &params), (1, &zb), (2, &u)]);
-        let bg_select = bind(&gpu.select, &[(0, &params), (2, &u), (3, &atoms), (4, &fine), (5, &fine_start), (6, &ob), (7, &atom_start)]);
+        let bg_coarse = bind(&gpu.coarse, &[(0, &params), (2, &u), (3, &atoms), (7, &atom_start), (8, &cb)]);
+        let bg_select = bind(&gpu.select, &[(0, &params), (2, &u), (4, &fine), (5, &fine_start), (6, &ob), (8, &cb), (9, &idw)]);
 
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("phasor"), timestamp_writes: None });
-            pass.set_pipeline(&gpu.phasor);
-            pass.set_bind_group(0, &bg_phasor, &[]);
-            let groups = (n_in as u32).div_ceil(PHASOR_WG);
-            let gx = groups.min(MAX_GROUPS);
-            pass.dispatch_workgroups(gx, groups.div_ceil(gx), 1);
-        }
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("select"), timestamp_writes: None });
-            pass.set_pipeline(&gpu.select);
-            pass.set_bind_group(0, &bg_select, &[]);
-            pass.dispatch_workgroups((out_c as u32).div_ceil(SELECT_WG), (h as u32).div_ceil(SELECT_WG), 1);
-        }
+        let mut pass = |label, p: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, groups: (u32, u32)| {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+            pass.set_pipeline(p);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, 1);
+        };
+        let groups = (n_in as u32).div_ceil(PHASOR_WG);
+        let gx = groups.min(MAX_GROUPS);
+        pass("phasor", &gpu.phasor, &bg_phasor, (gx, groups.div_ceil(gx)));
+        pass("coarse", &gpu.coarse, &bg_coarse, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
+        pass("refine_select", &gpu.select, &bg_select, ((out_c as u32).div_ceil(SELECT_WG), (h as u32).div_ceil(SELECT_WG)));
         enc.copy_buffer_to_buffer(&ob, 0, &staging, 0, out_size);
         gpu.queue.submit([enc.finish()]);
 
@@ -379,6 +401,7 @@ where
                     coarse: Narrowed { sector: w(0) as usize, window: w(1) as usize, magnitude: f(2), omni_h2: f(3) },
                     window: w(4) as usize,
                     magnitude: f(5),
+                    refined: w(6) as usize,
                 }
             }));
         }
@@ -419,59 +442,8 @@ mod tests {
             .collect()
     }
 
-    /// $e^{j\psi}$ as the CPU computes it (from the same $f_{32}$ input), in $f_{64}$.
-    fn cpu_phasor(z: &[Complex<f32>], rows: usize, cols: usize) -> Array2<Complex64> {
-        let psi = crate::interferogram::gen_phase(z, rows, cols);
-        crate::e_pow_phase(&psi).mapv(|v| Complex64::new(v.re as f64, v.im as f64))
-    }
-
-    /// $h_w^2$ of every candidate at centre $(i, j)$ on the CPU: 4 sectors, $\Omega$, all strips.
-    fn cpu_h2<const N: usize, const PP: usize>(m: &MaskList<N, PP>, u: &Array2<Complex64>, i: usize, j: usize) -> (Vec<f64>, f64, Vec<f64>) {
-        let h2 = |it: &dyn Fn(&mut dyn FnMut(i32, i32))| {
-            let (mut s, mut n) = (Complex64::new(0.0, 0.0), 0.0);
-            it(&mut |dx, dy| { s += u[((j as i32 + dy) as usize, (i as i32 + dx) as usize)]; n += 1.0; });
-            s.norm_sqr() / (n * n)
-        };
-        let pre = (0..PRE_WINDOWS).map(|s| h2(&|f| m.pre.iter_win(s, f))).collect();
-        let omni = h2(&|f| m.iter_win(m.omni(), f));
-        let fine = (0..m.num_windows()).map(|q| h2(&|f| m.iter_win(q, f))).collect();
-        (pre, omni, fine)
-    }
-
     /// Tolerance of $f_{32}$ vs $f_{64}$ on $h$ and $h^2$ (sums of $\le 61$ unit phasors).
     const TOL: f64 = 1e-5;
-
-    /// Core check: every field equals the $f_{64}$ CPU result up to [`TOL`], and every
-    /// **decision** that differs is a near-tie on the CPU (the two competing $h^2$ within
-    /// [`TOL`]), i.e. explained by rounding alone.
-    fn matches_cpu<const N: usize, const PP: usize>(m: &MaskList<N, PP>, z: &[Complex<f32>], rows: usize, cols: usize, g: &Gpu) -> (usize, usize) {
-        let e = N / 2;
-        let gpu = sar_filter_gpu(m, z, rows, cols, g);
-        let cpu = crate::sar_filter(m, z, rows, cols);
-        assert_eq!(gpu.dim(), cpu.dim());
-        let u = cpu_phasor(z, rows, cols);
-        let (mut sector_ties, mut window_ties) = (0, 0);
-        for (((r, c), a), b) in cpu.indexed_iter().zip(gpu.iter()) {
-            let (pre, omni, fine) = cpu_h2(m, &u, c + e, r + e);
-            assert!((a.coarse.magnitude - b.coarse.magnitude).abs() < TOL, "({r},{c}) {a:?} vs {b:?}");
-            assert!((a.coarse.omni_h2 - b.coarse.omni_h2).abs() < TOL, "({r},{c}) {a:?} vs {b:?}");
-            if a.coarse.sector != b.coarse.sector {
-                // the GPU's sector must be (almost) as good as the CPU's
-                assert!(pre[a.coarse.sector] - pre[b.coarse.sector] < TOL, "({r},{c}) sector: {pre:?}");
-                sector_ties += 1;
-                continue;
-            }
-            assert_eq!(a.coarse.window, b.coarse.window);
-            if a.window != b.window {
-                let hq = fine[a.coarse.window];
-                assert!((omni - hq).abs() < TOL, "({r},{c}) window: omni {omni} vs strip {hq}");
-                window_ties += 1;
-                continue;
-            }
-            assert!((a.magnitude - b.magnitude).abs() < TOL, "({r},{c}) {a:?} vs {b:?}");
-        }
-        (sector_ties, window_ties)
-    }
 
     /// Pass 1 alone: $\vert e^{j\psi} \vert = 1$, equal to $\cos\psi + j\sin\psi$, robust for
     /// tiny / huge $\vert z \vert$, and $z = 0 \mapsto 1$. Checked through $\Omega$ on a single
@@ -503,8 +475,8 @@ mod tests {
         for (a, b) in a.iter().zip(b.iter()) {
             assert!((a.coarse.magnitude - b.coarse.magnitude).abs() < 1e-6, "{a:?} vs {b:?}");
             assert!((a.coarse.omni_h2 - b.coarse.omni_h2).abs() < 1e-6, "{a:?} vs {b:?}");
-            if a.coarse.sector != b.coarse.sector {
-                continue; // tie between sectors: the magnitudes above already agree
+            if a.coarse.sector != b.coarse.sector || a.refined != b.refined {
+                continue; // sector tie, or an IDW near-tie fed by one: the magnitudes above agree
             }
             if a.window != b.window {
                 assert!((a.coarse.omni_h2 - a.magnitude.min(b.magnitude).powi(2)).abs() < 1e-5, "{a:?} vs {b:?}");
@@ -538,6 +510,8 @@ mod tests {
             for (sel, c) in sar_filter_gpu(m, &z, rows, cols, g).iter().zip(cpu.iter()) {
                 for x in [sel, c] {
                     assert_eq!(x.coarse.sector, s, "theta = {t}: {x:?}");
+                    // every neighbour votes for sector s, so the IDW keeps q0
+                    assert_eq!(x.refined, q0, "theta = {t}: {x:?}");
                     assert_eq!(x.window, q0, "theta = {t}: {x:?}");
                     assert!(x.magnitude > 0.95 && x.magnitude * x.magnitude > x.coarse.omni_h2, "{x:?}");
                 }
@@ -557,21 +531,16 @@ mod tests {
     }
 
     /// Matches the $f_{64}$ CPU backend (and hence `cpu` / `single`, which are bit-identical)
-    /// on noisy fringes, 11×11 and 9×9, $f_{32}$ and $f_{64}$ input; disagreements only on
-    /// near-ties, and those are rare.
+    /// on noisy fringes, 11×11 and 9×9, $f_{32}$ and $f_{64}$ input: values within rounding,
+    /// and every differing decision (sector, IDW $q^*$, $\Omega$) justified by a near-tie on the
+    /// CPU, at most 2 % of the centres (`testutil::assert_matches_cpu`).
     #[test]
     fn matches_cpu_backends() {
         let Some(g) = gpu() else { return };
-        for (rows, cols, seed) in [(64, 64, 5), (97, 130, 6), (11, 11, 7), (12, 200, 8)] {
-            let mut s = seed;
-            let noise: Vec<f64> = (0..rows * cols).map(|_| lcg(&mut s)).collect();
-            let z = image(rows, cols, seed, |x, y| 0.6 * x - 0.25 * y + 0.01 * x * y + 0.9 * noise[y as usize * cols + x as usize]);
-            for (st, wt, n) in [
-                { let (a, b) = matches_cpu(&*WINDOW11X11, &z, rows, cols, g); (a, b, (rows - 10) * (cols - 10)) },
-                { let (a, b) = matches_cpu(&*WINDOW9X9, &z, rows, cols, g); (a, b, (rows - 8) * (cols - 8)) },
-            ] {
-                assert!((st + wt) * 100 <= n.max(100), "{st} sector + {wt} window near-ties of {n}");
-            }
+        for (rows, cols, seed) in [(64, 64, 5), (97, 130, 6), (11, 11, 7), (12, 200, 8), (25, 25, 9)] {
+            let z = crate::testutil::noisy_fringes(rows, cols, seed);
+            crate::testutil::assert_matches_cpu(&*WINDOW11X11, &z, rows, cols, &sar_filter_gpu(&*WINDOW11X11, &z, rows, cols, g), TOL);
+            crate::testutil::assert_matches_cpu(&*WINDOW9X9, &z, rows, cols, &sar_filter_gpu(&*WINDOW9X9, &z, rows, cols, g), TOL);
             // f64 input gives the same GPU result (it is uploaded as f32 either way)
             let z64: Vec<Complex<f64>> = z.iter().map(|v| Complex::new(v.re as f64, v.im as f64)).collect();
             assert_eq!(sar_filter_gpu(&*WINDOW11X11, &z64, rows, cols, g), sar_filter_gpu(&*WINDOW11X11, &z, rows, cols, g));
@@ -588,15 +557,17 @@ mod tests {
         let z = image(rows, cols, 9, |x, y| 0.5 * x + 0.3 * y + 0.8 * noise[y as usize * cols + x as usize]);
         let a = sar_filter_gpu(&*WINDOW11X11, &z, rows, cols, g);
         let b = crate::sar_filter_burn(&*WINDOW11X11, &z, rows, cols, &crate::parallel::Device::wgpu(Default::default()));
-        let same = a.iter().zip(b.iter()).filter(|(a, b)| a.window == b.window && a.coarse.sector == b.coarse.sector).count();
-        assert!(same * 100 >= 98 * a.len());
-        for (a, b) in a.iter().zip(b.iter()).filter(|(a, b)| a.window == b.window && a.coarse.sector == b.coarse.sector) {
+        let agree = |a: &&Selected, b: &&Selected| a.window == b.window && a.refined == b.refined && a.coarse.sector == b.coarse.sector;
+        let same = a.iter().zip(b.iter()).filter(|(a, b)| agree(a, b)).count();
+        assert!(same * 100 >= 98 * a.len(), "{same} of {}", a.len());
+        for (a, b) in a.iter().zip(b.iter()).filter(|(a, b)| agree(a, b)) {
             assert!((a.magnitude - b.magnitude).abs() < TOL && (a.coarse.magnitude - b.coarse.magnitude).abs() < TOL);
         }
     }
 
     /// Banding does not change the result (bit for bit), for band heights that do and do not
-    /// divide the number of output rows.
+    /// divide the number of output rows: the coarse halo of $e$ rows (clipped to the map) gives
+    /// every band's IDW exactly the neighbours of the whole-image run.
     #[test]
     fn bands_are_seamless() {
         let Some(g) = gpu() else { return };

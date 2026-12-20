@@ -147,6 +147,9 @@ pub struct MaskList<const N: usize, const PP: usize> {
     plans: &'static [Plan],
     /// Radial $C_{ck}$ table, see [`cck_table`](super::cck::cck_table); read it with [`MaskList::cck`].
     cck: &'static [f64],
+    /// IDW weights of the refinement, [`idw_table`](super::cck::idw_table): $C_{ck}$ with
+    /// $T_{r^2 = 0} = 0$. Read it with [`MaskList::idw`].
+    idw: &'static [f64],
     /// 4 coarse windows that pick the sector; see `PreMask`.
     pub pre: PreMask<N, PP>,
 }
@@ -156,11 +159,13 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         points: &'static [Point<i8>],
         plans: &'static [Plan],
         cck: &'static [f64],
+        idw: &'static [f64],
         pre: PreMask<N, PP>,
     ) -> Self {
         assert!(cck.len() == cck_len(N), "cck table must have 2e^2 + 1 entries");
         assert!(N >= OMNI_SIZE, "N must be at least the omnidirectional window size (5)");
-        Self { points, plans, cck, pre }
+        assert!(idw.len() == cck.len(), "idw table must match the cck table");
+        Self { points, plans, cck, idw, pre }
     }
 
     /// $C_{ck}(\Delta x, \Delta y) = \frac{1}{\sqrt{\Delta x^2 + \Delta y^2}}$ for an offset
@@ -168,6 +173,18 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
     #[inline(always)]
     pub fn cck(&self, dx: i32, dy: i32) -> f64 {
         self.cck[(dx * dx + dy * dy) as usize]
+    }
+
+    /// IDW weight $c_{ck}$ of the refinement (eq. 10): $\frac{1}{\sqrt{\Delta x^2 + \Delta y^2}}$,
+    /// and $0$ at the centre (see [`idw_table`](super::cck::idw_table)).
+    #[inline(always)]
+    pub fn idw(&self, dx: i32, dy: i32) -> f64 {
+        self.idw[(dx * dx + dy * dy) as usize]
+    }
+
+    /// The IDW table $T_{idw}[r^2]$ itself.
+    pub const fn idw_table(&self) -> &'static [f64] {
+        self.idw
     }
 
     /// The radial table $T[r^2]$ itself.
@@ -340,11 +357,12 @@ macro_rules! mask_list {
         const PTS: [__v::Point<i8>; P] = __v::build_points::<{ $n }, P>($w);
         const PLANS: [__v::Plan; M] = __v::build_plans::<{ $n }, M>($w);
         const CCK: [f64; __v::cck_len($n)] = __v::cck_table::<{ __v::cck_len($n) }>();
+        const IDW: [f64; __v::cck_len($n)] = __v::idw_table::<{ __v::cck_len($n) }>();
         const PP: usize = __v::total_pre_count::<{ $n }>($t);
         const PRE_PTS: [__v::Point<i8>; PP] = __v::build_pre_points::<{ $n }, PP>($t);
         const U: usize = __v::total_atom_count::<{ $n }>($t);
         const ATOMS: ([__v::Point<i8>; U], [u16; 33]) = __v::build_atoms::<{ $n }, U>($t);
-        __v::MaskList::<{ $n }, PP>::new(&PTS, &PLANS, &CCK, __v::PreMask::new(&PRE_PTS, &ATOMS.0, &ATOMS.1))
+        __v::MaskList::<{ $n }, PP>::new(&PTS, &PLANS, &CCK, &IDW, __v::PreMask::new(&PRE_PTS, &ATOMS.0, &ATOMS.1))
     }};
 }
 

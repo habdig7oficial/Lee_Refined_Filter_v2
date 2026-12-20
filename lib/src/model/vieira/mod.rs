@@ -25,6 +25,7 @@
 //! | [`mask_list`] | fine windows $S_1(\theta_q)$: const passes, [`MaskList`], [`mask_list!`](crate::mask_list) |
 //! | [`premask`] | 4 coarse sector windows, closed-form geometry, per-pixel [`PreMask::narrow_down`] |
 //! | [`image`] | whole-image `narrow_down` (sequential / tiled parallel, cancellable) |
+//! | [`refine`] | IDW refinement of the window angle (eqs. 8–11), [`max_map`] |
 //! | [`select`] | directional vs. $5 \times 5$ omnidirectional window per centre, [`Selected`] |
 //! | [`window`] | [`Window`], [`make_window!`](crate::make_window), predefined $9 \times 9$ / $11 \times 11$ |
 //!
@@ -37,6 +38,7 @@ pub mod geometry;
 pub mod image;
 pub mod mask_list;
 pub mod premask;
+pub mod refine;
 pub mod select;
 pub mod symmetry;
 pub mod window;
@@ -44,6 +46,7 @@ pub mod window;
 pub use cck::*;
 pub use mask_list::*;
 pub use premask::*;
+pub use refine::*;
 pub use select::*;
 pub use symmetry::Kind;
 pub use window::*;

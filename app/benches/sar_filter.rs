@@ -1,5 +1,5 @@
-//! End-to-end [`lib::sar_filter`] (premask direction + directional / $\Omega$ selection) on every
-//! backend (`cargo bench -p app`):
+//! End-to-end [`lib::sar_filter`] (premask direction + IDW refinement + directional / $\Omega$
+//! selection) on every backend, plus the IDW refinement alone (`cargo bench -p app`):
 //!
 //! * `single_thread`: [`lib::sar_filter`], one core, $f_{64}$;
 //! * `cpu`: [`lib::sar_filter_par`], rayon tiles of [`lib::DEFAULT_BLOCK`], $f_{64}$;
@@ -66,5 +66,25 @@ fn bench(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench);
+/// The IDW refinement alone (CPU), on the coarse map of the same images: isolates its cost
+/// from the rest of the pipeline.
+fn bench_refine(c: &mut Criterion) {
+    let w = &*WINDOW11X11;
+    let mut g = c.benchmark_group("refine 11x11");
+    g.sample_size(10);
+    for size in [256usize, 1024, 2048] {
+        let z = image(size);
+        let u = ndarray::Array2::from_shape_vec((size, size), z.iter().map(|v| {
+            let p = v.arg() as f64;
+            num_complex::Complex64::new(p.cos(), p.sin())
+        }).collect()).unwrap();
+        let coarse = w.pre.narrow_down_par(&u, lib::DEFAULT_BLOCK);
+        g.throughput(Throughput::Elements(coarse.len() as u64));
+        g.bench_with_input(BenchmarkId::new("single_thread", size), &coarse, |b, cm| b.iter(|| black_box(w.refine_all(cm))));
+        g.bench_with_input(BenchmarkId::new("cpu", size), &coarse, |b, cm| b.iter(|| black_box(w.refine_par(cm))));
+    }
+    g.finish();
+}
+
+criterion_group!(benches, bench, bench_refine);
 criterion_main!(benches);

@@ -22,6 +22,10 @@ impl std::error::Error for Cancelled {}
 
 pub mod interferogram;
 pub mod model;
+pub mod pad;
+#[cfg(test)]
+pub(crate) mod testutil;
+pub use pad::pad_symmetric;
 #[cfg(feature = "burn")]
 pub mod parallel;
 #[cfg(feature = "gpu")]
@@ -61,12 +65,14 @@ fn report_header<const N: usize, const PP: usize>(window: &MaskList<N, PP>, rows
 
 /// Window selection of the refined Lee filter (Lee et al., 2020, Fig. 4) over the whole image.
 ///
-/// Two stages run on the same $e^{j\psi}$ image, computed once:
+/// Three stages run on the same $e^{j\psi}$ image, computed once:
 /// 1. coarse direction: [`PreMask::narrow_down`](model::vieira::PreMask::narrow_down), the best
-///    of the 4 premask sectors, which gives the initial window angle;
-/// 2. directional vs. omnidirectional: [`MaskList::select`] keeps the directional window $q$ or
-///    switches to the $5 \times 5$ window $\Omega$ when $h_\Omega > h_q$ (see
-///    [`select`](model::vieira::select)).
+///    of the 4 premask sectors, which gives the initial window $q_0$ (and $h_\Omega$);
+/// 2. IDW refinement (eqs. 8–11): [`MaskList::refine_all`] interpolates the direction of every
+///    centre from its neighbours on the coarse map and gives $q^* \in [0, m)$ (see
+///    [`refine`](model::vieira::refine));
+/// 3. directional vs. omnidirectional: [`MaskList::select`] keeps $q^*$ or switches to the
+///    $5 \times 5$ window $\Omega$ when $h_\Omega > h_{q^*}$ (see [`select`](model::vieira::select)).
 ///
 /// `arr` is the row-major complex image $z$ of shape $(\text{rows}, \text{cols})$, and
 /// `window` the $N \times N$ mask set (e.g. `&WINDOW11X11` or `&WINDOW9X9`). With
@@ -79,7 +85,8 @@ fn report_header<const N: usize, const PP: usize>(window: &MaskList<N, PP>, rows
 ///
 /// Returns an array of shape $(\text{rows} - 2e,\ \text{cols} - 2e)$ (empty when the image is
 /// smaller than the window), whose element $[r, c]$ belongs to pixel $(j, i) = (r + e,\ c + e)$:
-/// a [`Selected`] holding the coarse result and the chosen window with its homogeneity.
+/// a [`Selected`] holding the coarse result, $q^*$ and the chosen window with its homogeneity.
+/// [`sar_filter_same`] pads the input first and returns one result per input pixel.
 ///
 /// Sequential; [`sar_filter_par`] gives the same result in parallel.
 pub fn sar_filter<T: Float, const N: usize, const PP: usize>(
@@ -105,7 +112,8 @@ pub fn sar_filter_cancellable<T: Float, const N: usize, const PP: usize>(
     let phase = crate::interferogram::gen_phase(arr, rows, cols);
     let z = e_pow_phase(&phase).mapv(|v| Complex64::new(v.re.to_f64().unwrap(), v.im.to_f64().unwrap()));
     let coarse = window.pre.narrow_down_all_cancellable(&z, cancel)?;
-    let out = window.select_all_cancellable(&z, &coarse, cancel)?;
+    let refined = window.refine_all_cancellable(&coarse, cancel)?;
+    let out = window.select_all_cancellable(&z, &coarse, &refined, cancel)?;
 
     #[cfg(feature = "progress")]
     eprintln!("[sar_filter sequential] total time {:.3?}", t0.elapsed());
@@ -120,8 +128,8 @@ pub const DEFAULT_BLOCK: (usize, usize) = (32, 64);
 ///
 /// $e^{j\psi}$ is computed in parallel per pixel, then
 /// [`PreMask::narrow_down_par`](model::vieira::PreMask::narrow_down_par) processes tiles of
-/// `block` $= (b_h, b_w)$ centres (see [`DEFAULT_BLOCK`]) on the rayon pool, and
-/// [`MaskList::select_par`] picks the window, one row per task.
+/// `block` $= (b_h, b_w)$ centres (see [`DEFAULT_BLOCK`]) on the rayon pool, then
+/// [`MaskList::refine_par`] and [`MaskList::select_par`] run one row per task.
 pub fn sar_filter_par<T: Float + Send + Sync, const N: usize, const PP: usize>(
     window: &MaskList<N, PP>,
     arr: &[Complex<T>],
@@ -148,17 +156,71 @@ pub fn sar_filter_par_cancellable<T: Float + Send + Sync, const N: usize, const 
     let z: Vec<Complex64> = arr.par_iter().map(phasor).collect();
     let z = Array2::from_shape_vec((rows, cols), z).expect("Array dimensions do not match input lenght");
     let coarse = window.pre.narrow_down_par_cancellable(&z, block, cancel)?;
-    let out = window.select_par_cancellable(&z, &coarse, cancel)?;
+    let refined = window.refine_par_cancellable(&coarse, cancel)?;
+    let out = window.select_par_cancellable(&z, &coarse, &refined, cancel)?;
 
     #[cfg(feature = "progress")]
     eprintln!("[sar_filter parallel] total time {:.3?}", t0.elapsed());
     Ok(out)
 }
 
+/// Runs `f` on `arr` padded symmetrically by $e = \lfloor N/2 \rfloor$ ([`pad_symmetric`]), so
+/// the filter's $(R + 2e - 2e) \times (C + 2e - 2e)$ output has one element per input pixel.
+fn same<T: Copy, R>(e: usize, arr: &[Complex<T>], rows: usize, cols: usize, f: impl FnOnce(&[Complex<T>], usize, usize) -> R) -> R {
+    let (padded, pr, pc) = pad_symmetric(arr, rows, cols, e);
+    f(&padded, pr, pc)
+}
+
+/// [`sar_filter`] on the image padded by $e$ ([`pad_symmetric`]): shape $(R, C)$, one result
+/// per input pixel. Centres within $e$ of the border see mirrored neighbours.
+pub fn sar_filter_same<T: Float, const N: usize, const PP: usize>(
+    window: &MaskList<N, PP>,
+    arr: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+) -> Array2<Selected> {
+    same(N / 2, arr, rows, cols, |a, r, c| sar_filter(window, a, r, c))
+}
+
+/// [`sar_filter_par`] on the image padded by $e$: shape $(R, C)$.
+pub fn sar_filter_par_same<T: Float + Send + Sync, const N: usize, const PP: usize>(
+    window: &MaskList<N, PP>,
+    arr: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+    block: (usize, usize),
+) -> Array2<Selected> {
+    same(N / 2, arr, rows, cols, |a, r, c| sar_filter_par(window, a, r, c, block))
+}
+
+/// [`sar_filter_burn`] on the image padded by $e$: shape $(R, C)$.
+#[cfg(feature = "burn")]
+pub fn sar_filter_burn_same<T: Float + Send + Sync, const N: usize, const PP: usize>(
+    window: &MaskList<N, PP>,
+    arr: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+    device: &parallel::Device,
+) -> Array2<Selected> {
+    same(N / 2, arr, rows, cols, |a, r, c| sar_filter_burn(window, a, r, c, device))
+}
+
+/// [`gpu::sar_filter_gpu`] on the image padded by $e$: shape $(R, C)$.
+#[cfg(feature = "gpu")]
+pub fn sar_filter_gpu_same<T: Float + Send + Sync + 'static, const N: usize, const PP: usize>(
+    window: &MaskList<N, PP>,
+    arr: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+    gpu: &gpu::Gpu,
+) -> Array2<Selected> {
+    same(N / 2, arr, rows, cols, |a, r, c| gpu::sar_filter_gpu(window, a, r, c, gpu))
+}
+
 /// [`sar_filter`] on a Burn `device` (GPU with feature `gpu`) via
-/// [`parallel::narrow_select_burn_raw`]: one upload of $z$, $e^{j\psi}$ computed on the device
-/// ([`parallel::phasor_on_device`]), then one `conv2d` with the 4 premask, $m$ strip and
-/// $\Omega$ kernels, in $f_{32}$. Same output layout; see that function for the precision.
+/// [`parallel::sar_filter_burn_core`]: one upload of $z$, then $e^{j\psi}$, the coarse map, the
+/// IDW refinement and the selection all on the device, and one readback, in $f_{32}$. Same output
+/// layout; see that function for the precision.
 ///
 /// [`gpu::sar_filter_gpu`] (feature `gpu`) is the faster native kernel.
 #[cfg(feature = "burn")]
@@ -188,7 +250,7 @@ pub fn sar_filter_burn_cancellable<T: Float + Send + Sync, const N: usize, const
     let t0 = { report_header(window, rows, cols, "burn"); std::time::Instant::now() };
 
     check()?;
-    let out = parallel::narrow_select_burn_raw(window, arr, rows, cols, device);
+    let out = parallel::sar_filter_burn_core(window, arr, rows, cols, device);
     check()?;
 
     #[cfg(feature = "progress")]
@@ -230,12 +292,15 @@ mod tests {
 
         let psi = interferogram::gen_phase(&z, rows, cols);
         let ez = e_pow_phase(&psi).mapv(|v| Complex64::new(v.re as f64, v.im as f64));
+        let coarse = out.mapv(|s| s.coarse);
+        let refined = w.refine_all(&coarse);
+        assert_eq!(out.mapv(|s| s.refined), refined);
         for ((r, c), sel) in out.indexed_iter() {
             let (i, j) = (c + e, r + e);
             let got = &sel.coarse;
             assert_eq!(*got, w.pre.narrow_down(&ez, i, j), "pixel (col {i}, row {j})");
-            assert_eq!(*sel, w.select(&ez, i, j, *got), "pixel (col {i}, row {j})");
-            assert!(sel.window == got.window || sel.window == w.omni());
+            assert_eq!(*sel, w.select(&ez, i, j, *got, refined[(r, c)]), "pixel (col {i}, row {j})");
+            assert!(sel.window == sel.refined || sel.window == w.omni());
 
             // All $2PP - 1$ samples of the winning window were valid: none fell outside.
             let mut cnt = 0;
@@ -293,7 +358,22 @@ mod tests {
             assert!((s.coarse.magnitude - 1.0).abs() < 1e-12);
             assert!((s.magnitude - 1.0).abs() < 1e-12);
             // $h_q = h_\Omega = 1$ up to rounding: either window is a valid choice.
-            assert!(s.window == s.coarse.window || s.window == WINDOW11X11.omni());
+            assert!(s.window == s.refined || s.window == WINDOW11X11.omni());
         }
+    }
+
+    /// `*_same`: shape $(R, C)$, equal to the filter of the explicitly padded image, and
+    /// single equals parallel.
+    #[test]
+    fn same_shape_and_padding() {
+        let (rows, cols) = (19, 23);
+        let z = fringes(rows, cols);
+        let out = sar_filter_same(&WINDOW11X11, &z, rows, cols);
+        assert_eq!(out.dim(), (rows, cols));
+        let (p, pr, pc) = pad_symmetric(&z, rows, cols, 5);
+        assert_eq!(out, sar_filter(&WINDOW11X11, &p, pr, pc));
+        assert_eq!(sar_filter_par_same(&WINDOW11X11, &z, rows, cols, DEFAULT_BLOCK), out);
+        assert_eq!(sar_filter_same(&WINDOW9X9, &z, rows, cols).dim(), (rows, cols));
+        assert_eq!(sar_filter_same(&WINDOW11X11, &z[..0], 0, 0).dim(), (0, 0));
     }
 }

@@ -14,7 +14,8 @@ All of those are implemented too, as the papers describe.
 Unless stated otherwise, timings are end-to-end `sar_filter` from a raw `complex64` image of
 2048×2048 noisy fringes with an 11×11 window, measured with Criterion (`cargo bench -p app`) on
 the development Mac (Apple silicon, integrated GPU). "single" is one CPU thread, "cpu" is rayon
-on all cores.
+on all cores. Items 1–10 were measured before the IDW refinement (Step 1) existed; the current
+end-to-end numbers are in [Current timings](#current-timings).
 
 ## Summary
 
@@ -30,6 +31,12 @@ on all cores.
 | 8 | One bounds check per window | `MaskList::sum_at_unchecked`, `mean_at` | removes per-point checks in window sums | identical |
 | 9 | Tiled parallel CPU (rayon) | `image.rs`, `select.rs` | ≈ 5.5× over single | bit-identical to single |
 | 10 | GPU row bands | `gpu::run` | none (enables large images) | bit-identical for any band height |
+| 11 | IDW with 4 accumulators | `refine.rs` | no trigonometry or complex arithmetic per neighbour | exact reformulation |
+| 12 | Independent IDW accumulators (no data-dependent store) | `MaskList::refine_soa` | IDW single 1.48 s → 0.77 s (−48 %), cpu 171 → 115 ms | bit-identical |
+| 13 | Separable exact max map | `refine::max_map` | $2(2e + 1)$ comparisons per centre instead of $N^2$ | exact (max does not round) |
+| 14 | Centre excluded by $T_{idw}(0) = 0$ | `cck::idw_table` | no centre test in the IDW loop | exact |
+| 15 | Burn IDW by shifted slices (not `unfold4d`) | `parallel::sar_filter_burn_core` | Burn 3.74 s → 0.885 s (−76 %) | same arithmetic |
+| 16 | Coarse map kept on the device | `gpu/select.wgsl`, Burn pipeline | no readback between coarse step, IDW and selection | identical |
 
 Tried and dropped or neutral: see [Tried, not kept](#tried-not-kept).
 
@@ -145,6 +152,92 @@ The image is processed in bands of rows, each sized to fit the device's storage-
 so images of any size work. Every centre runs the same kernel, so the result is bit-identical
 for any band height (`bands_are_seamless`).
 
+## 11. IDW with 4 accumulators
+
+The coarse step gives every centre one of only 4 directions $\gamma_s$, so the IDW sum (doubled
+angle, see `refine.rs`)
+
+$$E_c = \sum_k c_{ck}\, d_{ck}\, e^{j2\gamma_k} = \sum_{s=0}^{3} W_s\, e^{j2\gamma_s}, \qquad
+  W_s = \sum_{k:\ s_k = s} c_{ck}\, d_{ck}.$$
+
+The neighbourhood loop only adds real weights into 4 accumulators; the 4 values
+$e^{j2\gamma_s}$ are computed once per call. The normalisation of eq. 8 is skipped because a
+positive factor does not change $\arg E_c$.
+
+## 12. Independent IDW accumulators
+
+`w[sector] += v` has a data-dependent index: every update waits for the previous store to the
+same small array, about 10 cycles per neighbour. Instead, each neighbour adds $v$ to its own
+accumulator and an exact $0.0$ to the other three:
+
+```rust
+w[0] += if sk == 0 { v } else { 0.0 };   // ... for the 4 sectors
+```
+
+$x + 0.0 = x$ exactly, so every sum and its order are unchanged and the result is bit-identical
+(tested against the reference per-centre kernel). The IDW alone, 2048²:
+
+| | single | cpu |
+|---|---|---|
+| first version (32-byte `Narrowed` reads, indexed store) | 1.62 s | 180 ms |
+| compact layout only (`f64` + `u8` arrays, kernel row slices) | 1.48 s | 171 ms |
+| + independent accumulators | **0.77 s** | **115 ms** |
+
+The compact structure-of-arrays layout alone gave only 9 %: memory was not the bottleneck,
+the store dependency was.
+
+## 13. Separable exact max map
+
+$\mathrm{Max}_c$ (eq. 11) is an $N \times N$ sliding maximum over the coarse magnitudes. It is
+computed for the whole map as a row pass and a column pass of width $2e + 1$, clipped to the map
+(the valid-neighbours rule): $2(2e + 1) = 22$ comparisons per centre instead of 121. A maximum
+does not round, so this is exact.
+
+## 14. Centre exclusion without a branch
+
+Eq. 10 is undefined at the centre ($1/0$), and the centre must not vote for its own direction.
+The IDW table is the $C_{ck}$ table with the $r^2 = 0$ entry set to $0$, so the centre drops out
+of the weighted sum without a position test in the inner loop. It still counts in
+$\mathrm{Max}_c$, as in the paper.
+
+## 15. Burn IDW by shifted slices
+
+The first Burn version gathered each centre's neighbourhood with `unfold4d`. Burn implements it as
+a dense convolution with $N^2 = 121$ one-hot output channels, about $121 \cdot 121$
+multiply-adds per pixel, just to copy neighbours. The current version zero-pads the $h$ and
+sector maps once, makes the 4 maps $h_k [s_k = s]$ once, and for each of the 120 non-centre
+offsets adds a **shifted slice** times the vote mask
+$c_{ck}\,[h_k > 0.3\,\mathrm{Max}_c]$ to the 4 accumulators. $\mathrm{Max}_c$ is one
+`max_pool2d`. End to end, Burn went from 3.74 s to 0.885 s at 2048².
+
+Zero padding implements the valid-neighbours rule for free: magnitudes are $\ge 0$, so a padded
+$0$ neither raises $\mathrm{Max}_c$ nor votes.
+
+## 16. Coarse map kept on the device
+
+Both GPU paths keep the coarse map ($\hat s$, $h$, $h_\Omega^2$) on the device between the coarse
+step, the IDW and the selection. The native kernel runs three passes per band (`phasor`,
+`coarse_step`, `refine_select`); a band of $h$ output rows holds $h + 2e$ coarse rows and
+$h + 4e$ input rows, clipped at the map, so every band sees exactly the neighbours of a
+whole-image run (`bands_are_seamless`).
+
+---
+
+## Current timings
+
+End to end at 2048² (Criterion), including the IDW refinement (Step 1):
+
+| backend | Step 2 (no IDW) | Step 1, first version | Step 1, now |
+|---|---|---|---|
+| single | 0.971 s | 2.64 s | **1.76 s** |
+| cpu (rayon) | 178 ms | 364 ms | **301 ms** |
+| burn | 232 ms | 3.74 s | **885 ms** |
+| gpu (native) | 56 ms | 75.5 ms | **75.4 ms** |
+
+From Python (2048², best of 5): gpu 0.112 s, cpu 0.355 s, single 1.89 s, burn 1.0 s.
+
+The IDW adds about 0.77 s single / 115 ms cpu / 19 ms native GPU.
+
 ---
 
 ## Tried, not kept
@@ -154,16 +247,27 @@ for any band height (`bands_are_seamless`).
 | $\Omega$ sum moved into `narrow_down` | no measurable change | the 25 reads cost the same wherever they happen; later absorbed into the atoms (1) |
 | Separable 5×5 box sum (row sums $H$, then 5 additions) | −2 % single, CPU/GPU within noise | $\Omega$ was 25 of about 300 reads; superseded by the atoms (1), which make $\Omega$ free |
 | Running-sum or integral-image $\Omega$ ($O(1)$ in the window width) | not implemented | rounding drifts along the row and breaks bit-identity between paths; no gain at width 5 |
-| Fused Burn stages (one upload, one `conv2d`) | ≈ break-even | the convolution dominates, not the upload; kept as `narrow_select_burn` |
+| Fused Burn stages (one upload, one `conv2d`) | ≈ break-even | the convolution dominates, not the upload; superseded by the device-only Burn pipeline (16) |
 | Shared-point atoms on the GPU | 55.9 ms before and after | transfer-bound (see 1); kept for order parity |
 | Raw Vulkan instead of wgpu | not implemented | wgpu already uses native Metal / Vulkan / DX12; transfers dominate |
+| Burn IDW with `unfold4d` | 3.74 s end to end | `unfold4d` is a dense 121-channel convolution in Burn; replaced by shifted slices (15) |
+| Compact layout alone for the CPU IDW | −9 % | memory was not the bottleneck; kept as part of (12) |
 
 ## Open
 
-- **GPU output record:** pack it from 24 to about 12 bytes per centre. Transfers dominate the
-  GPU time.
+- **GPU output record:** pack it from 28 to about 12 bytes per centre (sector 2 bits, windows
+  `u8`, magnitudes `f16` or `f32`). Transfers dominate the GPU time.
 - **GPU buffers:** keep them alive between calls, and overlap the upload / readback of
   consecutive bands.
+- **GPU IDW:** `refine_select` reads the 121 neighbours' 16-byte coarse records twice (once for
+  $\mathrm{Max}_c$, once for the weights). A separate max-map pass and a 16×16 tile of the
+  coarse map in workgroup memory would cut global reads.
+- **CPU IDW, threshold shortcut:** where every neighbour's $h_k > 0.3\,\mathrm{Max}_c$ (common in
+  coherent areas), $W_s$ is a convolution of $h [s = s]$ with the fixed $1/r$ kernel and could be
+  computed for whole tiles at once; the threshold only matters where it excludes something.
+- **CPU IDW, `f32` weights:** the weights do not need $f_{64}$ for a decision rounded to 20
+  windows; `f32` would double the SIMD width. This changes results at rounding near-ties, so it
+  is a trade-off against bit-identity with the current `f64` path.
 - **CPU atom sums:** use unchecked reads; interior centres need no per-point check.
 - **CPU layout:** split real and imaginary parts into separate arrays for SIMD, still in
   $f_{64}$.

@@ -29,6 +29,20 @@ pub const fn cck_table<const R: usize>() -> [f64; R] {
     t
 }
 
+/// IDW weight table of the refinement (eq. 10): [`cck_table`] with the centre entry set to
+/// zero,
+///
+/// $$T_{idw}(0) = 0, \qquad T_{idw}(r^2) = \frac{1}{\sqrt{r^2}} \quad (r^2 > 0).$$
+///
+/// eq. 10 is undefined at the centre ($c_{cc} = 1/0$), and the centre is the pixel being
+/// estimated, so it must not vote. Zeroing $T(0)$ removes it from
+/// $\sum_k c_{ck} d_{ck} e^{j2\gamma_k}$ without a test on the centre position in the hot loop.
+pub const fn idw_table<const R: usize>() -> [f64; R] {
+    let mut t = cck_table::<R>();
+    t[0] = 0.0;
+    t
+}
+
 #[cfg(test)]
 mod tests {
     use crate::mask_list;
@@ -43,6 +57,8 @@ mod tests {
                 let (x, y) = (dx as f64, dy as f64);
                 let want = 1.0 / crate::util::sqrt(x * x + y * y);
                 assert_eq!(m.cck(dx, dy), want, "dx={dx} dy={dy}");
+                // IDW table: identical except the centre, which does not vote
+                assert_eq!(m.idw(dx, dy), if dx == 0 && dy == 0 { 0.0 } else { want });
             }
         }
     }

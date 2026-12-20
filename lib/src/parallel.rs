@@ -30,11 +30,11 @@
 //! approximations: expect an absolute error of order $10^{-6}$ against the sequential
 //! version for $f_{32}$, not bit-exact results.
 
-use burn::tensor::{module::conv2d, ops::ConvOptions, DType, Element, Int, Tensor, TensorData};
+use burn::tensor::{module::{conv2d, max_pool2d}, ops::{ConvOptions, MaxPoolOptions, PadMode}, DType, Element, Int, Tensor, TensorData};
 use ndarray::{Array2, ArrayBase, Data, Ix2};
 use num_complex::{Complex, Complex64};
 
-use crate::model::vieira::{MaskList, Narrowed, PreMask, Selected, PRE_WINDOWS, geometry::OMNI_LEN, mask_list::iter_omni};
+use crate::model::vieira::{MaskList, Narrowed, PreMask, Selected, IDW_THRESHOLD, PRE_WINDOWS, geometry::OMNI_LEN, mask_list::iter_omni};
 use num_traits::float::Float;
 
 pub use burn::tensor::Device;
@@ -250,93 +250,33 @@ where
     Array2::from_shape_vec((out_r, out_c), out).unwrap()
 }
 
-/// $h_\Omega > h_q$ decision shared by the burn selections (same rule as the CPU kernel).
-#[inline]
-fn decide(n: Narrowed, hq2: f32, omni: usize) -> Selected {
-    let hq2 = hq2 as f64;
-    let (window, h2) = if n.omni_h2 > hq2 { (omni, n.omni_h2) } else { (n.window, hq2) };
-    Selected { coarse: n, window, magnitude: h2.sqrt() }
-}
-
-/// [`MaskList::select_all`] on `device` (GPU with feature `gpu`), computed in $f_{32}$, for an
-/// existing coarse map (e.g. after the IDW refinement changed `window`).
+/// The whole [`crate::sar_filter`] on a Burn `device`, every stage on the device, with **one**
+/// upload of $z$ and **one** final readback ($f_{32}$):
 ///
-/// The directional window $q$ differs per centre, so all $m$ strip means are evaluated as one
-/// `conv2d` with the normalised kernels $K_q / \vert K_q \vert$
-/// ($[2, 1, R, C] \star [m, 1, N, N] \to h^2 \in [m, R', C']$), then $h_q^2$ is picked per centre
-/// with a `gather` on the window index from `coarse`. $h_\Omega^2$ comes from
-/// [`Narrowed::omni_h2`]. Only the $h_q^2$ plane is read back.
+/// 1. **Phasor:** [`phasor_on_device`], the `[2, 1, R, C]` batch shared by every stage.
+/// 2. **Coarse:** one `conv2d` with the 4 sector kernels and $\Omega$ (padded to 8 channels, see
+///    [`kernels`]), then $h_s^2 = \Re^2 + \Im^2$, $\hat s = \arg\max_s h_s^2$,
+///    $h = \sqrt{\max_s h_s^2}$ and $h_\Omega^2$, all kept as tensors.
+/// 3. **IDW** ([`refine`](crate::model::vieira::refine), doubled angle), on whole-map tensors:
+///    * $\mathrm{Max}_c$ by `max_pool2d` ($N \times N$, stride 1, padding $e$);
+///    * the $h$ and $\hat s$ maps are zero-padded by $e$, and the 4 maps $h_k [\hat s_k = s]$ are
+///      made once. For each of the $N^2 - 1$ offsets (the centre has $c_{cc} = 0$) a shifted
+///      slice gives every centre's neighbour at once, and
+///      $W_s \mathrel{+}= c_{ck}\,[h_k > 0.3\,\mathrm{Max}_c]\, h_k [\hat s_k = s]$;
+///    * zero padding implements the valid-neighbours rule: magnitudes are $\ge 0$, so a padded
+///      $0$ neither raises $\mathrm{Max}_c$ nor votes ($0 > 0.3\,\mathrm{Max}_c$ is false);
+///    * (an earlier version gathered the neighbourhoods with `unfold4d`, which Burn implements as
+///      a dense convolution with $N^2$ one-hot output channels: 3.74 s instead of the shifted
+///      slices' time at 2048², see `optimizations.md`);
+///    * $E = \sum_s W_s e^{j2\gamma_s}$, $\hat\gamma = \frac12 \operatorname{atan2}$, $q^* =
+///      \lfloor \hat\gamma m / \pi + \frac12 \rfloor \bmod m$, or $q_0$ where $E = 0$.
+/// 4. **Selection:** one `conv2d` with the $m$ strips (padded to a multiple of 4), $h_{q^*}^2$ by
+///    `gather`, then $\Omega$ where $h_\Omega^2 > h_{q^*}^2$.
+/// 5. **Readback:** the 7 output planes in one tensor.
 ///
-/// Prefer [`narrow_select_burn`] when the coarse map does not need to be modified in between:
-/// it uploads $z$ once instead of twice.
-///
-/// # Panics
-///
-/// If `coarse` is not the interior map of `z`, or holds a window $\ge m$.
-pub fn select_burn<const N: usize, const PP: usize, S>(
-    mask: &MaskList<N, PP>,
-    z: &ArrayBase<S, Ix2>,
-    coarse: &Array2<Narrowed>,
-    device: &Device,
-) -> Array2<Selected>
-where
-    S: Data<Elem = Complex64>,
-{
-    let (rows, cols) = z.dim();
-    let (out_r, out_c) = PreMask::<N, PP>::interior(rows, cols);
-    assert_eq!(coarse.dim(), (out_r, out_c), "coarse map is not the interior of z");
-    if out_r * out_c == 0 {
-        return Array2::default((out_r, out_c));
-    }
-    let m = mask.num_windows();
-    assert!(coarse.iter().all(|n| n.window < m), "coarse map holds an out-of-range window");
-
-    let k = kernels::<N>(m, |q, f| { mask.iter_win(q, f); mask.len(q) });
-    let h2 = homogeneity2::<N>(upload_phasor(z, device), k, device);
-
-    let idx: Vec<i64> = coarse.iter().map(|n| n.window as i64).collect();
-    let idx = Tensor::<3, Int>::from_data(TensorData::new(idx, [1, out_r, out_c]), device);
-    let hq = read_f32(h2.gather(0, idx));
-
-    let out: Vec<Selected> = coarse.iter().zip(hq).map(|(n, hq)| decide(*n, hq, mask.omni())).collect();
-    Array2::from_shape_vec((out_r, out_c), out).unwrap()
-}
-
-/// Fused [`narrow_down_burn`] + [`select_burn`]: the whole window selection with **one**
-/// upload of $z$, **one** `conv2d` and **one** float readback, so host $\leftrightarrow$ device
-/// traffic is about half that of calling the two stages.
-///
-/// Channels of the convolution ($W = 4 + m + 1$, i.e. 25 for $N = 11$):
-///
-/// | channels | windows |
-/// |---|---|
-/// | $0..4$ | premask sectors $s$ |
-/// | $4..4 + m$ | strips $S_1(\theta_q)$ |
-/// | $4 + m$ | $\Omega$ |
-///
-/// On the device: $\hat s = \arg\max_s h_s^2$, its initial window
-/// $q_0 = \hat s \cdot \frac{m}{4} + \lfloor \frac{m/4 + 1}{2} \rfloor$
-/// ([`PreMask::sector_center_window`]; no wrap-around since $q_0 < m$ for $N \ge 5$), and
-/// $h_{q_0}^2$ gathered from channel $4 + q_0$. Read back: $\hat s$ and the planes
-/// $(\max_s h_s^2,\ h_{q_0}^2,\ h_\Omega^2)$ in one tensor.
-///
-/// Same results as [`narrow_down_burn`] then [`select_burn`] (both $f_{32}$).
-pub fn narrow_select_burn<const N: usize, const PP: usize, S>(
-    mask: &MaskList<N, PP>,
-    z: &ArrayBase<S, Ix2>,
-    device: &Device,
-) -> Array2<Selected>
-where
-    S: Data<Elem = Complex64>,
-{
-    let (rows, cols) = z.dim();
-    narrow_select_core(mask, rows, cols, || upload_phasor(z, device), device)
-}
-
-/// [`narrow_select_burn`] on the **raw** image $z$: $e^{j\psi}$ is computed on the device by
-/// [`phasor_on_device`], so the host only converts and uploads $z$. Used by
-/// [`crate::sar_filter_burn`].
-pub fn narrow_select_burn_raw<T: Float + Send + Sync, const N: usize, const PP: usize>(
+/// Values agree with the $f_{64}$ CPU path to $\approx 10^{-6}$; a decision (sector, $q^*$,
+/// $\Omega$) can differ only at a numerical near-tie. Burn's `atan2` is approximate in $f_{32}$.
+pub fn sar_filter_burn_core<T: Float + Send + Sync, const N: usize, const PP: usize>(
     mask: &MaskList<N, PP>,
     arr: &[Complex<T>],
     rows: usize,
@@ -344,55 +284,91 @@ pub fn narrow_select_burn_raw<T: Float + Send + Sync, const N: usize, const PP: 
     device: &Device,
 ) -> Array2<Selected> {
     assert_eq!(arr.len(), rows * cols, "Array dimensions do not match input lenght");
-    narrow_select_core(mask, rows, cols, || phasor_on_device(arr, rows, cols, device), device)
-}
-
-/// Shared body of the fused selection; `x` yields the `[2, 1, R, C]` phasor batch (only
-/// called for a non-empty interior).
-fn narrow_select_core<const N: usize, const PP: usize>(
-    mask: &MaskList<N, PP>,
-    rows: usize,
-    cols: usize,
-    x: impl FnOnce() -> Tensor<4>,
-    device: &Device,
-) -> Array2<Selected> {
     let (out_r, out_c) = PreMask::<N, PP>::interior(rows, cols);
     if out_r * out_c == 0 {
         return Array2::default((out_r, out_c));
     }
-    let (pre, m, np) = (&mask.pre, mask.num_windows(), out_r * out_c);
+    let (pre, m, e, np) = (&mask.pre, mask.num_windows(), N / 2, out_r * out_c);
     let (wps, c0) = (pre.windows_per_sector(), pre.sector_center_window(0));
     assert!(3 * wps + c0 < m, "sector centre window must not wrap (N >= 5)");
+    let e2 = mask.doubled_sector_phasors();
 
-    let k = kernels::<N>(PRE_WINDOWS + m + 1, |w, f| match w {
-        w if w < PRE_WINDOWS => { pre.iter_win(w, f); pre.len(w) }
-        w => { mask.iter_win(w - PRE_WINDOWS, f); mask.len(w - PRE_WINDOWS) } // $q = m$ is $\Omega$
+    // 1. phasor, once
+    let x = phasor_on_device(arr, rows, cols, device);
+
+    // 2. coarse: channels 0..4 sectors, 4 = Omega
+    let k = kernels::<N>(PRE_WINDOWS + 1, |w, f| {
+        if w < PRE_WINDOWS { pre.iter_win(w, f); pre.len(w) } else { iter_omni(&mut |a, b| f(a, b)); OMNI_LEN }
     });
-    let h2 = homogeneity2::<N>(x(), k, device);
-
+    let h2 = homogeneity2::<N>(x.clone(), k, device);
     let pre_h2 = h2.clone().narrow(0, 0, PRE_WINDOWS);
-    let sector = pre_h2.clone().argmax(0); // [1, R', C']
-    // channel of $q_0$: $4 + \hat s \cdot m/4 + c_0$
-    let idx = sector.clone().mul_scalar(wps as i64).add_scalar((PRE_WINDOWS + c0) as i64);
-    // One readback: the graph is lazy, and every separate readback would re-run the convolution.
-    let planes = read_f32(Tensor::cat(
-        vec![sector.float(), pre_h2.max_dim(0), h2.clone().gather(0, idx), h2.narrow(0, PRE_WINDOWS + m, 1)],
-        0,
-    ));
-    let (sector, planes) = planes.split_at(np);
-    let (best, rest) = planes.split_at(np);
-    let (hq, omni) = rest.split_at(np);
+    let sector = pre_h2.clone().argmax(0).reshape([out_r, out_c]); // Int
+    let mag = pre_h2.max_dim(0).sqrt().reshape([out_r, out_c]);
+    let omni_h2 = h2.narrow(0, PRE_WINDOWS, 1).reshape([out_r, out_c]);
+    let q0 = sector.clone().mul_scalar(wps as i64).add_scalar(c0 as i64);
 
+    // 3. IDW over shifted slices of the zero-padded maps (valid-neighbours rule, see below)
+    let hp = mag.clone().pad([(e, e), (e, e)], PadMode::Constant(0.0));
+    let sp = sector.clone().float().pad([(e, e), (e, e)], PadMode::Constant(0.0));
+    // $h_k [s_k = s]$ for the 4 sectors, padded: one masked copy per sector, made once
+    let hs: Vec<Tensor<2>> = (0..PRE_WINDOWS)
+        .map(|s| hp.clone().mask_where(sp.clone().not_equal_elem(s as f32), hp.zeros_like()))
+        .collect();
+    let mx = max_pool2d(
+        mag.clone().reshape([1, 1, out_r, out_c]),
+        MaxPoolOptions { kernel_size: [N, N], stride: [1, 1], padding: [(e, e), (e, e)], dilation: [1, 1], ceil_mode: false },
+    )
+    .reshape([out_r, out_c]);
+    let thr = mx.mul_scalar(IDW_THRESHOLD as f32);
+    let zeros = Tensor::<2>::zeros([out_r, out_c], (device, DType::F32));
+    let mut ws: Vec<Tensor<2>> = vec![zeros.clone(); PRE_WINDOWS];
+    let shift = |t: &Tensor<2>, dy: usize, dx: usize| t.clone().narrow(0, dy, out_r).narrow(1, dx, out_c);
+    for dy in 0..N {
+        for dx in 0..N {
+            let c = mask.idw(dx as i32 - e as i32, dy as i32 - e as i32) as f32;
+            if c == 0.0 {
+                continue; // the centre: $T_{idw}[0] = 0$
+            }
+            // $c_{ck}\,[h_k > 0.3\,\mathrm{Max}_c]$, then $W_s \mathrel{+}= c_{ck}\,[\cdot]\, h_k [s_k = s]$
+            let vote = zeros.clone().add_scalar(c).mask_where(shift(&hp, dy, dx).lower_equal(thr.clone()), zeros.clone());
+            for (w, h) in ws.iter_mut().zip(&hs) {
+                *w = w.clone() + shift(h, dy, dx) * vote.clone();
+            }
+        }
+    }
+    let (mut re, mut im) = (zeros.clone(), zeros.clone());
+    for (w, p) in ws.into_iter().zip(e2.iter()) {
+        re = re + w.clone().mul_scalar(p.re as f32);
+        im = im + w.mul_scalar(p.im as f32);
+    }
+    let none = re.clone().equal_elem(0.0).bool_and(im.clone().equal_elem(0.0));
+    let g = im.atan2(re).mul_scalar(0.5);
+    let g = g.clone().mask_where(g.clone().lower_elem(0.0), g.add_scalar(core::f64::consts::PI as f32));
+    let q = g.mul_scalar(m as f32 / core::f64::consts::PI as f32).add_scalar(0.5).floor().int().remainder_scalar(m as i64);
+    let q = q.mask_where(none, q0.clone()); // [R', C'] Int; no vote keeps $q_0$
+
+    // 4. selection on the same phasor batch
+    let k = kernels::<N>(m, |w, f| { mask.iter_win(w, f); mask.len(w) });
+    let hq2 = homogeneity2::<N>(x, k, device).gather(0, q.clone().reshape([1, out_r, out_c])).reshape([out_r, out_c]);
+    let use_omni = omni_h2.clone().greater(hq2.clone());
+    let sel = q.clone().mask_fill(use_omni.clone(), m as i64);
+    let sel_mag = hq2.mask_where(use_omni, omni_h2.clone()).sqrt();
+
+    // 5. one readback: sector, q0, h, h_Omega^2, q*, window, magnitude
+    let planes = Tensor::cat(
+        vec![sector.float(), q0.float(), mag, omni_h2, q.float(), sel.float(), sel_mag],
+        0,
+    )
+    .into_data()
+    .try_into_vec::<f32>()
+    .expect("f32 readback");
+    let p = |k: usize, i: usize| planes[k * np + i];
     let out: Vec<Selected> = (0..np)
-        .map(|p| {
-            let s = sector[p] as usize; // exact: small integers in $f_{32}$
-            let n = Narrowed {
-                sector: s,
-                window: pre.sector_center_window(s),
-                magnitude: (best[p] as f64).sqrt(),
-                omni_h2: omni[p] as f64,
-            };
-            decide(n, hq[p], mask.omni())
+        .map(|i| Selected {
+            coarse: Narrowed { sector: p(0, i) as usize, window: p(1, i) as usize, magnitude: p(2, i) as f64, omni_h2: p(3, i) as f64 },
+            refined: p(4, i) as usize,
+            window: p(5, i) as usize,
+            magnitude: p(6, i) as f64,
         })
         .collect();
     Array2::from_shape_vec((out_r, out_c), out).unwrap()
@@ -544,70 +520,21 @@ mod tests {
     #[test]
     fn narrow_down_burn_cpu() { check_narrow_down(&Device::flex()); }
 
-    /// `select_burn` vs the sequential `select_all` on the same coarse map: magnitudes within
-    /// $f_{32}$ rounding, windows equal except where $h_q \approx h_\Omega$.
-    fn check_select(device: &Device) {
-        use crate::model::vieira::WINDOW11X11;
-        let m = &*WINDOW11X11;
-        for (rows, cols) in [(11, 11), (40, 57), (5, 30)] {
-            let mut seed = 5;
-            let z = Array2::from_shape_fn((rows, cols), |(y, x)| {
-                let (x, y) = (x as f64, y as f64);
-                Complex64::from_polar(1.0, 0.6 * x - 0.3 * y + 0.8 * lcg(&mut seed))
-            });
-            let coarse = m.pre.narrow_down_all(&z);
-            let seq = m.select_all(&z, &coarse);
-            let gpu = select_burn(m, &z, &coarse, device);
-            assert_eq!(seq.dim(), gpu.dim());
-            let mut differ = 0;
-            for ((idx, a), b) in seq.indexed_iter().zip(gpu.iter()) {
-                assert_eq!(a.coarse, b.coarse);
-                if a.window != b.window { differ += 1; continue; }
-                assert!((a.magnitude - b.magnitude).abs() < 1e-5, "{idx:?}: {a:?} vs {b:?}");
-            }
-            assert!(differ * 100 <= seq.len(), "{differ} window mismatches of {}", seq.len());
-        }
-    }
-
-    #[test]
-    fn select_burn_cpu() { check_select(&Device::flex()); }
-
-    /// The fused path equals the two-stage path (both $f_{32}$) and the $f_{64}$ CPU path up to
-    /// rounding / near-ties.
-    fn check_fused(device: &Device) {
+    /// `sar_filter_burn_core` vs the $f_{64}$ CPU pipeline: values within rounding, decisions
+    /// equal except at justified near-ties (see `testutil::assert_matches_cpu`).
+    fn check_pipeline(device: &Device) {
         use crate::model::vieira::{WINDOW11X11, WINDOW9X9};
-        fn one<const N: usize, const PP: usize>(m: &MaskList<N, PP>, device: &Device) {
-            for (rows, cols) in [(11, 11), (40, 57), (5, 30), (64, 64)] {
-                let mut seed = 9;
-                let z = Array2::from_shape_fn((rows, cols), |(y, x)| {
-                    let (x, y) = (x as f64, y as f64);
-                    Complex64::from_polar(1.0, 0.5 * x - 0.2 * y + 0.9 * lcg(&mut seed))
-                });
-                let fused = narrow_select_burn(m, &z, device);
-                let coarse = narrow_down_burn(&m.pre, &z, device);
-                let staged = select_burn(m, &z, &coarse, device);
-                assert_eq!(fused.dim(), staged.dim());
-                for (a, b) in fused.iter().zip(staged.iter()) {
-                    assert_eq!(a.coarse.sector, b.coarse.sector);
-                    assert_eq!(a.window, b.window);
-                    assert!((a.magnitude - b.magnitude).abs() < 1e-6);
-                    assert!((a.coarse.omni_h2 - b.coarse.omni_h2).abs() < 1e-6);
-                }
-                let cpu = m.select_all(&z, &m.pre.narrow_down_all(&z));
-                let same = cpu.iter().zip(fused.iter()).filter(|(a, b)| a.window == b.window).count();
-                assert!(same * 100 >= 98 * cpu.len(), "{same} of {}", cpu.len());
-                for (a, b) in cpu.iter().zip(fused.iter()).filter(|(a, b)| a.window == b.window) {
-                    assert!((a.magnitude - b.magnitude).abs() < 1e-5);
-                    assert!((a.coarse.omni_h2 - b.coarse.omni_h2).abs() < 1e-5);
-                }
-            }
+        for (rows, cols, seed) in [(40, 57, 3u64), (11, 11, 4), (5, 30, 5), (70, 64, 6)] {
+            let z = crate::testutil::noisy_fringes(rows, cols, seed);
+            let got = sar_filter_burn_core(&*WINDOW11X11, &z, rows, cols, device);
+            crate::testutil::assert_matches_cpu(&*WINDOW11X11, &z, rows, cols, &got, 1e-5);
+            let got = sar_filter_burn_core(&*WINDOW9X9, &z, rows, cols, device);
+            crate::testutil::assert_matches_cpu(&*WINDOW9X9, &z, rows, cols, &got, 1e-5);
         }
-        one(&*WINDOW11X11, device);
-        one(&*WINDOW9X9, device);
     }
 
     #[test]
-    fn narrow_select_burn_cpu() { check_fused(&Device::flex()); }
+    fn sar_filter_burn_cpu() { check_pipeline(&Device::flex()); }
 
     /// `phasor_on_device` equals the CPU's $\cos\psi + j\sin\psi$, $\psi = \arg z$, to $f_{32}$
     /// rounding, has $\vert e^{j\psi} \vert = 1$, maps $z = 0 \mapsto 1$ and survives
@@ -650,10 +577,7 @@ mod tests {
         fn narrow_down_burn_gpu() { check_narrow_down(&gpu()); }
 
         #[test]
-        fn select_burn_gpu() { check_select(&gpu()); }
-
-        #[test]
-        fn narrow_select_burn_gpu() { check_fused(&gpu()); }
+        fn sar_filter_burn_gpu() { check_pipeline(&gpu()); }
 
         #[test]
         fn phasor_on_device_gpu() { check_phasor(&gpu()); }

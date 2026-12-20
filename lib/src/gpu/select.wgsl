@@ -1,45 +1,60 @@
 // Native GPU kernel of the window selection (Lee et al., 2020, Sec. III and Fig. 4).
 // Rust side, documentation and the CPU reference: lib/src/gpu/mod.rs.
 //
-// Two entry points, run one after the other on the same band of rows:
+// Three entry points, run one after the other on the same band of rows:
 //   1. `phasor`: e^{j psi} = z / |z| for every pixel of the band (z = 0 -> 1, as arg 0 = 0);
-//   2. `select`: per interior centre, exactly the CPU kernel
-//        PreMask::narrow_down_with  (shared-point atoms -> 4 sectors + Omega, argmax)
-//        MaskList::select_unchecked (strip of the initial window vs. Omega)
-//      walking the same point lists in the same order, accumulated in f32.
+//   2. `coarse`: per coarse-map centre, PreMask::narrow_down_with (shared-point atoms ->
+//      4 sectors + Omega, argmax), written to the `coarse` buffer, which stays on the device;
+//   3. `refine_select`: per output centre, MaskList::refine_at (IDW over the coarse map,
+//      doubled angle) then MaskList::select_unchecked (strip of q* vs. Omega).
+// Same point lists and summation order as the CPU, accumulated in f32.
 
 struct Params {
-    rows: u32,      // rows of the band (input rows, halo included)
-    cols: u32,      // image columns
-    out_c: u32,     // interior columns: cols - 2e
-    out_r: u32,     // interior rows of the band: rows - 2e
-    e: u32,         // half extent floor(N / 2)
-    _unused: u32,
-    n_in: u32,      // rows * cols
-    _pad0: u32,
+    rows: u32,        // input rows of the band
+    cols: u32,        // image columns
+    out_c: u32,       // coarse-map columns: cols - 2e
+    out_r: u32,       // output rows of the band
+    e: u32,           // half extent floor(N / 2)
+    n_in: u32,        // rows * cols
+    coarse_rows: u32, // coarse-map rows held for this band (output rows + clipped halo)
+    off: u32,         // first output row's index inside the coarse buffer
     centre: vec4<u32>, // sector_center_window(s), s = 0..4
+    e2a: vec4<f32>,   // e^{j 2 gamma_0}, e^{j 2 gamma_1} as (re, im, re, im)
+    e2b: vec4<f32>,   // e^{j 2 gamma_2}, e^{j 2 gamma_3}
 };
 
-// Output of one centre: the fields of `Selected` (Narrowed + chosen window).
+// Coarse result of one centre (Narrowed).
+struct Coarse {
+    sector: u32,
+    window: u32,   // q0 = centre[sector]
+    mag: f32,      // sqrt(max_s h_s^2)
+    omni_h2: f32,  // h_Omega^2
+};
+
+// Output of one centre: the fields of `Selected`.
 struct Out {
     sector: u32,
-    window: u32,     // initial window q0 = centre[sector]
-    pre_mag: f32,    // sqrt(max_s h_s^2)
-    omni_h2: f32,    // h_Omega^2
-    sel_window: u32, // q0, or the omni index m
+    window: u32,     // initial window q0
+    pre_mag: f32,
+    omni_h2: f32,
+    sel_window: u32, // q*, or the omni index m
     sel_mag: f32,    // h of sel_window
+    refined: u32,    // q*
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> z: array<vec2<f32>>;        // raw z (phasor pass)
 @group(0) @binding(2) var<storage, read_write> u: array<vec2<f32>>;  // e^{j psi}
 @group(0) @binding(3) var<storage, read> atoms: array<vec2<i32>>;    // union of the windows, grouped by atom
-@group(0) @binding(7) var<storage, read> atom_start: array<u32>;     // 33 starts: atom m = atoms[start[m]..start[m+1]]
 @group(0) @binding(4) var<storage, read> fine: array<vec2<i32>>;     // all m strips, concatenated
 @group(0) @binding(5) var<storage, read> fine_start: array<u32>;     // m + 1 prefix offsets into `fine`
 @group(0) @binding(6) var<storage, read_write> out: array<Out>;
+@group(0) @binding(7) var<storage, read> atom_start: array<u32>;     // 33 starts: atom m = atoms[start[m]..start[m+1]]
+@group(0) @binding(8) var<storage, read_write> coarse: array<Coarse>; // coarse map of the band
+@group(0) @binding(9) var<storage, read> idw: array<f32>;            // T_idw[r^2], T_idw[0] = 0
 
 const PHASOR_WG: u32 = 256u;
+const PI: f32 = 3.14159265358979323846;
 
 // e^{j psi} = z / |z|. Scaled by max(|Re|, |Im|) first, so |z|^2 cannot overflow or underflow
 // in f32 for any finite z; z = 0 gives 1 (psi = arg 0 = 0, like Complex::arg on the CPU).
@@ -59,29 +74,19 @@ fn phasor(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) 
     u[p] = s / length(s);
 }
 
-// Sum of e^{j psi} over the offsets `list[start..end]` around the linear index `base`.
-fn strip_sum(base: i32, w: i32, start: u32, end: u32) -> vec2<f32> {
-    var acc = vec2<f32>(0.0, 0.0);
-    for (var k = start; k < end; k = k + 1u) {
-        let d = fine[k];
-        acc = acc + u[u32(base + d.y * w + d.x)];
-    }
-    return acc;
-}
-
+// Coarse step at coarse-map row `rr` (band coordinates), column `c`.
 @compute @workgroup_size(16, 16)
-fn select(@builtin(global_invocation_id) g: vec3<u32>) {
+fn coarse_step(@builtin(global_invocation_id) g: vec3<u32>) {
     let c = g.x;
-    let r = g.y;
-    if (c >= P.out_c || r >= P.out_r) {
+    let rr = g.y;
+    if (c >= P.out_c || rr >= P.coarse_rows) {
         return;
     }
     let w = i32(P.cols);
-    let base = i32(r + P.e) * w + i32(c + P.e); // centre (i, j) = (c + e, r + e)
+    let base = i32(rr + P.e) * w + i32(c + P.e);
 
-    // 1 + 2. shared points: every atom A_m (points in exactly the windows of mask m: bits 0..3 the
-    // sectors, bit 4 Omega) is read once and added to each of its windows, in increasing m
-    // (PreMask::narrow_down_with). n_s = |K_s| and |Omega| = 25 at an interior centre.
+    // Shared points: every atom A_m (points in exactly the windows of mask m: bits 0..3 the
+    // sectors, bit 4 Omega) is read once and added to each of its windows, in increasing m.
     var sec = array<vec2<f32>, 4>(vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0));
     var ao = vec2<f32>(0.0, 0.0);
     var ns = array<u32, 4>(0u, 0u, 0u, 0u);
@@ -117,28 +122,84 @@ fn select(@builtin(global_invocation_id) g: vec3<u32>) {
             bs = s;
         }
     }
-    let ho2 = dot(ao, ao) / 625.0;
+    var pm = 0.0;
+    if (best > 0.0) {
+        pm = sqrt(best);
+    }
+    coarse[rr * P.out_c + c] = Coarse(bs, P.centre[bs], pm, dot(ao, ao) / 625.0);
+}
 
-    // 3. directional strip of the initial window q0 = centre[sector].
-    let q = P.centre[bs];
+// Sum of e^{j psi} over the strip `fine[start..end]` around the linear index `base`.
+fn strip_sum(base: i32, w: i32, start: u32, end: u32) -> vec2<f32> {
+    var acc = vec2<f32>(0.0, 0.0);
+    for (var k = start; k < end; k = k + 1u) {
+        let d = fine[k];
+        acc = acc + u[u32(base + d.y * w + d.x)];
+    }
+    return acc;
+}
+
+// IDW refinement (doubled angle) then the strip-vs-Omega decision, at output row `r`, column `c`.
+@compute @workgroup_size(16, 16)
+fn refine_select(@builtin(global_invocation_id) g: vec3<u32>) {
+    let c = g.x;
+    let r = g.y;
+    if (c >= P.out_c || r >= P.out_r) {
+        return;
+    }
+    let rc = r + P.off; // row in the coarse buffer
+    let cn = coarse[rc * P.out_c + c];
+    let e = P.e;
+    // Valid neighbours only: the coarse buffer holds exactly the map rows that exist.
+    let y0 = select(rc - e, 0u, rc < e);
+    let y1 = min(rc + e, P.coarse_rows - 1u);
+    let x0 = select(c - e, 0u, c < e);
+    let x1 = min(c + e, P.out_c - 1u);
+
+    // Max_c over the neighbourhood, centre included.
+    var mx = -1.0;
+    for (var y = y0; y <= y1; y = y + 1u) {
+        for (var x = x0; x <= x1; x = x + 1u) {
+            mx = max(mx, coarse[y * P.out_c + x].mag);
+        }
+    }
+    // W_s = sum c_ck d_ck per sector; T_idw[0] = 0 removes the centre.
+    let thr = 0.3 * mx;
+    var ws = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    for (var y = y0; y <= y1; y = y + 1u) {
+        let dy = i32(y) - i32(rc);
+        for (var x = x0; x <= x1; x = x + 1u) {
+            let n = coarse[y * P.out_c + x];
+            let dx = i32(x) - i32(c);
+            let d = select(0.0, n.mag, n.mag > thr);
+            ws[n.sector] = ws[n.sector] + idw[u32(dx * dx + dy * dy)] * d;
+        }
+    }
+    let ev = P.e2a.xy * ws[0] + P.e2a.zw * ws[1] + P.e2b.xy * ws[2] + P.e2b.zw * ws[3];
+    let m = arrayLength(&fine_start) - 1u;
+    var q = cn.window; // no vote: keep q0
+    if (dot(ev, ev) != 0.0) {
+        var gam = 0.5 * atan2(ev.y, ev.x);
+        if (gam < 0.0) {
+            gam = gam + PI;
+        }
+        // round half away from zero (Rust f64::round) for a non-negative value
+        q = u32(floor(gam * f32(m) / PI + 0.5)) % m;
+    }
+
+    // Strip of q* vs. Omega (MaskList::select_unchecked); centre input row = rc + e.
+    let w = i32(P.cols);
+    let base = i32(rc + e) * w + i32(c + e);
     let st = fine_start[q];
     let en = fine_start[q + 1u];
     let aq = strip_sum(base, w, st, en);
     let lq = f32(en - st);
     let hq2 = dot(aq, aq) / (lq * lq);
-
-    // 4. Omega only if strictly more homogeneous (MaskList::select_unchecked).
-    let m = arrayLength(&fine_start) - 1u;
     var sel = q;
     var h2 = hq2;
-    if (ho2 > hq2) {
+    if (cn.omni_h2 > hq2) {
         sel = m;
-        h2 = ho2;
+        h2 = cn.omni_h2;
     }
-
-    var pm = 0.0;
-    if (best > 0.0) {
-        pm = sqrt(best);
-    }
-    out[r * P.out_c + c] = Out(bs, q, pm, ho2, sel, sqrt(h2));
+    out[r * P.out_c + c] = Out(cn.sector, cn.window, cn.mag, cn.omni_h2, sel, sqrt(h2), q);
 }
