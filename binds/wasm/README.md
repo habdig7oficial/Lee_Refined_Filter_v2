@@ -151,13 +151,13 @@ The threaded results are bit-identical to the single-threaded ones.
 
 | configuration | CPU | WebGPU | centres $> 10^{-3}$ rad off |
 |---|---|---|---|
-| default (vieira 9, adaptive) | 2741 ms | 56.1 ms | 35 of 4.16 M |
-| vieira 11 | 3076 ms | 62.3 ms | 20 of 4.15 M |
-| fixed $w = 3$ | 2302 ms | 55.0 ms | 34 of 4.16 M |
-| lee | 2468 ms | 52.3 ms | 22 of 4.15 M |
-| coherence raster | 2768 ms | 63.8 ms | 20 of 4.16 M |
-| phase only | 2700 ms | 39.1 ms | 35 of 4.16 M |
+| default (vieira 9, adaptive) | 2722 ms | 54.8 ms | 35 of 4.16 M |
+| vieira 11 | 3071 ms | 60.4 ms | 20 of 4.15 M |
+| fixed $w = 3$ | 2292 ms | 54.0 ms | 34 of 4.16 M |
+| lee | 2448 ms | 51.3 ms | 22 of 4.15 M |
+| coherence raster | 2760 ms | 61.9 ms | 20 of 4.16 M |
+| phase only | 2685 ms | 38.3 ms | 35 of 4.16 M |
 
 On wasm the GPU processes the image as one band. Deno's latency of about 13 ms per readback
 costs more than overlapping bands would hide (`optimizations.md` §24). Natively the same filter
-takes 13.8 ms (phase only).
+takes about 15 ms (phase only, synthetic fringes).

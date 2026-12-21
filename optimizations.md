@@ -42,9 +42,10 @@ end-to-end numbers are in [Current timings](#current-timings).
 | 19 | Revised centre: sorter chosen by measurement, $O(n)$ selection for large windows | `model::lee::revise` | 3×3: network 56 ms vs Rust `sort` 66 ms (1024², 1 thread); 11×11: select 541 ms vs `sort` 1111 ms | network bit-identical; select $\le 10^{-14}$ |
 | 22 | GPU host: async core, buffer pool, planar output | `gpu::bands`, `Gpu::take`, `mmse.wgsl` | full filter gpu 2048²: 74.9 → 45.0 ms (adaptive 9×9; 41.9 ms phase only) | identical results (tested) |
 | 23 | GPU kernels: window set compiled in, separable max / fringe rate, revision network | `gpu::set_pipelines`, `max_rows`, `fringe_rows`, `revise_network` | GPU passes 36.4 → 12.8 ms (2048², adaptive 9×9) | identical except the fringe-rate summation order (tested) |
-| 24 | GPU: strips compiled in, band overlap, packed record | `gpu::refine_strips`, `mmse_points`, `bands` | phase only end to end 18.0 → 13.8 ms (2048²), 5.6 → 4.2 ms (1024²) | adaptive MMSE sums reordered (tested against the CPU) |
+| 24 | GPU: strips compiled in, band overlap, packed record | `mmse_points`, `bands` | phase only end to end 18.0 → 13.8 ms (2048²), 5.6 → 4.2 ms (1024²); the adaptive strip switches were reverted in 27 | |
 | 25 | CPU: precomputed offsets, IDW lanes, 25-comparator network | `mmse::Offsets`, `coarse::AtomOffsets`, `select::WinOffsets`, `refine_soa_lanes`, `revise::NET9` | CPU stage sum 396 → 293 ms (rayon) | bit-identical |
-| 26 | WebAssembly: cached noise table, one GPU band, threads | `binds/wasm` | WebGPU (Deno) 2048²: 174 → 56 ms; CPU 11 threads 445 ms vs 2568 ms on 1 | CPU bit-identical to `lib`; GPU as native |
+| 26 | WebAssembly: cached noise table, one GPU band, threads | `binds/wasm` | WebGPU (Deno) 2048²: 174 → 55 ms; CPU 11 threads 445 ms vs 2568 ms on 1 | CPU bit-identical to `lib`; GPU as native |
+| 27 | GPU on real interferograms: generic strip loops instead of generated switches | `select.wgsl`, `gpu::mmse_points` | swiss_alps 96 Mpx: 1141 → 426 ms; Sentinel-1 2048² crop 44.6 → 20.1 ms (phase only, coherence raster); synthetic 2048² 13.8 → 15.3 ms | adaptive MMSE sums back in list order (tested) |
 
 Tried and dropped or neutral: see [Tried, not kept](#tried-not-kept).
 
@@ -460,6 +461,10 @@ now 11–13× the rayon CPU (was 5.5×).
 
 ## 24. GPU, second round: strips compiled in, band overlap, packed record
 
+> **Revised in §27:** items 1 and 2 (the generated strip switches for `refine_select` and the
+> adaptive MMSE) are faster on these synthetic fringes but 2–2.5× slower on real interferograms,
+> and were reverted. Items 3 and 4 and the fixed-width MMSE switch are kept.
+
 Same profile as §23 (2048², vieira 9×9 adaptive, local coherence, phase only, Apple M3 Pro, end
 to end from the host's point of view, best of several runs):
 
@@ -572,8 +577,59 @@ Measured on the same Mac; details and the test setup in `binds/wasm/README.md`.
 |---|---|
 | wasm CPU, 1 thread (Firefox) | 2568 ms |
 | wasm CPU, 11 threads (Firefox) | 445 ms |
-| WebGPU in Deno, all outputs / phase only | 56.1 / 39.1 ms |
-| native, for comparison: rayon / GPU phase only | 293 ms / 13.8 ms |
+| WebGPU in Deno, all outputs / phase only | 54.8 / 38.3 ms |
+| native, for comparison: rayon / GPU phase only | 293 ms / 15.3 ms |
+
+## 27. Real interferograms: divergence decides, not the synthetic benchmark
+
+Measured with `app/examples/real_data.rs` (data exported by `scripts/real_data_bench.py prep`),
+vieira 9×9 adaptive, library defaults, Apple M3 Pro. Two real interferograms:
+
+- **swiss_alps** (`inputs/swiss_alps.h5`, NISAR RIFG): 9120×10547 (96.2 Mpx), $L = 30$,
+  coherence raster mean 0.51;
+- **Sentinel-1 Alps** (COMET-LiCSAR frame `066D_04410_131313`, 12 August → 24 August 2023,
+  the *unfiltered* wrapped phase `geo.diff_unfiltered_pha.tif` + `geo.cc.tif`): 2688×3888
+  (10.5 Mpx, 32 % outside the swath), $L = 80$ (LiCSAR's 20×4 multilook), coherence mean 0.28.
+
+The first run on real data was 3–4× slower than on the synthetic fringes of §22–24 at the
+same size (2048²: 44.6–49.2 ms vs 13.8 ms). GPU timestamps put about 9 ms per 512-row band in
+the `mmse` pass, against about 1 ms on synthetic data. On a real interferogram neighbouring
+centres choose different windows ($q^\*$, $\Omega$) and different adaptive widths, so the
+generated `switch` statements of §24 diverge, and a GPU runs divergent cases one after the other.
+On smooth synthetic fringes neighbours agree, which is why §24 measured a gain.
+
+| GPU, phase only, coherence raster | §24 (switches) | MMSE generic loop | **both generic loops** |
+|---|---|---|---|
+| Sentinel-1, 2048² crop | 44.6 ms | 21.1 ms | **20.1 ms** |
+| swiss_alps, 2048² crop | 49.2 ms | 21.5 ms | **20.6 ms** |
+| swiss_alps, 4096² crop | | 79.1–80.0 ms | **76.7 ms** |
+| swiss_alps, full 96 Mpx | 1141 ms | 447–448 ms | **426 ms** |
+| synthetic fringes, 2048² | 13.8 ms | | 15.3 ms |
+
+- **Kept:** the adaptive width (the default) uses the generic MMSE loop over the offset list,
+  and `refine_select` the generic strip loop. A fixed width keeps its generated switch:
+  on the Sentinel-1 crop it is faster than the loop (35.5 vs 44.6 ms).
+- **Lesson:** a GPU kernel optimisation that changes control flow must be measured on real data;
+  the synthetic benchmark has no divergence.
+
+Final numbers (warm, best of 5; "cold" is the first call, with device and pipeline creation):
+
+| image | phase only, raster | all outputs, raster | phase only, local $\vert\rho\vert$ | cold (first call) | rayon CPU, all outputs |
+|---|---|---|---|---|---|
+| Sentinel-1, 2048² crop | 20.1 ms | 24.0 ms | 17.9 ms | 49 ms | 331 ms |
+| Sentinel-1, full 10.5 Mpx | 45.9 ms | 51.7 ms | 40.8 ms | | |
+| swiss_alps, 2048² crop | 20.6 ms | 24.2 ms | 17.6 ms | 60 ms | |
+| swiss_alps, 4096² crop | 76.7 ms | 84.7 ms | 66.4 ms | | 1347 ms |
+| swiss_alps, full 96.2 Mpx | 426 ms (226 Mpx/s) | 506 ms | 356 ms (270 Mpx/s) | | |
+
+From Python (`scripts/real_data_bench.py python`, `filter.lee2020_filter(device="gpu")`, all
+outputs as NumPy arrays): Sentinel-1 full scene 81 ms with the raster, 56 ms local; swiss_alps
+full 900 ms / 558 ms. The difference to the native numbers is the binding's conversions (the
+coherence raster as $f\_{64}$, four output arrays), not GPU time.
+
+The coherence raster costs about 3 ms per 4 Mpx over the local estimate: it is converted from
+$f\_{64}$ and uploaded with the image. On the GPU the full filter runs 16–18× faster than
+the rayon CPU on real data.
 
 ## Current timings
 

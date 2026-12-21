@@ -237,9 +237,9 @@ fn refine_select(@builtin(global_invocation_id) g: vec3<u32>) {
     let base = i32(rc + e) * w + i32(c + e);
     let st = fine_start[q];
     let en = fine_start[q + 1u];
-    // BEGIN strip (the host replaces this by a switch over q with constant offsets, `refine_strips`)
+    // generic loop on purpose: a generated switch over q is faster on smooth synthetic fringes but
+    // slower on real interferograms, where neighbouring threads pick different q (gpu module docs)
     let aq = strip_sum(base, w, st, en);
-    // END strip
     let lq = f32(en - st);
     let hq2 = dot(aq, aq) / (lq * lq);
     var sel = q;

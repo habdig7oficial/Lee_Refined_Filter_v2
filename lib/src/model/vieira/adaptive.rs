@@ -171,8 +171,8 @@ mod tests {
     use num_complex::Complex;
     use std::sync::atomic::AtomicBool;
 
-    /// The strips of one window are nested in the width (the GPU MMSE pass relies on it to add a
-    /// strip's points level by level, `gpu::mmse_points`).
+    /// The strips of one window are nested in the width: a point of width $w\_i$'s strip is in
+    /// every wider strip of the same window.
     #[test]
     fn strips_are_nested_in_the_width() {
         fn check<W: WindowSet>(strips: &[W]) {

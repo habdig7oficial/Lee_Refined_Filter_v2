@@ -119,8 +119,8 @@
 //! $d\_c$ is therefore set to $0$ explicitly.
 //!
 //! **Cost:** see [Performance notes](#performance-notes). At 2048² (vieira 9×9, adaptive
-//! width, phase only) the whole call takes about 13.8 ms, versus about 300 ms for the rayon CPU
-//! filter.
+//! width, phase only) the whole call takes about 15 ms on synthetic fringes and about 21 ms on
+//! real interferograms, versus about 300 ms for the rayon CPU filter.
 //!
 //! # Precision
 //!
@@ -158,7 +158,8 @@
 //!
 //! Measured on an Apple M3 Pro, 2048², vieira 9×9, adaptive width (`app/examples/gpu_profile.rs`,
 //! GPU timestamps under feature `progress`; details and the full history in `optimizations.md`,
-//! §22–24). End to end, phase only: 75 ms at first, 18 ms after §23, 13.8 ms now.
+//! §22–24, §27). End to end, phase only: 75 ms at first, 18 ms after §23, 13.8 ms with the
+//! generated strip switches, 15.3 ms without them, which real data needs (see *Real data*).
 //!
 //! * **Host side (75 → 42 ms).** Device buffers are pooled in the [`Gpu`] and reused across
 //!   calls and bands ([`Gpu::release_buffers`] frees them); the input goes up by
@@ -170,19 +171,30 @@
 //!   after that: phasor 0.5, coarse 1.4, max_rows 0.7, refine_select 4.2, fringe_rows 0.9,
 //!   mmse 5.0 ms.
 //! * **Strips compiled in, band overlap (18.0 → 13.8 ms end to end).**
-//!   - `refine_select`'s strip sum becomes a generated `switch` with constant offsets
-//!     (`refine_strips`): 4.23 → 3.74 ms.
-//!   - The MMSE window loop gets the same treatment (`mmse_points`), with one case per window
-//!     and nested `if (wi >= l)` levels for the adaptive widths, since a window's strips are
-//!     nested in the width: 4.97 → 4.20 ms.
+//!   - `refine_select`'s strip sum as a generated `switch` with constant offsets: 4.23 →
+//!     3.74 ms on synthetic fringes, but 4–5 % slower end to end on real interferograms (full
+//!     swiss_alps 428 → 448 ms), so it was removed again (see below).
+//!   - The MMSE window loop gets the same treatment for a fixed width (`mmse_points`). For the
+//!     adaptive width a nested `switch` won on synthetic fringes (4.97 → 4.20 ms) but more than
+//!     doubled the time on real interferograms, so the adaptive width keeps the generic loop (see
+//!     below).
 //!   - Bands are pipelined (band $i + 1$ is submitted before band $i$ is read back): 16.9 →
 //!     13.8 ms.
 //!   - The selection record is packed into 16 bytes (neutral).
-//! * **What did not help:** one flat `switch` over all adaptive strips in `mmse` (4.97 →
-//!   6.42 ms: neighbouring threads take different cases, which then run serially), band overlap
-//!   for the selection only (27.3 → 29.5 ms), an `f16` upload (upper bound measured by uploading
-//!   half the bytes: 13.8 → 13.3 ms, not worth the accuracy), a 16×16 workgroup tile of $e^{j\psi}$ for `coarse_step`
-//!   (13.1 → 13.4 ms: the caches already serve the shared reads), named $W\_s$ sums in the IDW
+//! * **Real data.** On real interferograms (`app/examples/real_data.rs`) neighbouring centres
+//!   choose different windows and widths far more often than on synthetic fringes, and divergent
+//!   `switch` cases run one after the other. With the generic loop for the adaptive width,
+//!   2048² crops of swiss_alps / Sentinel-1 take 21.5 / 21.1 ms (were 49.2 / 44.6 ms with the
+//!   nested switch), and the full 96 Mpx swiss_alps interferogram 448 ms (was 1141 ms); with the
+//!   generic strip loop in `refine_select` as well, 428 ms.
+//! * **What did not help:** a `switch` over the adaptive strips in `mmse`, flat (4.97 →
+//!   6.42 ms on synthetic fringes) or nested by width (faster on synthetic fringes, 2.1–2.5×
+//!   slower on real data: neighbouring threads take different cases, which run serially), the
+//!   same for `refine_select`'s strips (4–5 % slower on real data), band overlap for the
+//!   selection only (27.3 → 29.5 ms), an `f16` upload (upper bound measured by uploading
+//!   half the bytes: 13.8 → 13.3 ms, not worth the accuracy), a 16×16 workgroup tile of
+//!   $e^{j\psi}$ for `coarse_step` (13.1 → 13.4 ms: the caches already serve the shared reads),
+//!   named $W\_s$ sums in the IDW
 //!   (no gain, reverted), a parallel decode of the records (12.2 → 12.6 ms: the cost was the page
 //!   faults, removed by the planes), and earlier the shared-point atoms on their own (no change
 //!   while the run was transfer-bound).
@@ -428,7 +440,6 @@ impl Gpu {
         };
         let src = splice(SHADER, "    // BEGIN atoms", "    // END atoms", &coarse_atoms(lists));
         let src = splice(&src, "    // BEGIN idw", "    // END idw", &refine_idw(lists, e));
-        let src = splice(&src, "    // BEGIN strip", "    // END strip", &refine_strips(lists));
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("select.wgsl (window set)"), source: wgpu::ShaderSource::Wgsl(src.into()) });
         let pipeline = |entry: &str| {
             self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -559,94 +570,42 @@ fn refine_idw(lists: &Lists, e: usize) -> String {
     w
 }
 
-/// WGSL of `refine_select`'s strip sum $\sum\_{k \in q^\*} e^{j\psi\_k}$ for one window set: a `switch`
-/// over $q^\*$ whose cases add the strip's points with constant offsets, in list order (the sum of
-/// the generic `strip_sum` loop), instead of loading the offsets from `fine`.
-fn refine_strips(lists: &Lists) -> String {
-    use std::fmt::Write;
-    let mut w = String::from("    // generated by gpu::refine_strips\n    _ = arrayLength(&fine); // keeps `fine` in the derived layout (bound by the host)\n    var aq = vec2<f32>(0.0, 0.0);\n    switch q {\n");
-    for q in 0..lists.fine_start.len() - 1 {
-        let _ = writeln!(w, "        case {q}u: {{");
-        for k in lists.fine_start[q] as usize..lists.fine_start[q + 1] as usize {
-            let _ = writeln!(w, "            aq = aq + u[u32(base + ({}) * w + ({}))];", lists.fine[2 * k + 1], lists.fine[2 * k]);
-        }
-        w.push_str("        }\n");
-    }
-    w.push_str("        default: {}\n    }\n");
-    w
-}
-
 /// WGSL of the MMSE window loop for one set of point lists (`mlist`: $\Omega$'s points, then strip
 /// $q$ of candidate width $i$ at `mstart[i m + q] .. mstart[i m + q + 1]`), with constant offsets
 /// instead of loads from `mlist`. `None` keeps the generic loop.
 ///
 /// * **One width** ($m$ strips): a `switch` over the strip's start `first`, each case the strip's
-///   points in list order, so the sums are those of the loop (2048², fixed $w = 3$: `mmse`
-///   4.21 → 3.53 ms).
-/// * **Several widths** (strip rule): one case per strip of every width made the `mmse` pass
-///   slower (4.97 → 6.42 ms), because neighbouring centres pick different widths and a GPU runs
-///   the divergent cases one after the other. The strips of one window are nested (a point of
-///   width $w\_i$ is in every wider strip), so instead the `switch` is over $q$ and each case adds
-///   its points level by level, `if (wi >= l)` for the points whose narrowest strip is width $l$:
-///   one code path, only the guards diverge. The sums are reordered (by level), so they equal
-///   the loop's up to $f\_{32}$ rounding. If the strips are not nested, `None`.
+///   points in list order, so the sums are those of the loop. 2048², fixed $w = 3$: `mmse`
+///   4.21 → 3.53 ms on synthetic fringes; end to end 44.6 → 35.5 ms on a real Sentinel-1 crop.
+/// * **Several widths** (strip rule, the adaptive default): `None`, the generic loop. Neighbouring
+///   centres of a real interferogram pick different windows and widths, and a GPU runs divergent
+///   `switch` cases one after the other. Two generated variants were measured and dropped:
+///   - one case per strip of every width: `mmse` 4.97 → 6.42 ms on synthetic fringes;
+///   - a `switch` over $q$ adding the nested strips level by level (`if (wi >= l)`): 4.97 →
+///     4.20 ms on synthetic fringes, where neighbours agree, but on real data the whole call took
+///     2.1–2.5× as long as with the loop (2048² crops of swiss_alps / Sentinel-1: 49.2 / 44.6 ms
+///     vs 21.5 / 21.1 ms; the full 96 Mpx swiss_alps: 1141 vs 448 ms).
 fn mmse_points(mlist: &[i32], mstart: &[u32], m: usize) -> Option<String> {
     use std::fmt::Write;
+    if (mstart.len() - 1) / m != 1 {
+        return None;
+    }
     let pt = |k: usize| format!("acc_point(&ac, u[u32(base + ({}) * w + ({}))], A, alpha, lo, hi);", mlist[2 * k + 1], mlist[2 * k]);
     let mut w = String::from("    // generated by gpu::mmse_points\n    _ = arrayLength(&mlist); // keeps `mlist` in the derived layout (bound by the host)\n");
-    let n_w = (mstart.len() - 1) / m;
-    let omega = mstart[0] as usize;
-    if n_w == 1 {
-        w.push_str("    switch first {\n");
-        let starts = std::iter::once(0u32).chain(mstart.iter().copied()).collect::<Vec<_>>();
-        for pair in starts.windows(2) {
-            let (a, b) = (pair[0] as usize, pair[1] as usize);
-            if a == b {
-                continue;
-            }
-            let _ = writeln!(w, "        case {a}u: {{");
-            for k in a..b {
-                let _ = writeln!(w, "            {}", pt(k));
-            }
-            w.push_str("        }\n");
+    w.push_str("    switch first {\n");
+    let starts = std::iter::once(0u32).chain(mstart.iter().copied()).collect::<Vec<_>>();
+    for pair in starts.windows(2) {
+        let (a, b) = (pair[0] as usize, pair[1] as usize);
+        if a == b {
+            continue;
         }
-        w.push_str("        default: {}\n    }\n");
-        return Some(w);
-    }
-    // nested strips: level of each point = the narrowest width containing it
-    let strip = |i: usize, q: usize| (mstart[i * m + q] as usize..mstart[i * m + q + 1] as usize).map(|k| (mlist[2 * k], mlist[2 * k + 1], k)).collect::<Vec<_>>();
-    w.push_str("    switch sel_window {\n");
-    for q in 0..m {
-        let _ = writeln!(w, "        case {q}u: {{");
-        let mut seen: Vec<(i32, i32)> = Vec::new();
-        for i in 0..n_w {
-            let s = strip(i, q);
-            // nested: every earlier point is in this strip
-            if !seen.iter().all(|p| s.iter().any(|&(x, y, _)| (x, y) == *p)) {
-                return None;
-            }
-            let new: Vec<usize> = s.iter().filter(|&&(x, y, _)| !seen.contains(&(x, y))).map(|&(_, _, k)| k).collect();
-            if new.is_empty() {
-                continue;
-            }
-            if i > 0 {
-                let _ = writeln!(w, "            if (wi >= {i}u) {{");
-            }
-            for &k in &new {
-                let _ = writeln!(w, "            {}", pt(k));
-                seen.push((mlist[2 * k], mlist[2 * k + 1]));
-            }
-            if i > 0 {
-                w.push_str("            }\n");
-            }
+        let _ = writeln!(w, "        case {a}u: {{");
+        for k in a..b {
+            let _ = writeln!(w, "            {}", pt(k));
         }
         w.push_str("        }\n");
     }
-    w.push_str("        default: {\n");
-    for k in 0..omega {
-        let _ = writeln!(w, "            {}", pt(k));
-    }
-    w.push_str("        }\n    }\n");
+    w.push_str("        default: {}\n    }\n");
     Some(w)
 }
 
