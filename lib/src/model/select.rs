@@ -32,7 +32,7 @@
 //!
 //! The kernel reads the same $z = e^{j\psi}$ image that the coarse step used, which
 //! each backend has already computed (single: `gen_phase` + `e_pow_phase`; cpu: rayon `phasor`;
-//! gpu / burn: on the device). Nothing is recomputed.
+//! gpu: on the device). Nothing is recomputed.
 //!
 //! # Directional window
 //!

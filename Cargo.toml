@@ -3,7 +3,8 @@ members = [
     "app", 
     "lib",
     "lib/docs",
-    "binds/python"
+    "binds/python",
+    "binds/wasm"
 ]
 
 resolver = "2"

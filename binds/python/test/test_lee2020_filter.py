@@ -74,7 +74,9 @@ def reference(z, windows, size, coherence=None, revise=3, centre="revised", vari
 def test_matches_numpy_reference(model, size, variant):
     z = image(34, 37, 1)
     wins = filter.LeeWindows() if model == "lee" else filter.MaskList(size)
-    got = filter.lee2020_filter(z, NOISE, size=size, model=model, variant=variant, device="cpu")[0]
+    # the reference implements fixed w = 3 strips; the adaptive width is tested separately
+    fixed = {} if model == "lee" else {"width": 3.0}
+    got = filter.lee2020_filter(z, NOISE, size=size, model=model, variant=variant, device="cpu", **fixed)[0]
     want = reference(z, wins.window, size, model=model, variant=variant)
     # "complex" reads e^{j psi} at the input's f32 precision (shared with the window selection),
     # the reference uses f64 phasors: they differ by ~1e-8 rad. The linear means do not depend on it.
@@ -89,7 +91,7 @@ def test_options_match_the_reference():
     w = filter.MaskList(11).window
     for kw in [dict(coherence=coh), dict(revise=None, variant="literal"), dict(revise=5, centre="revised"),
                dict(revise=5, centre="revised", variant="centre")]:
-        got = filter.lee2020_filter(z, NOISE, size=11, device="cpu", **kw)[0]
+        got = filter.lee2020_filter(z, NOISE, size=11, device="cpu", width=3.0, **kw)[0]
         tol = 1e-7 if kw.get("variant", "complex") == "complex" else 1e-12
         np.testing.assert_allclose(wrap(got - reference(z, w, 11, **kw)), 0, atol=tol)
 

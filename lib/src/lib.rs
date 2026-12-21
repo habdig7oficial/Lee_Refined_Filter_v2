@@ -28,9 +28,9 @@ pub mod model;
 pub mod noise;
 pub mod pad;
 #[cfg(test)]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))] // helpers of the GPU tests
 pub(crate) mod testutil;
 pub use pad::pad_symmetric;
-#[cfg(feature = "burn")]
 pub mod parallel;
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -42,7 +42,7 @@ mod util;
 ///
 /// Calculates $e^{\psi z}$, necessary for $e^{j \gamma(k\_x, k\_y)}$
 ///
-/// Sequential; see `parallel::e_pow_phase` (feature `burn`) for the Burn version.
+/// Sequential; see [`parallel::e_pow_phase`] for the rayon version.
 pub fn e_pow_phase<T: Float, S>(arr: &ArrayBase<S, Ix2>) -> Array2<Complex<T>> where S: Data<Elem = T> {
     arr.mapv(|x| Complex::new(x.cos(), x.sin()))
 }
@@ -174,7 +174,7 @@ pub fn sar_filter_par_cancellable<T: Float + Send + Sync, W: WindowSet>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilterOptions {
     /// Side $K$ of the centre revision ([`revise_sized`](model::lee::revise::revise_sized),
-    /// Sec. II-B): $K \in \{3, 5, 7, 9, 11\}$, at most the window side $N$; `None` skips the
+    /// Sec. II-B): $K \in \\{3, 5, 7, 9, 11\\}$, at most the window side $N$; `None` skips the
     /// revision ($\tilde\psi\_c = \psi\_c$). Default $3$, as the paper.
     pub revise: Option<usize>,
     /// Trim $t$ of the revision; `None` is $\lfloor K^2/4 \rfloor$ (the paper's rule for $3 \times 3$).
@@ -349,20 +349,8 @@ pub fn sar_filter_par_same<T: Float + Send + Sync, W: WindowSet>(
     same(W::SIDE / 2, arr, rows, cols, |a, r, c| sar_filter_par(window, a, r, c, block))
 }
 
-/// [`sar_filter_burn`] on the image padded by $e$: shape $(R, C)$.
-#[cfg(feature = "burn")]
-pub fn sar_filter_burn_same<T: Float + Send + Sync, W: WindowSet>(
-    window: &W,
-    arr: &[Complex<T>],
-    rows: usize,
-    cols: usize,
-    device: &parallel::Device,
-) -> Array2<Selected> {
-    same(W::SIDE / 2, arr, rows, cols, |a, r, c| sar_filter_burn(window, a, r, c, device))
-}
-
 /// [`gpu::sar_filter_gpu`] on the image padded by $e$: shape $(R, C)$.
-#[cfg(feature = "gpu")]
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub fn sar_filter_gpu_same<T: Float + Send + Sync + 'static, W: WindowSet>(
     window: &W,
     arr: &[Complex<T>],
@@ -371,48 +359,6 @@ pub fn sar_filter_gpu_same<T: Float + Send + Sync + 'static, W: WindowSet>(
     gpu: &gpu::Gpu,
 ) -> Array2<Selected> {
     same(W::SIDE / 2, arr, rows, cols, |a, r, c| gpu::sar_filter_gpu(window, a, r, c, gpu))
-}
-
-/// [`sar_filter`] on a Burn `device` (GPU with feature `gpu`) via
-/// [`parallel::sar_filter_burn_core`]: one upload of $z$, then $e^{j\psi}$, the coarse map, the
-/// IDW refinement and the selection all on the device, and one readback, in $f\_{32}$. Same output
-/// layout; see that function for the precision.
-///
-/// [`gpu::sar_filter_gpu`] (feature `gpu`) is the faster native kernel.
-#[cfg(feature = "burn")]
-pub fn sar_filter_burn<T: Float + Send + Sync, W: WindowSet>(
-    window: &W,
-    arr: &[Complex<T>],
-    rows: usize,
-    cols: usize,
-    device: &parallel::Device,
-) -> Array2<Selected> {
-    sar_filter_burn_cancellable(window, arr, rows, cols, device, &AtomicBool::new(false)).unwrap()
-}
-
-/// [`sar_filter_burn`] that stops with [`Cancelled`] once `cancel` is set. The GPU kernel
-/// itself cannot be interrupted, so the flag is checked before and after it.
-#[cfg(feature = "burn")]
-pub fn sar_filter_burn_cancellable<T: Float + Send + Sync, W: WindowSet>(
-    window: &W,
-    arr: &[Complex<T>],
-    rows: usize,
-    cols: usize,
-    device: &parallel::Device,
-    cancel: &AtomicBool,
-) -> Result<Array2<Selected>, Cancelled> {
-    let check = || if cancel.load(std::sync::atomic::Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) };
-    #[cfg(feature = "progress")]
-    let t0 = { report_header(window, rows, cols, "burn"); std::time::Instant::now() };
-
-    check()?;
-    let out = parallel::sar_filter_burn_core(window, arr, rows, cols, device);
-    check()?;
-
-    #[cfg(feature = "progress")]
-    eprintln!("[sar_filter burn] {device:?}: {}, total time {:.3?}",
-        progress::Stats::of(out.iter().map(|s| &s.coarse)), t0.elapsed());
-    Ok(out)
 }
 
 #[cfg(test)]

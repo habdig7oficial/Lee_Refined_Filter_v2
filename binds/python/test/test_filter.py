@@ -1,6 +1,6 @@
 """Binding tests: `python -m pytest binds/python/test/test_filter.py` (or run the file directly).
 
-Parallel cases need the module built with `--features burn` (CPU) or `--features gpu`.
+GPU cases need the module built with `--features gpu` (the default) and a working adapter.
 """
 import numpy as np
 import pytest
@@ -14,14 +14,6 @@ def image(rows, cols, seed=0):
     z = (rng.standard_normal((rows, cols)) + 1j * rng.standard_normal((rows, cols))).astype(np.complex64)
     z[0, 0] = 0
     return z
-
-
-def has_parallel():
-    try:
-        filter.interferogram.gen_phase(image(1, 1), parallel=True)
-        return True
-    except ValueError:
-        return False
 
 
 @pytest.mark.parametrize("size", filter.MaskList.supported_sizes())
@@ -146,7 +138,7 @@ def test_sar_filter_cpu_matches_single(size, block):
 
 @pytest.mark.skipif("gpu" not in filter.available_devices(), reason="no GPU")
 @pytest.mark.parametrize("size", [9, 11])
-@pytest.mark.parametrize("device", ["gpu", "burn"])
+@pytest.mark.parametrize("device", ["gpu"])
 def test_sar_filter_gpu_default_matches_single(size, device):
     # smooth fringes + noise: no exact ties between sectors
     y, x = np.mgrid[0:60, 0:70]
@@ -185,17 +177,16 @@ def test_sar_filter_ctrl_c(device):
     assert filter.sar_filter(image(20, 20), device=device)[0].shape == (12, 12)  # default 9x9
 
 
-@pytest.mark.skipif(not has_parallel(), reason="built without the `burn` feature")
 def test_parallel_matches_sequential():
     z = image(64, 48)
     seq = filter.interferogram.gen_phase(z)
     par = filter.interferogram.gen_phase(z, parallel=True)
-    np.testing.assert_allclose(np.exp(1j * seq), np.exp(1j * par), atol=1e-5)  # mod $2\pi$
+    np.testing.assert_array_equal(seq, par)  # rayon: bit-identical
     assert par[0, 0] == 0  # $\arg 0 = 0$, not NaN
 
     seq = filter.e_pow_phase(seq)
     par = filter.e_pow_phase(par, parallel=True)
-    np.testing.assert_allclose(seq, par, atol=1e-5)
+    np.testing.assert_array_equal(seq, par)
 
 
 if __name__ == "__main__":

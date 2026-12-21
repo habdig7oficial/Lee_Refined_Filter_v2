@@ -23,8 +23,8 @@ end-to-end numbers are in [Current timings](#current-timings).
 |---|---|---|---|---|
 | 1 | Shared-point atoms | `PreMask::narrow_down_with`, `gpu/select.wgsl` | single 1.437 s → 0.971 s, cpu 257 → 178 ms (−30 to −33 %); GPU unchanged | bit-identical across CPU paths |
 | 2 | Native sparse GPU kernel | `lib/src/gpu` | 56 ms vs 232 ms Burn, 258 ms cpu | $f_{32}$, ≈ $10^{-6}$ from CPU |
-| 3 | $e^{j\psi} = z / \vert z \vert$ on the device | `gpu/select.wgsl`, `parallel::phasor_on_device` | removes a host pass and the $f_{64}$ upload | more accurate than `atan2`/`cos`/`sin` on GPU |
-| 4 | Burn `conv2d` channel padding to a multiple of 4 | `parallel::kernels` | Burn fused 530 → ≈ 250 ms | identical (zero channels) |
+| 3 | $e^{j\psi} = z / \vert z \vert$ on the device | `gpu/select.wgsl` | removes a host pass and the $f_{64}$ upload | more accurate than `atan2`/`cos`/`sin` on GPU |
+| 4 | Burn `conv2d` channel padding to a multiple of 4 *(Burn removed)* | was `parallel::kernels` | Burn fused 530 → ≈ 250 ms | identical (zero channels) |
 | 5 | Closed-form premask geometry | `premask::in_wedge` | compile time only | same point sets |
 | 6 | Radial $C_{ck}$ table | `cck.rs` | 51 instead of 121 entries ($N = 11$) | exact |
 | 7 | Squared-magnitude comparisons | all selection kernels | one `sqrt` per decision | identical decisions |
@@ -35,11 +35,13 @@ end-to-end numbers are in [Current timings](#current-timings).
 | 12 | Independent IDW accumulators (no data-dependent store) | `MaskList::refine_soa` | IDW single 1.48 s → 0.77 s (−48 %), cpu 171 → 115 ms | bit-identical |
 | 13 | Separable exact max map | `refine::max_map` | $2(2e + 1)$ comparisons per centre instead of $N^2$ | exact (max does not round) |
 | 14 | Centre excluded by $T_{idw}(0) = 0$ | `cck::idw_table` | no centre test in the IDW loop | exact |
-| 15 | Burn IDW by shifted slices (not `unfold4d`) | `parallel::sar_filter_burn_core` | Burn 3.74 s → 0.885 s (−76 %) | same arithmetic |
-| 16 | Coarse map kept on the device | `gpu/select.wgsl`, Burn pipeline | no readback between coarse step, IDW and selection | identical |
+| 15 | Burn IDW by shifted slices (not `unfold4d`) *(Burn removed)* | was `parallel::sar_filter_burn_core` | Burn 3.74 s → 0.885 s (−76 %) | same arithmetic |
+| 16 | Coarse map kept on the device | `gpu/select.wgsl` | no readback between coarse step, IDW and selection | identical |
 | 17 | Noise tables instead of per-pixel integration | `noise::NoiseTable` | $(\psi_\xi, \sigma_v^2)$ per pixel: 159 µs → 27 ns (≈ 5900×); one-off build 3–23 ms | $\le 10^{-6}$ rad / $10^{-5}$ rel. interpolation error |
 | 18 | Lee pdf via the connection formula | `noise::lee` | $O(L)$ terms in every regime, no overflow for any $L$, no tail cancellation | more accurate than the direct formula |
 | 19 | Revised centre: sorter chosen by measurement, $O(n)$ selection for large windows | `model::lee::revise` | 3×3: network 56 ms vs Rust `sort` 66 ms (1024², 1 thread); 11×11: select 541 ms vs `sort` 1111 ms | network bit-identical; select $\le 10^{-14}$ |
+| 22 | GPU host: async core, buffer pool, planar output | `gpu::bands`, `Gpu::take`, `mmse.wgsl` | full filter gpu 2048²: 74.9 → 45.0 ms (adaptive 9×9; 41.9 ms phase only) | identical results (tested) |
+| 23 | GPU kernels: window set compiled in, separable max / fringe rate, revision network | `gpu::set_pipelines`, `max_rows`, `fringe_rows`, `revise_network` | GPU passes 36.4 → 12.8 ms (2048², adaptive 9×9) | identical except the fringe-rate summation order (tested) |
 
 Tried and dropped or neutral: see [Tried, not kept](#tried-not-kept).
 
@@ -100,7 +102,7 @@ $$e^{j\psi} = \frac{z / a}{\vert z / a \vert}, \qquad a = \max(\vert \Re z \vert
 - **Zero:** $z = 0$ maps to 1, matching $\arg 0 = 0$ on the CPU.
 - **Upload:** the raw $z$ is uploaded once. For `complex64` input that needs no copy on the host.
 
-## 4. Burn `conv2d`: channel count multiple of 4
+## 4. Burn `conv2d`: channel count multiple of 4 (Burn backend removed)
 
 wgpu's `conv2d` takes a much slower path when the number of output channels is not a multiple
 of 4 (2048², bare convolution + readback):
@@ -203,7 +205,7 @@ The IDW table is the $C_{ck}$ table with the $r^2 = 0$ entry set to $0$, so the 
 of the weighted sum without a position test in the inner loop. It still counts in
 $\mathrm{Max}_c$, as in the paper.
 
-## 15. Burn IDW by shifted slices
+## 15. Burn IDW by shifted slices (Burn backend removed)
 
 The first Burn version gathered each centre's neighbourhood with `unfold4d`. Burn implements it as
 a dense convolution with $N^2 = 121$ one-hot output channels, about $121 \cdot 121$
@@ -218,7 +220,7 @@ $0$ neither raises $\mathrm{Max}_c$ nor votes.
 
 ## 16. Coarse map kept on the device
 
-Both GPU paths keep the coarse map ($\hat s$, $h$, $h_\Omega^2$) on the device between the coarse
+The GPU path keeps the coarse map ($\hat s$, $h$, $h_\Omega^2$) on the device between the coarse
 step, the IDW and the selection. The native kernel runs three passes per band (`phasor`,
 `coarse_step`, `refine_select`); a band of $h$ output rows holds $h + 2e$ coarse rows and
 $h + 4e$ input rows, clipped at the map, so every band sees exactly the neighbours of a
@@ -353,6 +355,106 @@ $> 10^{-3}$ rad on the test images (all variants, centre values, window sets, re
 The CPU rows of this run were about 10 % slower than the earlier run in
 `filter_validation.md` (85.3 / 332 ms) with no CPU code changed: machine noise.
 
+## 22. GPU host side: async core, buffer pool, planar output
+
+`lib/src/gpu/mod.rs`. At 2048², vieira 9×9 adaptive, one call took 74.9 ms (Criterion).
+Per-phase timers (feature `progress`, example `app/examples/gpu_profile.rs`), taken after the
+buffer pool (2) was in, split the remaining 54.5 ms into 39 ms waiting for the GPU (upload +
+4 passes), 12–13 ms decoding the readback, 3 ms encoding and 0.1 ms host preparation; the pool
+itself removed about 20 ms of per-call buffer creation and wgpu zero-initialisation. Mapping the
+readback costs nothing (0.25 µs); the decode was dominated by first-touch page faults on the
+168 MB `Array2<Filtered>` (40 B per centre), so decoding it in parallel did not help (tried:
+12.2 → 12.6 ms).
+
+1. **Async core:** the band loop awaits the readback's `map_async`; natively the device is polled
+   for that one submission (`PollType::Wait { submission_index }`). This is what WebGPU needs
+   (no blocking in a browser), and natively it costs nothing: 67.5 ms before and after.
+2. **Buffer pool** (`Gpu::take` / `give`): the per-band buffers ($z$, $e^{j\psi}$, coarse map,
+   selection, MMSE output, coherence, staging) go back to a pool in the `Gpu` after a call and the
+   next call takes the smallest that fits (bound with its exact size). Saves the allocations and
+   wgpu's zero-fill of fresh buffers. Concurrent calls never share a buffer (taken out of the
+   pool). `Gpu::release_buffers` frees them. First call unchanged, then:
+
+   | lee2020_filter gpu, 2048², Criterion | before | pool |
+   |---|---|---|
+   | vieira 9×9 adaptive | 74.9 ms | **56.5 ms** (−25 %) |
+   | vieira 9×9 fixed $w = 3$ | 68.2 ms | **49.8 ms** (−27 %) |
+   | vieira 9×9 C | 67.5 ms | **48.0 ms** (−29 %) |
+
+3. **Planar output** (`lee2020_filter_gpu_planes`, `FilteredPlanes`, `Outputs`): the `mmse` pass
+   writes one plane per field ($\hat\psi\_x$, $b$, $\vert\rho\vert$, count | width) instead of a
+   16-byte record, so neighbouring invocations write neighbouring words and the host receives
+   columns, with no per-centre struct. `Outputs::PhaseOnly` writes and reads back only
+   $\hat\psi\_x$ (4 B per centre). The Python binding and the wasm crate use the planes;
+   `lee2020_filter_gpu` still returns records (built from the planes).
+
+   | 2048², vieira 9×9 adaptive, best of 6 (`gpu_profile`) | end to end |
+   |---|---|
+   | records (`Array2<Filtered>`) | 56.7 ms |
+   | planes, all fields | **45.0 ms** |
+   | planes, phase only | **41.9 ms** |
+
+What remains is the GPU itself (about 39 ms: upload and the 4 passes), see §23.
+
+## 23. GPU kernels: measured per pass, then specialised
+
+GPU timestamps per pass (feature `progress`: `Features::TIMESTAMP_QUERY` when the adapter has it,
+printed per band), 2048², vieira 9×9 adaptive, local coherence, Apple M3 Pro:
+
+| pass | before | after | what changed |
+|---|---|---|---|
+| `phasor` | 0.5 ms | 0.5 ms | |
+| `coarse_step` | 13.1 ms | **1.4 ms** | named accumulators (13.1 → 7.0), then atoms compiled in (7.0 → 1.4) |
+| `max_rows` (new) + `refine_select` | 9.4 ms | **0.7 + 4.2 ms** | separable $\mathrm{Max}\_c$ (9.4 → 0.7 + 6.4), then interior IDW unrolled (6.4 → 4.2) |
+| `fringe_rows` (new) + `mmse` | 13.4 ms | **0.9 + 5.0 ms** | separable $\hat k$ (13.4 → 0.9 + 7.2), then revision by sorting network (2.6 → 0.4 ms of it) |
+| **sum of the passes** | **36.4 ms** | **12.8 ms** | |
+
+1. **No private arrays indexed by a variable.** `coarse_step` accumulated the 4 sector sums in
+   `array<vec2<f32>, 4>` indexed by the loop counter; the shader compiler keeps such arrays in
+   memory, not registers. Four named accumulators: 13.1 → 7.0 ms, same additions in the same order.
+2. **Window set compiled into the shader** (`gpu::set_pipelines`, cached per window set): the
+   host splices into `select.wgsl`
+   - the coarse step's atom sums as straight-line code with constant offsets (`coarse_atoms`), no
+     loads of `atom_start` / `atoms` per point: 7.0 → 1.4 ms;
+   - for interior centres (all but a border of $e$), the IDW neighbours with constant offsets and
+     weights (`refine_idw`, bit-exact `bitcast` literals, centre skipped): 6.4 → 4.2 ms.
+
+   The order of the additions is the generic loop's, so the results are identical (all GPU
+   tests unchanged).
+3. **Separable $\mathrm{Max}\_c$** (`max_rows`, as `refine::max_map` on the CPU): row maxima per coarse
+   row, then $2e + 1$ reads per centre instead of $(2e + 1)^2$ records. Exact (max does not round).
+4. **Separable fringe rate** (`fringe_rows`, as `fringe::fringe_map`): row sums of the neighbour
+   products per input row and centre column, then $4e + 1$ reads per centre instead of
+   $3(2e + 1)^2 = 243$. The adaptive width now costs about 1.6 ms on the GPU (was 7 ms). Different
+   summation order than before, still checked against the CPU (`adaptive_width_matches_cpu`).
+5. **Revision by a sorting network** for $K = 3, 5$ (`revise_network`): the $K^2$ differences in
+   named variables and the CPU's Batcher comparators (`revise::batcher`) as `min` / `max` pairs,
+   generated into the shader. The rank counting over `array<f32, 9>` (same register problem as 1)
+   cost 2.6 ms; now 0.4 ms. $K \ge 7$ keeps rank counting.
+
+Not kept: a 16×16 **workgroup tile** of $e^{j\psi}$ for `coarse_step` (13.1 → 13.4 ms, the caches
+already serve the shared reads), and **named sums** for the IDW's $W\_s$ (9.4 → 9.9 ms, that array
+was not the problem).
+
+**Criterion after §22–23** (idle, 2026-12-21; full output, so it includes building the
+`Array2<Filtered>` records from the planes, which phase-only callers skip):
+
+| 2048² | before §22 | after §22–23 | CPU (rayon), same run |
+|---|---|---|---|
+| `lee2020_filter` vieira 9×9 adaptive, gpu | 74.9 ms | **33.6 ms** | 401 ms |
+| `lee2020_filter` vieira 9×9 fixed $w = 3$, gpu | 68.2 ms | **32.3 ms** | |
+| `lee2020_filter` vieira 9×9 C, gpu | 67.5 ms | **31.1 ms** | 361 ms |
+| `lee2020_filter` vieira 11×11 C, gpu | 73.6 ms | **34.0 ms** | 440 ms |
+| `lee2020_filter` lee C, gpu | | **33.0 ms** | 389 ms |
+| `sar_filter` vieira 9×9 (selection only), gpu | 69.6 ms¹ | **27.4 ms** | 229 ms |
+| `sar_filter` vieira 11×11, gpu | 75.9 ms¹ | **30.0 ms** | 339 ms |
+
+¹ Derived from Criterion's change against its previous saved run of the same benchmark (−60.7 %,
+−60.4 %); the other "before" values are from §21–22.
+
+At 1024²: adaptive gpu 9.9 ms, C gpu 7.7 ms, adaptive cpu 104 ms. The full filter on the GPU is
+now 11–13× the rayon CPU (was 5.5×).
+
 ## Current timings
 
 End to end at 2048² (Criterion), including the IDW refinement (Step 1):
@@ -362,13 +464,24 @@ End to end at 2048² (Criterion), including the IDW refinement (Step 1):
 | single | 0.971 s | 2.64 s | **1.76 s** |
 | cpu (rayon) | 178 ms | 364 ms | **301 ms** |
 | burn | 232 ms | 3.74 s | **885 ms** |
-| gpu (native) | 56 ms | 75.5 ms | **75.4 ms** |
+| gpu (native) | 56 ms | 75.5 ms | 75.4 ms; **27.4 ms** after §22–23 (vieira 9×9) |
 
 From Python (2048², best of 5): gpu 0.112 s, cpu 0.355 s, single 1.89 s, burn 1.0 s.
+
+The Burn row is historical: the backend was removed on 2026-12-21 (see below).
 
 The IDW adds about 0.77 s single / 115 ms cpu / 19 ms native GPU.
 
 ---
+
+## Removed: Burn backend (2026-12-21)
+
+Burn (`conv2d` / tensor ops on wgpu, feature `burn`) was the slowest backend at every size: at
+2048², 885 ms for the window selection against 75 ms for the native WGSL kernel and 301 ms for
+rayon on the CPU. Its dense convolutions cannot exploit the sparse windows (§2), and it never
+received the MMSE stage. It was removed with its feature flag; `parallel::gen_phase` /
+`e_pow_phase` (Python `parallel=True`) now run on rayon and are bit-identical to the sequential
+versions. Sections 4 and 15 are kept as a record of what was measured.
 
 ## Tried, not kept
 
@@ -382,6 +495,9 @@ The IDW adds about 0.77 s single / 115 ms cpu / 19 ms native GPU.
 | Raw Vulkan instead of wgpu | not implemented | wgpu already uses native Metal / Vulkan / DX12; transfers dominate |
 | Burn IDW with `unfold4d` | 3.74 s end to end | `unfold4d` is a dense 121-channel convolution in Burn; replaced by shifted slices (15) |
 | Compact layout alone for the CPU IDW | −9 % | memory was not the bottleneck; kept as part of (12) |
+| Parallel decode of the GPU's 16-byte records | 12.2 → 12.6 ms | first-touch page faults on the 168 MB output dominate, not the arithmetic; superseded by planar output (22) |
+| Workgroup tile of $e^{j\psi}$ for the GPU coarse step | 13.1 → 13.4 ms | the GPU caches already serve the shared reads; the cost was private-array indexing (23) |
+| Named $W\_s$ sums in the GPU IDW | 9.4 → 9.9 ms | the compiler kept that 4-element array in registers |
 
 ## Open
 
@@ -391,17 +507,18 @@ The IDW adds about 0.77 s single / 115 ms cpu / 19 ms native GPU.
   `model_comparison.md`). Candidate fix, a deviation from the paper: score only the
   $m/4 + 1$ strips of the winning sector (6 for $N = 11$) with $h\_q$, as Chao 2012 scored all
   windows. That adds about $6 \times 33$ reads per centre.
-- **GPU output record:** pack it from 28 to about 12 bytes per centre (sector 2 bits, windows
-  `u8`, magnitudes `f16` or `f32`). Transfers dominate the GPU time. For the full filter the
-  record is already 16 bytes; returning only $\hat\psi\_x$ (4 bytes) when $b$, $\vert\rho\vert$, $n$
-  are not wanted would cut the readback 4×.
-- **GPU full filter, phase input:** the host could upload $e^{j\psi}$ or $\psi$ as `f16` pairs, or
-  the GPU could keep $z$ across calls; the upload (8 B/pixel) is now the larger transfer.
-- **GPU buffers:** keep them alive between calls, and overlap the upload / readback of
-  consecutive bands.
-- **GPU IDW:** `refine_select` reads the 121 neighbours' 16-byte coarse records twice (once for
-  $\mathrm{Max}_c$, once for the weights). A separate max-map pass and a 16×16 tile of the
-  coarse map in workgroup memory would cut global reads.
+- **GPU selection output (`sar_filter_gpu`):** still a 28-byte record per centre; planes as in
+  (22) and packed fields (sector 2 bits, windows `u8`) would cut that readback. The full filter
+  already reads back 16 or 4 bytes (22).
+- **GPU upload:** $z$ goes up as 8 B per pixel (≈ 33 MB at 2048², now a visible share of the
+  ≈ 18 ms end to end); `f16` pairs or $\psi$ as a quantised `u16` would halve or quarter it, at an
+  accuracy cost to be measured.
+- **GPU band overlap:** with one band per image (the usual case) there is nothing to overlap;
+  splitting into a few bands would let the upload / readback of one overlap the passes of
+  another. Worth measuring now that the passes take ≈ 13 ms.
+- **GPU strips compiled in:** `refine_select`'s strip sum and the `mmse` window loop still walk
+  offset lists (`fine`, `mlist`); a `switch` over the windows with constant offsets, as (23) did
+  for the atoms and the IDW, is the next candidate (`mmse` 5.0 ms, `refine_select` 4.2 ms).
 - **CPU IDW, threshold shortcut:** where every neighbour's $h_k > 0.3\,\mathrm{Max}_c$ (common in
   coherent areas), $W_s$ is a convolution of $h [s = s]$ with the fixed $1/r$ kernel and could be
   computed for whole tiles at once; the threshold only matters where it excludes something.

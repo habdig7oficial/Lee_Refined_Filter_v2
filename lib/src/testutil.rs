@@ -1,4 +1,4 @@
-//! Test helpers shared by the backends: comparison of an $f\_{32}$ backend (Burn, native GPU)
+//! Test helpers shared by the backends: comparison of an $f\_{32}$ backend (native GPU)
 //! with the $f\_{64}$ CPU pipeline, where a differing **decision** is only accepted when the CPU
 //! shows the near-tie that explains it.
 

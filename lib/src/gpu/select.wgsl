@@ -56,7 +56,8 @@ struct Out {
 @group(0) @binding(6) var<storage, read_write> out: array<Out>;
 @group(0) @binding(7) var<storage, read> atom_start: array<u32>;     // 33 starts: atom m = atoms[start[m]..start[m+1]]
 @group(0) @binding(8) var<storage, read_write> coarse: array<Coarse>; // coarse map of the band
-@group(0) @binding(9) var<storage, read> idw: array<f32>;            // T_idw[r^2], T_idw[0] = 0
+@group(0) @binding(9) var<storage, read> idw: array<f32>;
+@group(0) @binding(10) var<storage, read_write> rmax: array<f32>;     // row maxima of the coarse magnitudes (`max_rows`)            // T_idw[r^2], T_idw[0] = 0
 
 const PHASOR_WG: u32 = 256u;
 const PI: f32 = 3.14159265358979323846;
@@ -92,9 +93,18 @@ fn coarse_step(@builtin(global_invocation_id) g: vec3<u32>) {
 
     // Shared points: every atom A_m (points in exactly the windows of mask m: bits 0..3 the
     // sectors, bit 4 Omega) is read once and added to each of its windows, in increasing m.
-    var sec = array<vec2<f32>, 4>(vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0));
+    // four named accumulators, not arrays indexed by a loop variable: such private arrays can be
+    // kept in (slow) memory instead of registers by the shader compiler
+    var s0 = vec2<f32>(0.0, 0.0);
+    var s1 = vec2<f32>(0.0, 0.0);
+    var s2 = vec2<f32>(0.0, 0.0);
+    var s3 = vec2<f32>(0.0, 0.0);
     var ao = vec2<f32>(0.0, 0.0);
-    var ns = array<u32, 4>(0u, 0u, 0u, 0u);
+    var n0 = 0u;
+    var n1 = 0u;
+    var n2 = 0u;
+    var n3 = 0u;
+    // BEGIN atoms (the host replaces this loop by straight-line code per window set, `coarse_atoms`)
     for (var m = 1u; m < 32u; m = m + 1u) {
         let a0 = atom_start[m];
         let a1 = atom_start[m + 1u];
@@ -106,16 +116,18 @@ fn coarse_step(@builtin(global_invocation_id) g: vec3<u32>) {
             let d = atoms[k];
             acc = acc + u[u32(base + d.y * w + d.x)];
         }
-        for (var s = 0u; s < 4u; s = s + 1u) {
-            if (((m >> s) & 1u) == 1u) {
-                sec[s] = sec[s] + acc;
-                ns[s] = ns[s] + (a1 - a0);
-            }
-        }
+        let n = a1 - a0;
+        if ((m & 1u) != 0u) { s0 = s0 + acc; n0 = n0 + n; }
+        if ((m & 2u) != 0u) { s1 = s1 + acc; n1 = n1 + n; }
+        if ((m & 4u) != 0u) { s2 = s2 + acc; n2 = n2 + n; }
+        if ((m & 8u) != 0u) { s3 = s3 + acc; n3 = n3 + n; }
         if ((m & 16u) != 0u) {
             ao = ao + acc;
         }
     }
+    // END atoms
+    let sec = array<vec2<f32>, 4>(s0, s1, s2, s3);
+    let ns = array<u32, 4>(n0, n1, n2, n3);
     // argmax_s |<e^{j psi}>_s|^2, lowest s on ties (strict >, best = -1).
     var best = -1.0;
     var bs = 0u;
@@ -144,6 +156,26 @@ fn strip_sum(base: i32, w: i32, start: u32, end: u32) -> vec2<f32> {
     return acc;
 }
 
+// Row maxima of the coarse magnitudes over columns c - e ..= c + e (clipped to the map: the
+// valid-neighbours rule), per coarse row of the band; `refine_select` takes the max of 2e + 1 of
+// them instead of reading (2e + 1)^2 coarse records.
+@compute @workgroup_size(16, 16)
+fn max_rows(@builtin(global_invocation_id) g: vec3<u32>) {
+    let c = g.x;
+    let rc = g.y;
+    if (c >= P.out_c || rc >= P.coarse_rows) {
+        return;
+    }
+    let e = P.e;
+    let x0 = select(c - e, 0u, c < e);
+    let x1 = min(c + e, P.out_c - 1u);
+    var mx = -1.0;
+    for (var x = x0; x <= x1; x = x + 1u) {
+        mx = max(mx, coarse[rc * P.out_c + x].mag);
+    }
+    rmax[rc * P.out_c + c] = mx;
+}
+
 // IDW refinement (doubled angle or literal) then the strip-vs-Omega decision, at output row `r`, column `c`.
 @compute @workgroup_size(16, 16)
 fn refine_select(@builtin(global_invocation_id) g: vec3<u32>) {
@@ -161,16 +193,16 @@ fn refine_select(@builtin(global_invocation_id) g: vec3<u32>) {
     let x0 = select(c - e, 0u, c < e);
     let x1 = min(c + e, P.out_c - 1u);
 
-    // Max_c over the neighbourhood, centre included.
+    // Max_c over the neighbourhood, centre included, separably (exact: max does not round, as
+    // refine::max_map): the row maxima of `max_rows` over rows y0 ..= y1.
     var mx = -1.0;
     for (var y = y0; y <= y1; y = y + 1u) {
-        for (var x = x0; x <= x1; x = x + 1u) {
-            mx = max(mx, coarse[y * P.out_c + x].mag);
-        }
+        mx = max(mx, rmax[y * P.out_c + c]);
     }
     // W_s = sum c_ck d_ck per sector; T_idw[0] = 0 removes the centre.
     let thr = 0.3 * mx;
     var ws = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    // BEGIN idw (the host adds an unrolled interior path per window set, `refine_idw`)
     for (var y = y0; y <= y1; y = y + 1u) {
         let dy = i32(y) - i32(rc);
         for (var x = x0; x <= x1; x = x + 1u) {
@@ -180,6 +212,7 @@ fn refine_select(@builtin(global_invocation_id) g: vec3<u32>) {
             ws[n.sector] = ws[n.sector] + idw[u32(dx * dx + dy * dy)] * d;
         }
     }
+    // END idw
     let ev = P.e2a.xy * ws[0] + P.e2a.zw * ws[1] + P.e2b.xy * ws[2] + P.e2b.zw * ws[3];
     let m = arrayLength(&fine_start) - 1u;
     var q = cn.window; // no vote: keep q0

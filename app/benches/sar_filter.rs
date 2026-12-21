@@ -4,7 +4,6 @@
 //!
 //! * `single_thread`: [`lib::sar_filter`], one core, $f_{64}$;
 //! * `cpu`: [`lib::sar_filter_par`], rayon tiles of [`lib::DEFAULT_BLOCK`], $f_{64}$;
-//! * `burn`: [`lib::sar_filter_burn`], Burn `conv2d`s on wgpu, $f_{32}$;
 //! * `gpu`: [`lib::gpu::sar_filter_gpu`], native WGSL kernel on wgpu, $f_{32}$.
 //!
 //! The input is the raw interferogram $z$ as `Complex<f32>` (what NumPy's `complex64` gives),
@@ -19,7 +18,6 @@ use lib::gpu::{Gpu, sar_filter_gpu};
 use lib::model::lee::LEE2020;
 use lib::model::vieira::{WINDOW9X9, WINDOW11X11};
 use lib::model::windows::WindowSet;
-use lib::parallel::Device;
 use num_complex::Complex;
 use std::hint::black_box;
 
@@ -45,10 +43,9 @@ fn bench(c: &mut Criterion) {
     bench_model(c, "sar_filter lee2020", &LEE2020);
 }
 
-/// The 4 backends on one window set (vieira's `WINDOW11X11` / `WINDOW9X9`, or the paper's `LEE2020`, each with
+/// The 3 backends on one window set (vieira's `WINDOW11X11` / `WINDOW9X9`, or the paper's `LEE2020`, each with
 /// its default IDW).
 fn bench_model<W: WindowSet>(c: &mut Criterion, name: &str, w: &W) {
-    let burn = Device::wgpu(Default::default());
     let gpu = Gpu::new().expect("no GPU adapter");
     let mut g = c.benchmark_group(name);
     g.sample_size(10);
@@ -63,10 +60,6 @@ fn bench_model<W: WindowSet>(c: &mut Criterion, name: &str, w: &W) {
         });
         g.bench_with_input(BenchmarkId::new("cpu", size), &z, |b, z| {
             b.iter(|| black_box(lib::sar_filter_par(w, z, size, size, lib::DEFAULT_BLOCK)))
-        });
-        lib::sar_filter_burn(w, &z, size, size, &burn); // warm up
-        g.bench_with_input(BenchmarkId::new("burn", size), &z, |b, z| {
-            b.iter(|| black_box(lib::sar_filter_burn(w, z, size, size, &burn)))
         });
         sar_filter_gpu(w, &z, size, size, &gpu); // warm up
         g.bench_with_input(BenchmarkId::new("gpu", size), &z, |b, z| {

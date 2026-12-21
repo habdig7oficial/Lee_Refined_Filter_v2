@@ -12,12 +12,11 @@ pyo3 = { version = "0.30.0", features = ["num-complex"]}
 numpy = "0.30.0"
 num-complex = "0.4.6"
 lib = { path = "../../lib" }
+rayon = "1.12"
 
 [features]
 default = ["gpu"]
-## Enables `parallel=True` in `gen_phase` / `e_pow_phase` (Burn, CPU).
-burn = ["lib/burn"]
-## Same, preferring the GPU (wgpu: Metal / Vulkan / DX12).
-gpu = ["burn", "lib/gpu"]
+## Native GPU kernels (wgpu: Metal / Vulkan / DX12), `device="gpu"`.
+gpu = ["lib/gpu"]
 ## Debug only: progress report of `sar_filter` on stderr.
 progress = ["lib/progress"]

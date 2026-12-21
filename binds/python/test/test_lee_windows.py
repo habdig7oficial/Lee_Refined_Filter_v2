@@ -81,7 +81,7 @@ def test_idw_default_is_the_model_default():
 
 
 @pytest.mark.skipif("gpu" not in filter.available_devices(), reason="no GPU")
-@pytest.mark.parametrize("device", ["gpu", "burn"])
+@pytest.mark.parametrize("device", ["gpu"])
 @pytest.mark.parametrize("idw", [None, "doubled"])
 def test_lee_gpu_matches_single(device, idw):
     z = fringes(60, 70, 4)

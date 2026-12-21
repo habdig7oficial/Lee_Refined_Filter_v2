@@ -1,6 +1,6 @@
 //! [`WindowSet`]: everything the window-selection pipeline needs from a model, so the same
 //! stages ([`coarse`](super::coarse), [`refine`](super::refine), [`select`](super::select)) and
-//! backends (single, rayon, native GPU, Burn) run any window set.
+//! backends (single, rayon, native GPU) run any window set.
 //!
 //! Two implementations:
 //!

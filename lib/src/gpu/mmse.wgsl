@@ -45,7 +45,7 @@ struct MParams {
     n_psi: u32,     // psi_xi edges
     n_k: u32,       // fringe-rate edges (0: the rule does not read k)
     rule_off: u32,  // offset in `table` of [psi edges, k edges, cells]
-    _p0: u32,
+    planes: u32,    // output planes: 1 (phase only) or 4 (phase, b, rho, count | width index)
     _p1: u32,
 };
 
@@ -60,7 +60,7 @@ struct Out {
 };
 
 // Filtered (lib::model::mmse::Filtered) in f32; count holds n (low 16 bits) and the candidate
-// width index (high 16 bits, 0xffff: Omega).
+// width index (high 16 bits, 0xffff: Omega). Written as planes of `fout` (see the end of `mmse`).
 struct FOut {
     phase: f32,
     b: f32,
@@ -78,7 +78,10 @@ struct FOut {
 @group(0) @binding(12) var<storage, read> coh: array<f32>;
 // noise table [psi_y, psi_d, sig_y, sig_d] (nodes each), then the rule at rule_off
 @group(0) @binding(13) var<storage, read> table: array<f32>;
-@group(0) @binding(14) var<storage, read_write> fout: array<FOut>;
+// planar output: plane k of the band at [k * out_r * out_c, (k + 1) * out_r * out_c), M.planes planes
+@group(0) @binding(14) var<storage, read_write> fout: array<u32>;
+// row sums of the fringe-rate products (`fringe_rows`), input rows x centre columns of the band
+@group(0) @binding(16) var<storage, read_write> fr: array<vec4<f32>>;
 
 const PI: f32 = 3.14159265358979323846;
 const KREV: u32 = __KREV__u;
@@ -118,27 +121,51 @@ fn table_eval(k: u32, t_in: f32) -> f32 {
 }
 
 // Local fringe rate k = |(arg Sx, arg Sy)|, Sx / Sy the sums of u[x+1] conj(u[x]) / u[y+1] conj(u[y])
-// over the neighbour pairs inside the N x N window (lib::model::fringe).
-fn fringe(base: i32, w: i32) -> f32 {
-    let e = i32(P.e);
+// over the neighbour pairs inside the N x N window (lib::model::fringe), separably as on the CPU:
+// `fringe_rows` stores per input row r and centre column c the row sums over the window's columns
+// (fr.xy: the 2e horizontal pairs, fr.zw: the 2e + 1 vertical pairs to row r + 1); here the
+// 2e + 1 (Sx) and 2e (Sy) rows of the window are added: 4e + 1 reads instead of 3 (2e + 1)^2.
+fn fringe(rc: u32, c: u32) -> f32 {
     var sx = vec2<f32>(0.0, 0.0);
     var sy = vec2<f32>(0.0, 0.0);
-    for (var dy = -e; dy <= e; dy = dy + 1) {
-        for (var dx = -e; dx <= e; dx = dx + 1) {
-            let a = u[u32(base + dy * w + dx)];
-            if (dx < e) {
-                let b = u[u32(base + dy * w + dx + 1)];
-                sx = sx + vec2<f32>(b.x * a.x + b.y * a.y, b.y * a.x - b.x * a.y);
-            }
-            if (dy < e) {
-                let b = u[u32(base + (dy + 1) * w + dx)];
-                sy = sy + vec2<f32>(b.x * a.x + b.y * a.y, b.y * a.x - b.x * a.y);
-            }
+    let e2 = 2u * P.e;
+    for (var y = 0u; y <= e2; y = y + 1u) {
+        let f = fr[(rc + y) * P.out_c + c];
+        sx = sx + f.xy;
+        if (y < e2) {
+            sy = sy + f.zw;
         }
     }
     let gx = arg(sx);
     let gy = arg(sy);
     return sqrt(gx * gx + gy * gy);
+}
+
+// Row sums of the neighbour products for `fringe`, per input row r of the band and centre
+// column c (window columns c .. c + 2e). Only dispatched when the strip rule reads k.
+@compute @workgroup_size(16, 16)
+fn fringe_rows(@builtin(global_invocation_id) g: vec3<u32>) {
+    let c = g.x;
+    let r = g.y;
+    if (c >= P.out_c || r >= P.rows) {
+        return;
+    }
+    let e2 = 2u * P.e;
+    let row = r * P.cols + c;
+    var sx = vec2<f32>(0.0, 0.0);
+    var sy = vec2<f32>(0.0, 0.0);
+    for (var dx = 0u; dx <= e2; dx = dx + 1u) {
+        let a = u[row + dx];
+        if (dx < e2) {
+            let b = u[row + dx + 1u];
+            sx = sx + vec2<f32>(b.x * a.x + b.y * a.y, b.y * a.x - b.x * a.y);
+        }
+        if (r + 1u < P.rows) {
+            let b = u[row + P.cols + dx];
+            sy = sy + vec2<f32>(b.x * a.x + b.y * a.y, b.y * a.x - b.x * a.y);
+        }
+    }
+    fr[r * P.out_c + c] = vec4<f32>(sx, sy);
 }
 
 // StripRule::pick: candidate index from the psi_xi and k bins.
@@ -154,6 +181,7 @@ fn pick(psi_xi: f32, k: f32) -> u32 {
     return u32(table[M.rule_off + M.n_psi + M.n_k + bp * (M.n_k + 1u) + bk]);
 }
 
+// BEGIN revise (the host replaces this function for K <= 5 by a sorting network, `revise_network`)
 // Revised centre relative to the observed one: the trimmed mean of the K x K values
 // d_k = wrap(psi_k - psi_c) if the centre (d = 0) lies outside ranks t+1 .. n-t, else 0.
 // Ranks by counting (ties broken by index), O(n^2): for K = 3 that is 81 comparisons.
@@ -196,6 +224,7 @@ fn revise(base: i32, w: i32, uc: vec2<f32>) -> f32 {
     }
     return sum / f32(NREV - 2u * t);
 }
+// END revise
 
 @compute @workgroup_size(16, 16)
 fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
@@ -256,7 +285,7 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
         if (M.has_rule == 1u) {
             var kk = 0.0;
             if (M.n_k > 0u) {
-                kk = fringe(base, w);
+                kk = fringe(r + P.off, c);
             }
             wi = pick(psi_xi, kk);
         }
@@ -298,5 +327,13 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
     if (res.phase <= -PI) {
         res.phase = res.phase + 2.0 * PI;
     }
-    fout[r * P.out_c + c] = res;
+    // planar: neighbouring invocations write neighbouring words, and phase-only reads back 4 B
+    let i = r * P.out_c + c;
+    let np = P.out_r * P.out_c;
+    fout[i] = bitcast<u32>(res.phase);
+    if (M.planes == 4u) {
+        fout[np + i] = bitcast<u32>(res.b);
+        fout[2u * np + i] = bitcast<u32>(res.rho);
+        fout[3u * np + i] = res.count;
+    }
 }

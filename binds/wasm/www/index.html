@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Refined Lee filter — WebAssembly demo</title>
+<style>
+  :root { color-scheme: light dark; --fg: #191919; --muted: #666; --bg: #fff; --line: #ddd; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #eee; --muted: #aaa; --bg: #161616; --line: #333; } }
+  body { font: 14px/1.4 system-ui, sans-serif; color: var(--fg); background: var(--bg); margin: 24px; max-width: 1200px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .muted { color: var(--muted); }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: end; margin: 16px 0; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  select, input, button { font: inherit; padding: 4px 6px; }
+  button { cursor: pointer; }
+  .views { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  figure { margin: 0; }
+  figcaption { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  canvas { width: 100%; image-rendering: pixelated; border: 1px solid var(--line); }
+  table { border-collapse: collapse; margin-top: 16px; }
+  td, th { border-bottom: 1px solid var(--line); padding: 4px 12px 4px 0; text-align: left; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>Refined Lee filter (Lee et al., 2020) in the browser</h1>
+<div class="muted" id="env">loading…</div>
+
+<div class="controls">
+  <label>Input
+    <select id="source">
+      <option value="synthetic">synthetic noisy fringes</option>
+      <option value="file">.npy file (complex64, 2-D)</option>
+    </select>
+  </label>
+  <label>Size (synthetic)
+    <select id="n"><option>256</option><option selected>512</option><option>1024</option><option>2048</option></select>
+  </label>
+  <label>Coherence |ρ| (synthetic)
+    <input id="rho" type="number" min="0.05" max="0.99" step="0.05" value="0.5">
+  </label>
+  <label>Looks L
+    <input id="looks" type="number" min="1" step="1" value="4">
+  </label>
+  <label>File <input id="file" type="file" accept=".npy" disabled></label>
+  <label>Window
+    <select id="win">
+      <option value="vieira:9" selected>vieira 9×9</option>
+      <option value="vieira:11">vieira 11×11</option>
+      <option value="lee:11">lee 11×11 (paper)</option>
+    </select>
+  </label>
+  <label>Strip width
+    <select id="width"><option value="">adaptive</option></select>
+  </label>
+  <label>Device
+    <select id="device"><option value="gpu">gpu (WebGPU)</option><option value="cpu">cpu</option></select>
+  </label>
+  <button id="run">Filter</button>
+</div>
+
+<div class="views">
+  <figure><canvas id="noisy"></canvas><figcaption>noisy phase ψ</figcaption></figure>
+  <figure><canvas id="filtered"></canvas><figcaption id="fcap">filtered phase</figcaption></figure>
+</div>
+<table id="times"><thead><tr><th>run</th><th>device</th><th>size</th><th>window</th><th>time</th></tr></thead><tbody></tbody></table>
+
+<script type="module">
+// The threaded build needs SharedArrayBuffer, i.e. a cross-origin-isolated page (serve.py).
+const threaded = self.crossOriginIsolated;
+const pkg = threaded ? "../pkg-threads/lee_filter.js" : "../pkg/lee_filter.js";
+let mod;
+try {
+  mod = await import(pkg);
+} catch (e) {
+  mod = await import("../pkg/lee_filter.js"); // pkg-threads not built
+}
+await mod.default();
+let threads = 1;
+if (mod.hasThreads()) {
+  threads = navigator.hardwareConcurrency || 4;
+  await mod.initThreadPool(threads);
+}
+const gpu = await mod.initGpu();
+const $ = (id) => document.getElementById(id);
+$("env").textContent = `WebGPU: ${gpu ? mod.gpuAdapter() || "yes" : "unavailable"} · CPU: ${mod.hasThreads() ? threads + " threads" : "1 thread"}`;
+if (!gpu) { $("device").value = "cpu"; $("device").options[0].disabled = true; }
+for (const w of mod.supportedWidths()) $("width").add(new Option(`w = ${w}`, w));
+$("source").onchange = () => { $("file").disabled = $("source").value !== "file"; };
+
+// Synthetic interferogram: smooth phase surface + circular-Gaussian speckle with coherence rho.
+function synthetic(n, rho, looks) {
+  let s = 1;
+  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return (s + 0.5) / 4294967296; };
+  const gauss = () => Math.sqrt(-2 * Math.log(rnd())) * Math.cos(2 * Math.PI * rnd());
+  const z = new Float32Array(2 * n * n);
+  const k = Math.sqrt((1 - rho) / rho);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    const u = x / n - 0.5, v = y / n - 0.5;
+    const phi = 60 * (u * u + 0.6 * v * v) + 12 * Math.sin(3 * u + 2 * v);
+    let re = 0, im = 0;
+    for (let l = 0; l < looks; l++) { // multilook: average of L single-look samples
+      const nr = k * gauss(), ni = k * gauss();
+      re += Math.cos(phi) + nr * Math.SQRT1_2; im += Math.sin(phi) + ni * Math.SQRT1_2;
+    }
+    z[2 * (y * n + x)] = re / looks; z[2 * (y * n + x) + 1] = im / looks;
+  }
+  return { z, rows: n, cols: n };
+}
+
+// Minimal .npy reader: 2-D little-endian complex64, C order.
+async function readNpy(file) {
+  const buf = await file.arrayBuffer();
+  const dv = new DataView(buf);
+  const major = dv.getUint8(6);
+  const hlen = major === 1 ? dv.getUint16(8, true) : dv.getUint32(8, true);
+  const off = major === 1 ? 10 : 12;
+  const header = new TextDecoder().decode(new Uint8Array(buf, off, hlen));
+  if (!/'descr':\s*'<c8'/.test(header) || /'fortran_order':\s*True/.test(header)) throw new Error("need a C-order complex64 array");
+  const [rows, cols] = header.match(/'shape':\s*\((\d+),\s*(\d+)\)/).slice(1).map(Number);
+  return { z: new Float32Array(buf.slice(off + hlen, off + hlen + 8 * rows * cols)), rows, cols };
+}
+
+// Cyclic colour map for phase in (-pi, pi] (phase wraps, so the map must too).
+function draw(canvas, phase, rows, cols) {
+  canvas.width = cols; canvas.height = rows;
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(cols, rows);
+  for (let i = 0; i < rows * cols; i++) {
+    const t = (phase[i] + Math.PI) / (2 * Math.PI) * 2 * Math.PI;
+    img.data[4 * i] = 128 + 110 * Math.cos(t);
+    img.data[4 * i + 1] = 128 + 110 * Math.cos(t - 2.094);
+    img.data[4 * i + 2] = 128 + 110 * Math.cos(t + 2.094);
+    img.data[4 * i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+let runs = 0;
+$("run").onclick = async () => {
+  $("run").disabled = true;
+  try {
+    const looks = Number($("looks").value);
+    const input = $("source").value === "file"
+      ? await readNpy($("file").files[0])
+      : synthetic(Number($("n").value), Number($("rho").value), looks);
+    const noisy = new Float32Array(input.rows * input.cols);
+    for (let i = 0; i < noisy.length; i++) noisy[i] = Math.atan2(input.z[2 * i + 1], input.z[2 * i]);
+    draw($("noisy"), noisy, input.rows, input.cols);
+
+    const [model, size] = $("win").value.split(":");
+    const o = new mod.FilterOptions();
+    o.device = $("device").value; o.looks = looks; o.model = model; o.size = Number(size);
+    if ($("width").value && model === "vieira") o.width = Number($("width").value);
+    const t = performance.now();
+    const r = await mod.lee2020Filter(input.z, input.rows, input.cols, o);
+    const ms = performance.now() - t;
+    draw($("filtered"), r.phase, r.rows, r.cols);
+    $("fcap").textContent = `filtered phase (${r.rows}×${r.cols} centres)`;
+    $("times").tBodies[0].insertRow(0).innerHTML =
+      `<td>${++runs}</td><td>${r.device}</td><td>${input.rows}×${input.cols}</td><td>${$("win").selectedOptions[0].text}, ${$("width").selectedOptions[0].text}</td><td>${ms.toFixed(0)} ms</td>`;
+  } catch (e) {
+    alert(e.message || e);
+  } finally {
+    $("run").disabled = false;
+  }
+};
+</script>
+</body>
+</html>

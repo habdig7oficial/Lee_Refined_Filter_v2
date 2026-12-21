@@ -4,9 +4,9 @@
 //! revision, sigma range and MMSE), as WGSL compute passes with the data on the device from $z$ to
 //! the result.
 //!
-//! # Why a custom kernel instead of Burn's `conv2d`
+//! # Why a custom sparse kernel instead of a convolution
 //!
-//! [`parallel::sar_filter_burn_core`](crate::parallel::sar_filter_burn_core) evaluates every window
+//! A tensor framework (the removed Burn backend, see `optimizations.md`) evaluates every window
 //! mean as a dense $N \times N$ convolution. For $N = 11$ that is
 //! $28 \times 121 \times 2 \approx 6800$ multiply-adds per pixel (25 windows padded to 28
 //! channels, real and imaginary part), although the windows are sparse. The CPU kernel only
@@ -40,27 +40,43 @@
 //!    `e_pow_phase`) without any trigonometry, and so without the GPU's approximate
 //!    `atan2` / `cos` / `sin`. Scaling by $a$ keeps $\vert z/a \vert^2 \in [1, 2]$, so no finite $z$
 //!    overflows or underflows in $f\_{32}$. $z = 0$ maps to $1$ because $\arg 0 = 0$ on the CPU.
-//! 2. **`select`**, one invocation per interior centre $c = (i, j)$, exactly
-//!    the coarse kernel ([`coarse::narrow_down_with`](crate::model::coarse::narrow_down_with)) followed by
-//!    [`select::select_unchecked`](crate::model::select::select_unchecked):
-//!    * every atom $A\_m$ (the points in exactly the windows of mask $m$) is summed once and added
-//!      to the sums of its windows, giving $\Sigma\_s$ for the 4 sectors and $\Sigma\_\Omega$;
-//!    * $h\_s^2 = \vert \Sigma\_s / \vert K\_s \vert \vert^2$, $\hat s = \arg\max\_s h\_s^2$ with the lowest
-//!      $s$ winning ties (strict $>$ from $-1$), and $h\_\Omega^2 = \vert \Sigma\_\Omega / 25 \vert^2$;
-//!    * $q\_0 = $ [`WindowSet::pre_window`]$(\hat s)$ and $h\_{q\_0}^2$ over $S\_1(\theta\_{q\_0})$;
-//!    * $\hat q = q\_\Omega$ if $h\_\Omega^2 > h\_{q\_0}^2$, else $q\_0$.
+//! 2. **`coarse_step`**, one invocation per map centre (the $h + 2e$ rows the IDW needs), exactly
+//!    the coarse kernel ([`coarse::narrow_down_with`](crate::model::coarse::narrow_down_with)):
+//!    every atom $A\_m$ (the points in exactly the windows of mask $m$) is summed once and added
+//!    to the sums of its windows, giving $\Sigma\_s$ for the 4 sectors and $\Sigma\_\Omega$;
+//!    $h\_s^2 = \vert \Sigma\_s / \vert K\_s \vert \vert^2$, $\hat s = \arg\max\_s h\_s^2$ with the lowest
+//!    $s$ winning ties. Writes $(\hat s, h, h\_\Omega^2)$ per centre (the coarse map).
+//! 3. **`max_rows`**, one invocation per map centre: the row maximum
+//!    $\max\_{\vert\Delta x\vert \le r} h\_{i, j + \Delta x}$ over valid neighbours (first half of the
+//!    separable $N \times N$ maximum $\mathrm{Max}\_c$).
+//! 4. **`refine_select`**, one invocation per output centre: $\mathrm{Max}\_c$ = the maximum of
+//!    $N$ row maxima, then the IDW weights $W\_s$ (eqs. 8–11), $q^\*$, its strip sum $h\_{q^\*}^2$,
+//!    and $\hat q = q\_\Omega$ if $h\_\Omega^2 > h\_{q^\*}^2$, else $q^\*$
+//!    ([`select::select_unchecked`](crate::model::select::select_unchecked)).
 //!
-//! The 7 output fields of a centre (28 bytes) are read back and widened to [`Selected`]; the full
-//! filter instead runs one more pass on them and reads back only its result:
+//! The selection alone reads the 7 fields of a centre (28 bytes) back, widened to [`Selected`];
+//! the full filter instead runs two more passes on them and reads back only the result planes:
 //!
-//! 3. **`mmse`** (`mmse.wgsl`), one invocation per centre, see [The MMSE pass](#the-mmse-pass).
+//! 5. **`fringe_rows`** (`mmse.wgsl`, adaptive strip width only): row sums of the phasor
+//!    products used by the fringe-rate estimate $\hat k$ (first half of a separable sum);
+//! 6. **`mmse`** (`mmse.wgsl`), one invocation per centre, see [The MMSE pass](#the-mmse-pass).
+//!
+//! **Generated shader code.** The window set is known on the host, so the per-set parts of
+//! the kernels are emitted as WGSL text and compiled once per set (cached in the [`Gpu`]):
+//! `coarse_step` gets one straight-line sum per atom, `refine_select` an unrolled interior
+//! IDW loop with the weights $1/r$ as literal constants (`bitcast<f32>` of their bits, so they
+//! equal the table exactly), and `mmse` the Batcher comparator network of the revision for
+//! $K \in \\{3, 5\\}$ (the comparator list of the CPU's `Network` sorter). The reason is that a
+//! private array indexed by a variable is spilled out of registers on the GPU; constant
+//! indices and named accumulators keep everything in registers.
 //!
 //! # The MMSE pass
 //!
 //! [`lee2020_filter_gpu`] adds a fourth pass that reads the selection record of its centre (the
 //! window $\hat q$ and $h\_{\hat q}$), the phasors $u\_k = e^{j\psi\_k}$ already on the device and the
-//! noise table, and writes $(\hat\psi\_x, b, \vert\rho\vert, n)$ as 16 bytes, widened to
-//! [`Filtered`]. Per centre $c$ (the CPU's [`mmse`](crate::model::mmse) step by step):
+//! noise table, and writes $\hat\psi\_x$ and, if asked for ([`Outputs::All`]), $b$, $\vert\rho\vert$
+//! and $n$, each as its own plane of $f\_{32}$ / $u\_{32}$ ([`FilteredPlanes`]; [`Outputs::PhaseOnly`]
+//! reads back 4 bytes per centre instead of 16). Per centre $c$ (the CPU's [`mmse`](crate::model::mmse) step by step):
 //!
 //! 1. **Noise statistics.** $\rho$ = the coherence raster at $c$ (uploaded in $f\_{32}$, sliced
 //!    per band like $z$) or $h\_{\hat q}$; $(\psi\_\xi, \sigma\_v^2)$ from the table of
@@ -78,7 +94,8 @@
 //!    $\arg(u\_k \bar A) = \operatorname{wrap}(\psi\_k - \varphi\_0)$, which is the CPU's wrapped
 //!    $f\_{64}$ difference; the result is $\varphi\_0$ + a relative value, wrapped to $(-\pi, \pi]$.
 //! 4. **Revision** (Sec. II-B, when the options use it; $K$ is compiled into the pipeline, one
-//!    per $K \in \\{0, 3, 5, 7, 9, 11\\}$, built on first use): $d\_k = \arg(u\_k \bar u\_c)$ over the
+//!    per $K \in \\{0, 3, 5, 7, 9, 11\\}$, built on first use; $K = 3, 5$ use a generated sorting
+//!    network, the larger $K$ the rank counting below): $d\_k = \arg(u\_k \bar u\_c)$ over the
 //!    $K \times K$ window with $d\_c = 0$ exactly. The centre is singular iff
 //!    $\\#\\{d\_k \le 0\\} \le t$ or $\\#\\{d\_k \ge 0\\} \le t$ (that is $\psi\_c \lt \tilde\psi\_{(t+1)}$ or
 //!    $\psi\_c > \tilde\psi\_{(n-t)}$), and then $\tilde\psi\_c = \psi\_c + \frac{1}{n - 2t}\sum\_{t \le \mathrm{rank}\_k \lt n - t} d\_k$.
@@ -100,9 +117,9 @@
 //! centre out of $\\#\\{d \ge 0\\}$ and flipped the rank test at 11 % of the centres. The centre's
 //! $d\_c$ is therefore set to $0$ explicitly.
 //!
-//! **Cost:** the pass is hidden by the transfer: at 2048² the full filter (vieira 9×9, 67 ms)
-//! is no slower than the selection alone (71 ms), because it reads back 16 instead of 28 bytes
-//! per centre; 5.5× the rayon CPU filter (373 ms, same session).
+//! **Cost:** see [Performance notes](#performance-notes). At 2048² (vieira 9×9, adaptive
+//! width, phase only) the six passes take about 12.8 ms of GPU time and the whole call about
+//! 18 ms, versus about 400 ms for the rayon CPU filter.
 //!
 //! # Precision
 //!
@@ -124,23 +141,37 @@
 //! with $h$ as large as the limits allow (usually one band). Every centre runs the same
 //! kernel whatever the banding, so the result does not depend on it (checked by the tests).
 //!
-//! # Performance notes (what did **not** help)
+//! # Async core, native wrappers, WebGPU
 //!
-//! * **Shared-point atoms had no measurable effect here.** Switching this kernel from
-//!   $4 \vert K\_s \vert + \vert \Omega \vert = 269$ reads to the $U = 121$ atom reads (see
-//!   the coarse step) left the end-to-end time unchanged: 55.9 ms before and after
-//!   (2048², $N = 11$, Criterion, within noise), while the same change made the CPU paths
-//!   about 30 % faster. The run is bound by host $\leftrightarrow$ device transfers
-//!   (32 MB of $z$ up, $24$ B $\times$ 4.15 M centres $\approx$ 100 MB of results down), not by
-//!   the kernel's reads. The atoms were kept because they are not slower and keep the GPU
-//!   summation order identical to the CPU's. Next lever: a smaller output record and
-//!   overlapped bands, not fewer reads.
-//! * **The IDW refinement costs about 19 ms** at 2048² (56 → 75 ms end to end): the
-//!   `refine_select` pass reads the 16-byte coarse records of all 121 neighbours twice, once
-//!   for $\mathrm{Max}\_c$ and once for the weights. Candidates: a separate max-map pass and a
-//!   tile of the coarse map in workgroup memory (see `optimizations.md`, "Open").
+//! The band loop is an `async fn`: after each band's submission it awaits the `map_async` of the
+//! readback buffer. Natively the device is first polled for **that** submission
+//! (`PollType::Wait { submission_index }`), so the await completes at once, and the public
+//! functions ([`sar_filter_gpu`], [`lee2020_filter_gpu`], [`Gpu::new`]) run the future to
+//! completion on the calling thread. On `wasm32` (WebGPU) a page may never block, so only the
+//! futures exist ([`sar_filter_gpu_async`], [`lee2020_filter_gpu_async`], [`Gpu::new_async`]);
+//! the browser runs the mapping callback and resumes the task. Same shaders, same results.
+//!
+//! # Performance notes
+//!
+//! Measured on an Apple M3 Pro, 2048², vieira 9×9, adaptive width (`app/examples/gpu_profile.rs`,
+//! GPU timestamps under feature `progress`; details and the full history in `optimizations.md`,
+//! §22–23). End to end, phase only: 75 ms at first, 18 ms now.
+//!
+//! * **Host side (75 → 42 ms).** Device buffers are pooled in the [`Gpu`] and reused across
+//!   calls and bands ([`Gpu::release_buffers`] frees them); the input goes up by
+//!   `queue.write_buffer`; the result comes back as planes, so no 168 MB array of records has
+//!   to be page-faulted in and widened (that, not the copy, was the cost).
+//! * **Kernels (36.4 → 12.8 ms GPU time).** In order of gain: named accumulators instead of
+//!   indexed private arrays in `coarse_step`, the separable `fringe_rows` and `max_rows` passes,
+//!   the generated revision network, generated atom sums, and the unrolled IDW loop. Per pass
+//!   now: phasor 0.5, coarse 1.4, max_rows 0.7, refine_select 4.2, fringe_rows 0.9, mmse 5.0 ms.
+//! * **What did not help:** a 16×16 workgroup tile of $e^{j\psi}$ for `coarse_step`
+//!   (13.1 → 13.4 ms: the caches already serve the shared reads), named $W\_s$ sums in the IDW
+//!   (no gain, reverted), a parallel decode of the records (12.2 → 12.6 ms: the cost was the page
+//!   faults, removed by the planes), and earlier the shared-point atoms on their own (no change
+//!   while the run was transfer-bound).
 //! * Raw Vulkan instead of wgpu was considered and rejected: wgpu already runs on native
-//!   Metal / Vulkan / DX12, and a different API cannot reduce transfer time.
+//!   Metal / Vulkan / DX12 and on WebGPU, and a different API cannot reduce transfer time.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -174,8 +205,6 @@ const SELECT_WG: u32 = 16;
 const MAX_GROUPS: u32 = 65535;
 /// Bytes of one output record (`Out` in the shader): 7 × 4.
 const OUT_BYTES: u64 = 28;
-/// Bytes of one MMSE result (`FOut` in `mmse.wgsl`): phase, $b$, $\vert\rho\vert$, count.
-const FOUT_BYTES: u64 = 16;
 /// Bytes of one coarse-map record (`Coarse` in the shader), kept on the device: 4 × 4.
 const COARSE_BYTES: u64 = 16;
 
@@ -201,6 +230,8 @@ impl std::error::Error for GpuError {}
 
 /// Runs a future to completion on this thread. wgpu's native futures resolve without an
 /// executor once the device is polled, so a spinning poll loop is enough (no extra dependency).
+/// Native only: a browser forbids blocking, so on `wasm32` only the `*_async` functions exist.
+#[cfg(not(target_arch = "wasm32"))]
 fn block_on<F: Future>(f: F) -> F::Output {
     let mut f = std::pin::pin!(f);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -212,16 +243,60 @@ fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
+/// Completion of a `map_async` readback, as a future: the callback stores the result and wakes
+/// the task. Natively the band loop polls the device for the submission first, so the future is
+/// ready at once; on WebGPU the browser runs the callback and the `await` yields to it.
+type MapState = std::sync::Arc<std::sync::Mutex<(Option<Result<(), wgpu::BufferAsyncError>>, Option<std::task::Waker>)>>;
+struct MapDone(MapState);
+
+impl MapDone {
+    /// Starts mapping `buf` for reading; natively waits for submission `idx` to finish.
+    fn start(dev: &wgpu::Device, buf: &wgpu::Buffer, idx: wgpu::SubmissionIndex) -> Self {
+        let state: MapState = std::sync::Arc::new(std::sync::Mutex::new((None, None)));
+        let cb = state.clone();
+        buf.map_async(wgpu::MapMode::Read, .., move |r| {
+            let mut g = cb.lock().unwrap();
+            g.0 = Some(r);
+            if let Some(w) = g.1.take() {
+                w.wake();
+            }
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        dev.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).expect("GPU poll failed");
+        #[cfg(target_arch = "wasm32")]
+        let _ = (dev, idx);
+        Self(state)
+    }
+}
+
+impl Future for MapDone {
+    type Output = ();
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let mut g = self.0.lock().unwrap();
+        match g.0.take() {
+            Some(r) => std::task::Poll::Ready(r.expect("GPU readback failed")),
+            None => {
+                g.1 = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        }
+    }
+}
+
 /// GPU context: device, queue and the two compiled pipelines. Create it once and reuse it
 /// (shader compilation and device creation cost tens of milliseconds).
 pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     phasor: wgpu::ComputePipeline,
-    coarse: wgpu::ComputePipeline,
-    select: wgpu::ComputePipeline,
-    /// MMSE pipelines per revision side ([`KREVS`]), compiled on first use.
-    mmse: [std::sync::OnceLock<wgpu::ComputePipeline>; 6],
+    /// `coarse_step` and `refine_select` with one window set's atoms and IDW weights compiled in
+    /// ([`coarse_atoms`], [`refine_idw`]), per window set.
+    set_gen: std::sync::Mutex<Vec<(Vec<i32>, [wgpu::ComputePipeline; 2])>>,
+    max_rows: wgpu::ComputePipeline,
+    /// Per-band buffers of finished calls, reused by the next ones (see [`Self::take`]).
+    pool: std::sync::Mutex<Vec<wgpu::Buffer>>,
+    /// MMSE pipelines (`mmse`, `fringe_rows`) per revision side ([`KREVS`]), compiled on first use.
+    mmse: [std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::ComputePipeline)>; 6],
     /// Largest storage buffer, bytes (min of the binding and buffer size limits).
     max_buffer: u64,
     adapter: String,
@@ -236,21 +311,31 @@ impl std::fmt::Debug for Gpu {
 impl Gpu {
     /// Picks the high-performance adapter (backends from `WGPU_BACKEND`, all by default) and
     /// compiles the shader. The device gets the adapter's own limits, so large images need few
-    /// bands.
+    /// bands. Blocking wrapper of [`Self::new_async`] (native only).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Result<Self, GpuError> {
+        block_on(Self::new_async())
+    }
+
+    /// [`Self::new`] as a future: the only way on WebGPU (`wasm32`), where nothing may block.
+    pub async fn new_async() -> Result<Self, GpuError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })
+            .await
+            .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
         let limits = adapter.limits();
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("sar_filter"),
-            required_limits: limits.clone(),
-            ..Default::default()
-        }))
-        .map_err(|e| GpuError::NoDevice(e.to_string()))?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("sar_filter"),
+                required_limits: limits.clone(),
+                // per-pass GPU times for the `progress` report, where the adapter has them
+                #[cfg(feature = "progress")]
+                required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| GpuError::NoDevice(e.to_string()))?;
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("select.wgsl"),
@@ -266,9 +351,33 @@ impl Gpu {
                 cache: None,
             })
         };
-        let (phasor, coarse, select) = (pipeline("phasor"), pipeline("coarse_step"), pipeline("refine_select"));
+        let (phasor, max_rows) = (pipeline("phasor"), pipeline("max_rows"));
         let max_buffer = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        Ok(Self { device, queue, phasor, coarse, select, mmse: Default::default(), max_buffer, adapter: adapter.get_info().name })
+        Ok(Self { device, queue, phasor, set_gen: Default::default(), max_rows, pool: Default::default(), mmse: Default::default(), max_buffer, adapter: adapter.get_info().name })
+    }
+
+    /// A buffer of at least `size` bytes with exactly `usage`: the smallest fitting one of the
+    /// pool (taken out, so concurrent calls never share it), else a new one. Reusing the per-band
+    /// buffers saves their allocation and wgpu's zero-initialisation on every call; they go back
+    /// with [`Self::give`] when the call ends.
+    fn take(&self, label: &'static str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        let size = size.max(4).next_multiple_of(4);
+        let mut pool = self.pool.lock().unwrap();
+        let best = (0..pool.len()).filter(|&i| pool[i].usage() == usage && pool[i].size() >= size).min_by_key(|&i| pool[i].size());
+        match best {
+            Some(i) => pool.swap_remove(i),
+            None => self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false }),
+        }
+    }
+
+    /// Returns buffers from [`Self::take`] to the pool.
+    fn give(&self, bufs: impl IntoIterator<Item = wgpu::Buffer>) {
+        self.pool.lock().unwrap().extend(bufs);
+    }
+
+    /// Frees the buffers kept for reuse (up to a few hundred MB after a large image).
+    pub fn release_buffers(&self) {
+        self.pool.lock().unwrap().clear();
     }
 
     /// Adapter name, e.g. `"Apple M2"`.
@@ -276,21 +385,62 @@ impl Gpu {
         &self.adapter
     }
 
-    /// The MMSE pipeline for revision side `k` (0: none), compiled with `__KREV__` $= K$ on
-    /// first use.
-    fn mmse_pipeline(&self, k: usize) -> &wgpu::ComputePipeline {
-        let i = KREVS.iter().position(|&x| x == k).expect("unsupported revision side");
-        self.mmse[i].get_or_init(|| {
-            let src = MMSE_SHADER.replace("__KREV__", &k.to_string()).replace("__NREV__", &(k * k).max(1).to_string());
-            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("mmse.wgsl"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+    /// `coarse_step` and `refine_select` for the window set of `lists` (side $2e + 1$), compiled
+    /// with its atoms and IDW weights on first use and cached.
+    fn set_pipelines(&self, lists: &Lists, e: usize) -> [wgpu::ComputePipeline; 2] {
+        let key: Vec<i32> = std::iter::once(e as i32)
+            .chain(lists.atom_start.iter().map(|&v| v as i32))
+            .chain(lists.atoms.iter().copied())
+            .chain(lists.idw.iter().map(|v| v.to_bits() as i32))
+            .collect();
+        let mut cache = self.set_gen.lock().unwrap();
+        if let Some((_, p)) = cache.iter().find(|(k, _)| *k == key) {
+            return p.clone();
+        }
+        let splice = |src: &str, begin: &str, end: &str, code: &str| {
+            let (a, b) = (src.find(begin).unwrap(), src.find(end).unwrap());
+            format!("{}{}{}", &src[..a], code, &src[b..])
+        };
+        let src = splice(SHADER, "    // BEGIN atoms", "    // END atoms", &coarse_atoms(lists));
+        let src = splice(&src, "    // BEGIN idw", "    // END idw", &refine_idw(lists, e));
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("select.wgsl (window set)"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let pipeline = |entry: &str| {
             self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("mmse"),
+                label: Some(entry),
                 layout: None,
                 module: &module,
-                entry_point: Some("mmse"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
             })
+        };
+        let p = [pipeline("coarse_step"), pipeline("refine_select")];
+        cache.push((key, p.clone()));
+        p
+    }
+
+    /// The MMSE pipeline for revision side `k` (0: none), compiled with `__KREV__` $= K$ on
+    /// first use.
+    fn mmse_pipeline(&self, k: usize) -> &(wgpu::ComputePipeline, wgpu::ComputePipeline) {
+        let i = KREVS.iter().position(|&x| x == k).expect("unsupported revision side");
+        self.mmse[i].get_or_init(|| {
+            let mut src = MMSE_SHADER.replace("__KREV__", &k.to_string()).replace("__NREV__", &(k * k).max(1).to_string());
+            if k == 3 || k == 5 {
+                let (a, b) = (src.find("// BEGIN revise").unwrap(), src.find("// END revise").unwrap());
+                src.replace_range(a..b, &revise_network(k));
+            }
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("mmse.wgsl"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+            let pipeline = |entry: &str| {
+                self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            };
+            (pipeline("mmse"), pipeline("fringe_rows"))
         })
     }
 
@@ -304,6 +454,108 @@ impl Gpu {
         let by_out = l / (OUT_BYTES as usize * out_c.max(1));
         by_in.min(by_coarse).min(by_out).max(1)
     }
+}
+
+/// WGSL of the coarse step's atom sums for one window set, replacing the generic loop over
+/// `atom_start` / `atoms`: each atom $A\_m$ ($m$ = membership bits: sectors 0..3, bit 4 $\Omega$) is
+/// summed point by point with its offsets as constants, then added to its windows, in increasing
+/// $m$, so the sums are those of the generic loop (no per-point loads of the offset lists).
+fn coarse_atoms(lists: &Lists) -> String {
+    use std::fmt::Write;
+    let mut w = String::from("    // generated by gpu::coarse_atoms\n");
+    for m in 1..ATOM_MASKS {
+        let (a0, a1) = (lists.atom_start[m] as usize, lists.atom_start[m + 1] as usize);
+        if a0 == a1 {
+            continue;
+        }
+        w.push_str("    {\n        var acc = vec2<f32>(0.0, 0.0);\n");
+        for k in a0..a1 {
+            let _ = writeln!(w, "        acc = acc + u[u32(base + ({}) * w + ({}))];", lists.atoms[2 * k + 1], lists.atoms[2 * k]);
+        }
+        let n = a1 - a0;
+        for s in 0..4 {
+            if (m >> s) & 1 == 1 {
+                let _ = writeln!(w, "        s{s} = s{s} + acc;\n        n{s} = n{s} + {n}u;");
+            }
+        }
+        if m & 16 != 0 {
+            w.push_str("        ao = ao + acc;\n");
+        }
+        w.push_str("    }\n");
+    }
+    w
+}
+
+/// WGSL of the IDW sums $W\_s$ of `refine_select` for one window set: for centres whose whole
+/// $(2e + 1)^2$ neighbourhood is on the map (all but a border of $e$), the neighbours are unrolled
+/// with their offsets and weights $T\_{idw}(r^2)$ as constants (bit-exact `bitcast` literals; the
+/// centre, $T\_{idw}(0) = 0$, is skipped), in the loop's row-major order, so $W\_s$ is unchanged.
+/// Border centres keep the generic loop (valid neighbours only).
+fn refine_idw(lists: &Lists, e: usize) -> String {
+    use std::fmt::Write;
+    let (generic_a, generic_b) = (SHADER.find("    // BEGIN idw").unwrap(), SHADER.find("    // END idw").unwrap());
+    let generic = &SHADER[generic_a..generic_b];
+    let generic = &generic[generic.find('\n').unwrap() + 1..]; // without the BEGIN line
+    let mut w = String::from("    // generated by gpu::refine_idw\n");
+    let _ = writeln!(w, "    if (rc >= {e}u && rc + {e}u < P.coarse_rows && c >= {e}u && c + {e}u < P.out_c) {{");
+    let _ = writeln!(w, "        let b0 = (rc - {e}u) * P.out_c + c - {e}u;");
+    let e = e as i32;
+    for dy in -e..=e {
+        for dx in -e..=e {
+            let t = lists.idw[(dx * dx + dy * dy) as usize];
+            if t == 0.0 {
+                continue;
+            }
+            let _ = writeln!(
+                w,
+                "        {{ let n = coarse[b0 + {}u * P.out_c + {}u]; ws[n.sector] = ws[n.sector] + bitcast<f32>({}u) * select(0.0, n.mag, n.mag > thr); }}",
+                dy + e,
+                dx + e,
+                t.to_bits()
+            );
+        }
+    }
+    w.push_str("    } else {\n");
+    for line in generic.lines() {
+        let _ = writeln!(w, "    {line}");
+    }
+    w.push_str("    }\n");
+    w
+}
+
+/// WGSL of the centre revision for side $K$ as straight-line code: the $n = K^2$ wrapped
+/// differences in named variables, the singularity test, then the Batcher network of the CPU's
+/// [`Network`](crate::model::lee::revise::Network) sorter ([`batcher`](crate::model::lee::revise::batcher))
+/// as `min` / `max` pairs and the trimmed sum in sorted order (as on the CPU). Named variables stay
+/// in registers; the generic version's `array<f32, n>` indexed by loop counters did not (2.6 of
+/// the 6.4 ms of the `mmse` pass at 2048², $K = 3$).
+fn revise_network(k: usize) -> String {
+    use std::fmt::Write;
+    let (n, r) = (k * k, (k / 2) as i32);
+    let mut w = String::from("// Revised centre relative to the observed one (generated by gpu::revise_network for K = ");
+    let _ = writeln!(w, "{k}): trimmed mean of the K x K wrapped differences if the centre is singular, else 0.");
+    w.push_str("fn revise(base: i32, w: i32, uc: vec2<f32>) -> f32 {\n");
+    for (i, (dy, dx)) in (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dy, dx))).enumerate() {
+        if dy == 0 && dx == 0 {
+            let _ = writeln!(w, "    var v{i} = 0.0; // the centre: exactly 0, as on the CPU");
+        } else {
+            let _ = writeln!(w, "    var v{i} = rel(u[u32(base + ({dy}) * w + ({dx}))], uc);");
+        }
+    }
+    let count = |op: &str| (0..n).map(|i| format!("select(0u, 1u, v{i} {op} 0.0)")).collect::<Vec<_>>().join(" + ");
+    let _ = writeln!(w, "    let le = {};", count("<="));
+    let _ = writeln!(w, "    let ge = {};", count(">="));
+    w.push_str("    let t = M.trim;\n    if (le > t && ge > t) {\n        return 0.0;\n    }\n");
+    let (cs, len) = crate::model::lee::revise::batcher(n);
+    for &(a, b) in &cs[..len] {
+        let _ = writeln!(w, "    {{ let a = min(v{a}, v{b}); v{b} = max(v{a}, v{b}); v{a} = a; }}");
+    }
+    w.push_str("    var sum = 0.0;\n");
+    for i in 0..n {
+        let _ = writeln!(w, "    sum = sum + select(0.0, v{i}, {i}u >= t && {i}u < {n}u - t);");
+    }
+    let _ = writeln!(w, "    return sum / f32({n}u - 2u * t);\n}}");
+    w
 }
 
 /// Offset lists of one window set, expanded on the host in the CPU's order.
@@ -360,6 +612,7 @@ fn as_f32_pairs<T: Float + Send + Sync + 'static>(arr: &[Complex<T>]) -> std::bo
 
 /// [`sar_filter`](crate::sar_filter) on the GPU with the native kernel: same input, output
 /// layout and algorithm, computed in $f\_{32}$ (see the [module docs](self)).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sar_filter_gpu<T, W: WindowSet>(
     window: &W,
     arr: &[Complex<T>],
@@ -375,6 +628,7 @@ where
 
 /// [`sar_filter_gpu`] that stops with [`Cancelled`] once `cancel` is set (checked between bands;
 /// a running band finishes).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sar_filter_gpu_cancellable<T, W: WindowSet>(
     window: &W,
     arr: &[Complex<T>],
@@ -387,11 +641,20 @@ where
     T: Float + Send + Sync + 'static,
 {
     let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2);
-    run(window, arr, rows, cols, gpu, band, cancel)
+    block_on(run(window, arr, rows, cols, gpu, band, cancel))
+}
+
+/// [`sar_filter_gpu`] as a future (the WebGPU entry point; natively the same work).
+pub async fn sar_filter_gpu_async<T, W: WindowSet>(window: &W, arr: &[Complex<T>], rows: usize, cols: usize, gpu: &Gpu) -> Array2<Selected>
+where
+    T: Float + Send + Sync + 'static,
+{
+    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2);
+    run(window, arr, rows, cols, gpu, band, &AtomicBool::new(false)).await.unwrap()
 }
 
 /// The kernel with an explicit band height (`band` output rows per dispatch).
-fn run<T, W: WindowSet>(
+async fn run<T, W: WindowSet>(
     window: &W,
     arr: &[Complex<T>],
     rows: usize,
@@ -406,7 +669,7 @@ where
     let (out_r, out_c) = W::interior(rows, cols);
     let mut out = Vec::with_capacity(out_r * out_c);
     bands(window, arr, rows, cols, gpu, band, None, cancel, |view| {
-        out.extend(view.chunks_exact(OUT_BYTES as usize).map(|b| {
+        out.par_extend(view.par_chunks_exact(OUT_BYTES as usize).map(|b| {
             let w = |k: usize| u32::from_ne_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
             let f = |k: usize| f32::from_bits(w(k)) as f64;
             Selected {
@@ -416,13 +679,16 @@ where
                 refined: w(6) as usize,
             }
         }))
-    })?;
+    })
+    .await?;
     Ok(Array2::from_shape_vec((out_r, out_c), out).unwrap())
 }
 
 /// Host data of the MMSE pass ([`lee2020_filter_gpu`]).
 struct MmseHost<'a> {
     pipeline: &'a wgpu::ComputePipeline,
+    /// `fringe_rows`, dispatched before `mmse` when the strip rule reads $\hat k$.
+    fringe: Option<&'a wgpu::ComputePipeline>,
     mparams: Vec<u8>,
     /// $\Omega$'s points, then every candidate strip (pairs).
     mlist: Vec<i32>,
@@ -432,20 +698,22 @@ struct MmseHost<'a> {
     table: Vec<f32>,
     /// $\vert\rho\vert$ raster in $f\_{32}$, $R \times C$.
     coherence: Option<Vec<f32>>,
+    /// Output planes per centre: 1 (phase) or 4 (phase, $b$, $\vert\rho\vert$, count | width index).
+    planes: u32,
 }
 
 /// The band loop shared by [`run`] and [`run_filter`]: uploads, the passes `phasor`,
 /// `coarse_step`, `refine_select` (and `mmse` when `mmse` is given) per band, and one readback
 /// per band of the last pass's records, handed to `sink` in row-major order.
 #[allow(clippy::too_many_arguments)]
-fn bands<T, W: WindowSet>(
+async fn bands<T, W: WindowSet>(
     window: &W,
     arr: &[Complex<T>],
     rows: usize,
     cols: usize,
     gpu: &Gpu,
     band: usize,
-    mmse: Option<&MmseHost>,
+    mmse: Option<&MmseHost<'_>>,
     cancel: &AtomicBool,
     mut sink: impl FnMut(&[u8]),
 ) -> Result<(), Cancelled>
@@ -458,6 +726,10 @@ where
     if out_r * out_c == 0 {
         return Ok(());
     }
+    #[cfg(feature = "progress")]
+    let (mut tm, t_all) = ([std::time::Duration::ZERO; 5], std::time::Instant::now());
+    #[cfg(feature = "progress")]
+    let t = std::time::Instant::now();
     let (dev, lists) = (&gpu.device, Lists::new(window));
     let z = as_f32_pairs(arr);
     let storage = |label, data: &[u8]| {
@@ -466,8 +738,7 @@ where
     let bytes = |v: &[u32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
     let words = |v: &[i32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
     let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
-    let atoms = storage("atoms", &words(&lists.atoms));
-    let atom_start = storage("atom_start", &bytes(&lists.atom_start));
+    let [coarse_p, select_p] = gpu.set_pipelines(&lists, e);
     let fine = storage("fine", &words(&lists.fine));
     let fine_start = storage("fine_start", &bytes(&lists.fine_start));
     let idw = storage("idw", &floats(&lists.idw));
@@ -476,7 +747,9 @@ where
         let mp = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mparams"), contents: &m.mparams, usage: wgpu::BufferUsages::UNIFORM });
         (mp, storage("mlist", &words(&m.mlist)), storage("table", &floats(&m.table)), storage("mstart", &bytes(&m.mstart)))
     });
-    let rec = if mmse.is_some() { FOUT_BYTES } else { OUT_BYTES };
+    let rec: u64 = mmse.map_or(OUT_BYTES, |m| 4 * m.planes as u64);
+    #[cfg(feature = "progress")]
+    { tm[0] += t.elapsed(); }
 
     for r0 in (0..out_r).step_by(band.max(1)) {
         if cancel.load(Ordering::Relaxed) {
@@ -484,6 +757,8 @@ where
         }
         // Output rows [r0, r0 + h) need the coarse map rows [cr0, cr1) (halo e, clipped to the
         // map: the valid-neighbours rule), which need the input rows [cr0, cr1 + 2e).
+        #[cfg(feature = "progress")]
+        let t = std::time::Instant::now();
         let h = band.min(out_r - r0);
         let (cr0, cr1) = (r0.saturating_sub(e), (r0 + h + e).min(out_r));
         let coarse_rows = cr1 - cr0;
@@ -504,39 +779,76 @@ where
             contents: &params,
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let zb = storage("z", z_band);
-        let scratch = |label, size: u64, extra: wgpu::BufferUsages| {
-            dev.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::STORAGE | extra, mapped_at_creation: false })
-        };
-        let u = scratch("u", 8 * n_in as u64, wgpu::BufferUsages::empty());
-        let cb = scratch("coarse", COARSE_BYTES * (coarse_rows * out_c) as u64, wgpu::BufferUsages::empty());
-        let ob = scratch("out", OUT_BYTES * (h * out_c) as u64, wgpu::BufferUsages::COPY_SRC);
+        use wgpu::BufferUsages as U;
+        // pooled per-band buffers (possibly larger than needed: bound with their exact sizes)
+        let z_size = z_band.len() as u64;
+        let zb = gpu.take("z", z_size, U::STORAGE | U::COPY_DST);
+        gpu.queue.write_buffer(&zb, 0, z_band);
+        let u_size = 8 * n_in as u64;
+        let u = gpu.take("u", u_size, U::STORAGE);
+        let cb_size = COARSE_BYTES * (coarse_rows * out_c) as u64;
+        let cb = gpu.take("coarse", cb_size, U::STORAGE);
+        let ob_size = OUT_BYTES * (h * out_c) as u64;
+        let ob = gpu.take("out", ob_size, U::STORAGE | U::COPY_SRC);
         let out_size = rec * (h * out_c) as u64;
-        let staging = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("staging"), size: out_size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
+        let staging = gpu.take("staging", out_size, U::MAP_READ | U::COPY_DST);
+        let sized = |b: &wgpu::Buffer, n: u64| (b.clone(), Some(n));
+        let (zb, u, cb, ob) = (sized(&zb, z_size), sized(&u, u_size), sized(&cb, cb_size), sized(&ob, ob_size));
+        let whole = |b: &wgpu::Buffer| (b.clone(), None);
+        let (params, fine, fine_start, idw) = (whole(&params), whole(&fine), whole(&fine_start), whole(&idw));
 
-        let bind = |p: &wgpu::ComputePipeline, entries: &[(u32, &wgpu::Buffer)]| {
-            let entries: Vec<_> = entries.iter().map(|(b, buf)| wgpu::BindGroupEntry { binding: *b, resource: buf.as_entire_binding() }).collect();
+        let bind = |p: &wgpu::ComputePipeline, entries: &[(u32, &(wgpu::Buffer, Option<u64>))]| {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(b, (buf, n))| wgpu::BindGroupEntry {
+                    binding: *b,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: buf, offset: 0, size: n.and_then(wgpu::BufferSize::new) }),
+                })
+                .collect();
             dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &p.get_bind_group_layout(0), entries: &entries })
         };
         let bg_phasor = bind(&gpu.phasor, &[(0, &params), (1, &zb), (2, &u)]);
-        let bg_coarse = bind(&gpu.coarse, &[(0, &params), (2, &u), (3, &atoms), (7, &atom_start), (8, &cb)]);
-        let bg_select = bind(&gpu.select, &[(0, &params), (2, &u), (4, &fine), (5, &fine_start), (6, &ob), (8, &cb), (9, &idw)]);
+        let bg_coarse = bind(&coarse_p, &[(0, &params), (2, &u), (8, &cb)]);
+        let rm_size = 4 * (coarse_rows * out_c) as u64;
+        let rmb = gpu.take("rmax", rm_size, U::STORAGE);
+        let rm = sized(&rmb, rm_size);
+        let bg_max = bind(&gpu.max_rows, &[(0, &params), (8, &cb), (10, &rm)]);
+        let bg_select = bind(&select_p, &[(0, &params), (2, &u), (4, &fine), (5, &fine_start), (6, &ob), (8, &cb), (9, &idw), (10, &rm)]);
         // the MMSE pass: coherence rows of the band (4-byte dummy without a raster) and the output
         let mmse_pass = mmse.zip(mm.as_ref()).map(|(m, (mp, mlist, table, mstart))| {
-            let coh = match &m.coherence {
-                Some(c) => storage("coherence", &floats(&c[cr0 * cols..cr0 * cols + n_in])),
-                None => storage("coherence", &[0; 4]),
-            };
-            let fb = scratch("fout", out_size, wgpu::BufferUsages::COPY_SRC);
-            let bg = bind(m.pipeline, &[(0, &params), (2, &u), (6, &ob), (10, mp), (11, mlist), (12, &coh), (13, table), (14, &fb), (15, mstart)]);
-            (m.pipeline, bg, fb)
+            let coh_size = if m.coherence.is_some() { 4 * n_in as u64 } else { 4 };
+            let coh = gpu.take("coherence", coh_size, U::STORAGE | U::COPY_DST);
+            if let Some(c) = &m.coherence {
+                gpu.queue.write_buffer(&coh, 0, &floats(&c[cr0 * cols..cr0 * cols + n_in]));
+            }
+            let fb = gpu.take("fout", out_size, U::STORAGE | U::COPY_SRC);
+            // fringe-rate row sums: input rows x centre columns (a 16-byte dummy without k)
+            let fr_size = if m.fringe.is_some() { 16 * (in_rows * out_c) as u64 } else { 16 };
+            let frb = gpu.take("fringe", fr_size, U::STORAGE);
+            let (coh, fb, frb) = (sized(&coh, coh_size), sized(&fb, out_size), sized(&frb, fr_size));
+            let (mp, mlist, table, mstart) = (whole(mp), whole(mlist), whole(table), whole(mstart));
+            let bg = bind(m.pipeline, &[(0, &params), (2, &u), (6, &ob), (10, &mp), (11, &mlist), (12, &coh), (13, &table), (14, &fb), (15, &mstart), (16, &frb)]);
+            let bg_fringe = m.fringe.map(|p| (p, bind(p, &[(0, &params), (2, &u), (16, &frb)])));
+            (m.pipeline, bg, fb, coh, frb, bg_fringe)
         });
 
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // debug: a start / end timestamp per pass (k = 0..4) when the device has them
+        #[cfg(feature = "progress")]
+        let qs = dev.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
+            dev.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 12 })
+        });
+        #[cfg(feature = "progress")]
+        let mut k = 0u32;
         let mut pass = |label, p: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, groups: (u32, u32)| {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+            #[cfg(feature = "progress")]
+            let timestamp_writes = qs.as_ref().map(|q| {
+                k += 1;
+                wgpu::ComputePassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(2 * k - 2), end_of_pass_write_index: Some(2 * k - 1) }
+            });
+            #[cfg(not(feature = "progress"))]
+            let timestamp_writes = None;
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes });
             pass.set_pipeline(p);
             pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
@@ -545,33 +857,132 @@ where
         let gx = groups.min(MAX_GROUPS);
         let centres = ((out_c as u32).div_ceil(SELECT_WG), (h as u32).div_ceil(SELECT_WG));
         pass("phasor", &gpu.phasor, &bg_phasor, (gx, groups.div_ceil(gx)));
-        pass("coarse", &gpu.coarse, &bg_coarse, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
-        pass("refine_select", &gpu.select, &bg_select, centres);
-        if let Some((p, bg, _)) = &mmse_pass {
+        pass("coarse", &coarse_p, &bg_coarse, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
+        pass("max_rows", &gpu.max_rows, &bg_max, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
+        pass("refine_select", &select_p, &bg_select, centres);
+        if let Some((p, bg, _, _, _, bgf)) = &mmse_pass {
+            if let Some((pf, bgf)) = bgf {
+                pass("fringe_rows", pf, bgf, ((out_c as u32).div_ceil(SELECT_WG), (in_rows as u32).div_ceil(SELECT_WG)));
+            }
             pass("mmse", p, bg, centres);
         }
-        let last = mmse_pass.as_ref().map_or(&ob, |(_, _, fb)| fb);
+        let last = mmse_pass.as_ref().map_or(&ob.0, |(_, _, fb, _, _, _)| &fb.0);
         enc.copy_buffer_to_buffer(last, 0, &staging, 0, out_size);
-        gpu.queue.submit([enc.finish()]);
+        #[cfg(feature = "progress")]
+        let ts = qs.as_ref().map(|q| {
+            let resolve = dev.create_buffer(&wgpu::BufferDescriptor { label: None, size: 96, usage: U::QUERY_RESOLVE | U::COPY_SRC, mapped_at_creation: false });
+            let read = dev.create_buffer(&wgpu::BufferDescriptor { label: None, size: 96, usage: U::MAP_READ | U::COPY_DST, mapped_at_creation: false });
+            enc.resolve_query_set(q, 0..12, &resolve, 0);
+            enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, 96);
+            read
+        });
+        let idx = gpu.queue.submit([enc.finish()]);
+        #[cfg(feature = "progress")]
+        let t = { tm[1] += t.elapsed(); std::time::Instant::now() };
 
-        staging.map_async(wgpu::MapMode::Read, .., |r| r.expect("GPU readback failed"));
-        dev.poll(wgpu::PollType::wait_indefinitely()).expect("GPU poll failed");
-        sink(&staging.get_mapped_range(..).expect("GPU readback not mapped"));
+        MapDone::start(dev, &staging, idx.clone()).await;
+        #[cfg(feature = "progress")]
+        let t = { tm[2] += t.elapsed(); std::time::Instant::now() };
+        #[cfg(feature = "progress")]
+        if let Some(read) = ts {
+            MapDone::start(dev, &read, idx).await;
+            let v: Vec<u64> = read.get_mapped_range(..).unwrap().chunks_exact(8).map(|b| u64::from_ne_bytes(b.try_into().unwrap())).collect();
+            let ms = |i: usize| (v[2 * i + 1].saturating_sub(v[2 * i])) as f64 * gpu.queue.get_timestamp_period() as f64 * 1e-6;
+            let used = (k as usize).min(6);
+            let names: &[&str] = match used {
+                6 => &["phasor", "coarse", "max_rows", "refine_select", "fringe_rows", "mmse"],
+                5 => &["phasor", "coarse", "max_rows", "refine_select", "mmse"],
+                _ => &["phasor", "coarse", "max_rows", "refine_select"],
+            };
+            let list: Vec<String> = (0..used.min(names.len())).map(|i| format!("{} {:.2} ms", names[i], ms(i))).collect();
+            eprintln!("[gpu] band rows {r0}..{}: {} (GPU timestamps)", r0 + h, list.join(", "));
+        }
+        sink(&staging.get_mapped_range(..out_size).expect("GPU readback not mapped"));
         staging.unmap();
+        gpu.give([zb.0, u.0, cb.0, ob.0, rm.0, staging]);
+        if let Some((_, _, fb, coh, frb, _)) = mmse_pass {
+            gpu.give([fb.0, coh.0, frb.0]);
+        }
+        #[cfg(feature = "progress")]
+        { tm[3] += t.elapsed(); }
     }
+    #[cfg(feature = "progress")]
+    eprintln!("[gpu] {rows}x{cols}, band {band}: host prep {:.1?}, buffers+encode+submit {:.1?}, gpu wait {:.1?}, readback+decode {:.1?}, total {:.1?}",
+        tm[0], tm[1], tm[2], tm[3], t_all.elapsed());
     Ok(())
+}
+
+/// Which results [`lee2020_filter_gpu_planes`] reads back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Outputs {
+    /// Only $\hat\psi\_x$: 4 bytes per centre read back.
+    PhaseOnly,
+    /// $\hat\psi\_x$, $b$, $\vert\rho\vert$, $n$ and the strip width: 16 bytes per centre.
+    #[default]
+    All,
+}
+
+impl Outputs {
+    const fn planes(self) -> u32 {
+        match self {
+            Self::PhaseOnly => 1,
+            Self::All => 4,
+        }
+    }
+}
+
+/// GPU result as row-major $f\_{32}$ / `u32` planes of the $(R - 2e) \times (C - 2e)$ centres,
+/// the fields of [`Filtered`] (empty except `phase` for [`Outputs::PhaseOnly`]). One plane per
+/// field is what the GPU writes, so no per-centre record is built on the host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FilteredPlanes {
+    /// Output rows $R - 2e$.
+    pub rows: usize,
+    /// Output columns $C - 2e$.
+    pub cols: usize,
+    /// $\hat\psi\_x \in (-\pi, \pi]$.
+    pub phase: Vec<f32>,
+    /// MMSE weight $b$.
+    pub b: Vec<f32>,
+    /// Coherence $\vert\rho\vert$ used.
+    pub rho: Vec<f32>,
+    /// Pixels in the sigma range.
+    pub count: Vec<u32>,
+    /// MMSE strip width (0 for $\Omega$ or without a strip rule).
+    pub width: Vec<f32>,
+}
+
+impl FilteredPlanes {
+    /// The records of the CPU API ([`Filtered`], widened to $f\_{64}$).
+    ///
+    /// # Panics
+    ///
+    /// If only the phase was read back.
+    pub fn to_filtered(&self) -> Array2<Filtered> {
+        assert_eq!(self.b.len(), self.phase.len(), "to_filtered needs Outputs::All");
+        let mut v = Vec::with_capacity(self.phase.len());
+        v.par_extend((0..self.phase.len()).into_par_iter().map(|i| Filtered {
+            phase: self.phase[i] as f64,
+            b: self.b[i] as f64,
+            rho: self.rho[i] as f64,
+            count: self.count[i],
+            width: self.width[i] as f64,
+        }));
+        Array2::from_shape_vec((self.rows, self.cols), v).unwrap()
+    }
 }
 
 /// The full filter ([`lee2020_filter`](crate::lee2020_filter)) on the GPU with the native kernel:
 /// the passes of [`sar_filter_gpu`] followed by the `mmse` pass, from $z$ to $\hat\psi\_x$ on the
-/// device and one readback of the 16-byte result per centre, in $f\_{32}$ (see the
-/// [module docs](self#the-mmse-pass)).
+/// device, in $f\_{32}$ (see the [module docs](self#the-mmse-pass)). Returns the CPU's records;
+/// [`lee2020_filter_gpu_planes`] is faster (no per-centre record, optionally phase only).
 ///
 /// # Panics
 ///
 /// As [`lee2020_filter`](crate::lee2020_filter): `coherence` of the wrong length, an unsupported
 /// revision side or one larger than $N$, or a trim leaving no value.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lee2020_filter_gpu<T, W: WindowSet>(
     window: &W,
     arr: &[Complex<T>],
@@ -591,6 +1002,7 @@ where
 /// [`lee2020_filter_gpu`] that stops with [`Cancelled`] once `cancel` is set (checked between
 /// bands; a running band finishes).
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lee2020_filter_gpu_cancellable<T, W: WindowSet>(
     window: &W,
     arr: &[Complex<T>],
@@ -605,13 +1017,55 @@ pub fn lee2020_filter_gpu_cancellable<T, W: WindowSet>(
 where
     T: Float + Send + Sync + 'static,
 {
+    lee2020_filter_gpu_planes(window, arr, coherence, rows, cols, noise, opts, gpu, Outputs::All, cancel).map(|p| p.to_filtered())
+}
+
+/// [`lee2020_filter_gpu_cancellable`] returning planes ([`FilteredPlanes`]): all fields or, with
+/// [`Outputs::PhaseOnly`], only $\hat\psi\_x$ (a quarter of the readback).
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn lee2020_filter_gpu_planes<T, W: WindowSet>(
+    window: &W,
+    arr: &[Complex<T>],
+    coherence: Option<&[f64]>,
+    rows: usize,
+    cols: usize,
+    noise: &NoiseStats,
+    opts: &FilterOptions,
+    gpu: &Gpu,
+    outputs: Outputs,
+    cancel: &AtomicBool,
+) -> Result<FilteredPlanes, Cancelled>
+where
+    T: Float + Send + Sync + 'static,
+{
     let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2);
-    run_filter(window, arr, coherence, rows, cols, noise, opts, gpu, band, cancel)
+    block_on(run_filter(window, arr, coherence, rows, cols, noise, opts, gpu, band, outputs, cancel))
+}
+
+/// [`lee2020_filter_gpu_planes`] as a future (the WebGPU entry point; natively the same work).
+#[allow(clippy::too_many_arguments)]
+pub async fn lee2020_filter_gpu_async<T, W: WindowSet>(
+    window: &W,
+    arr: &[Complex<T>],
+    coherence: Option<&[f64]>,
+    rows: usize,
+    cols: usize,
+    noise: &NoiseStats,
+    opts: &FilterOptions,
+    gpu: &Gpu,
+    outputs: Outputs,
+) -> FilteredPlanes
+where
+    T: Float + Send + Sync + 'static,
+{
+    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2);
+    run_filter(window, arr, coherence, rows, cols, noise, opts, gpu, band, outputs, &AtomicBool::new(false)).await.unwrap()
 }
 
 /// [`lee2020_filter_gpu_cancellable`] with an explicit band height.
 #[allow(clippy::too_many_arguments)]
-fn run_filter<T, W: WindowSet>(
+async fn run_filter<T, W: WindowSet>(
     window: &W,
     arr: &[Complex<T>],
     coherence: Option<&[f64]>,
@@ -621,8 +1075,9 @@ fn run_filter<T, W: WindowSet>(
     opts: &FilterOptions,
     gpu: &Gpu,
     band: usize,
+    outputs: Outputs,
     cancel: &AtomicBool,
-) -> Result<Array2<Filtered>, Cancelled>
+) -> Result<FilteredPlanes, Cancelled>
 where
     T: Float + Send + Sync + 'static,
 {
@@ -676,30 +1131,42 @@ where
     let mut mparams: Vec<u8> = [rho_max, scale, extra].iter().flat_map(|x| x.to_ne_bytes()).collect();
     let flags = [
         nodes, variant, (opts.centre == CentreValue::Revised) as u32, trim as u32, coherence.is_some() as u32,
-        omega_len, m as u32, rule.is_some() as u32, n_psi, n_k, rule_off, 0, 0,
+        omega_len, m as u32, rule.is_some() as u32, n_psi, n_k, rule_off, outputs.planes(), 0,
     ];
     mparams.extend(flags.iter().flat_map(|x| x.to_ne_bytes()));
     let host = MmseHost {
-        pipeline: gpu.mmse_pipeline(k),
+        pipeline: &gpu.mmse_pipeline(k).0,
+        fringe: rule.filter(|r| r.uses_fringe_rate()).map(|_| &gpu.mmse_pipeline(k).1),
         mparams,
         mlist,
         mstart,
         table: data,
         coherence: coherence.map(|c| c.par_iter().map(|&v| v as f32).collect()),
+        planes: outputs.planes(),
     };
-    let widths: Vec<f64> = rule.map_or(Vec::new(), |r| r.widths.to_vec());
+    let widths: Vec<f32> = rule.map_or(Vec::new(), |r| r.widths.iter().map(|&w| w as f32).collect());
 
     let (out_r, out_c) = W::interior(rows, cols);
-    let mut out = Vec::with_capacity(out_r * out_c);
+    let all = outputs == Outputs::All;
+    let n_all = if all { out_r * out_c } else { 0 };
+    let cap = |n: usize| Vec::<f32>::with_capacity(n);
+    let mut p = FilteredPlanes {
+        rows: out_r, cols: out_c, phase: cap(out_r * out_c), b: cap(n_all), rho: cap(n_all), count: Vec::with_capacity(n_all), width: cap(n_all),
+    };
+    // each band holds `planes` planes of h * out_c words
     bands(window, arr, rows, cols, gpu, band, Some(&host), cancel, |view| {
-        out.extend(view.chunks_exact(FOUT_BYTES as usize).map(|b| {
-            let w = |k: usize| u32::from_ne_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
-            let f = |k: usize| f32::from_bits(w(k)) as f64;
-            let (n, wi) = (w(3) & 0xffff, (w(3) >> 16) as usize);
-            Filtered { phase: f(0), b: f(1), rho: f(2), count: n, width: widths.get(wi).copied().unwrap_or(0.0) }
-        }))
-    })?;
-    Ok(Array2::from_shape_vec((out_r, out_c), out).unwrap())
+        let words = |k: usize, n: usize| view[4 * k * n..4 * (k + 1) * n].par_chunks_exact(4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()));
+        let n = view.len() / (4 * host.planes as usize);
+        p.phase.par_extend(words(0, n).map(f32::from_bits));
+        if all {
+            p.b.par_extend(words(1, n).map(f32::from_bits));
+            p.rho.par_extend(words(2, n).map(f32::from_bits));
+            p.count.par_extend(words(3, n).map(|w| w & 0xffff));
+            p.width.par_extend(words(3, n).map(|w| widths.get((w >> 16) as usize).copied().unwrap_or(0.0)));
+        }
+    })
+    .await?;
+    Ok(p)
 }
 
 #[cfg(test)]
@@ -847,24 +1314,6 @@ mod tests {
         }
     }
 
-    /// Also agrees with the Burn backend (both $f\_{32}$, different summation order).
-    #[test]
-    fn matches_burn_backend() {
-        let Some(g) = gpu() else { return };
-        let (rows, cols) = (60, 70);
-        let mut s = 11;
-        let noise: Vec<f64> = (0..rows * cols).map(|_| lcg(&mut s)).collect();
-        let z = image(rows, cols, 9, |x, y| 0.5 * x + 0.3 * y + 0.8 * noise[y as usize * cols + x as usize]);
-        let a = sar_filter_gpu(&*WINDOW11X11, &z, rows, cols, g);
-        let b = crate::sar_filter_burn(&*WINDOW11X11, &z, rows, cols, &crate::parallel::Device::wgpu(Default::default()));
-        let agree = |a: &&Selected, b: &&Selected| a.window == b.window && a.refined == b.refined && a.coarse.sector == b.coarse.sector;
-        let same = a.iter().zip(b.iter()).filter(|(a, b)| agree(a, b)).count();
-        assert!(same * 100 >= 98 * a.len(), "{same} of {}", a.len());
-        for (a, b) in a.iter().zip(b.iter()).filter(|(a, b)| agree(a, b)) {
-            assert!((a.magnitude - b.magnitude).abs() < TOL && (a.coarse.magnitude - b.coarse.magnitude).abs() < TOL);
-        }
-    }
-
     /// Banding does not change the result (bit for bit), for band heights that do and do not
     /// divide the number of output rows: the coarse halo of $e$ rows (clipped to the map) gives
     /// every band's IDW exactly the neighbours of the whole-image run.
@@ -874,9 +1323,9 @@ mod tests {
         let (rows, cols) = (53, 41);
         let z = image(rows, cols, 10, |x, y| 0.9 * x - 0.2 * y + (0.3 * x * y).sin());
         let stop = AtomicBool::new(false);
-        let whole = run(&*WINDOW11X11, &z, rows, cols, g, usize::MAX, &stop).unwrap();
+        let whole = block_on(run(&*WINDOW11X11, &z, rows, cols, g, usize::MAX, &stop)).unwrap();
         for band in [1, 2, 7, 43] {
-            assert_eq!(run(&*WINDOW11X11, &z, rows, cols, g, band, &stop).unwrap(), whole, "band {band}");
+            assert_eq!(block_on(run(&*WINDOW11X11, &z, rows, cols, g, band, &stop)).unwrap(), whole, "band {band}");
         }
     }
 
@@ -1026,9 +1475,37 @@ mod tests {
         let coh: Vec<f64> = (0..rows * cols).map(|k| 0.3 + 0.6 * ((k % 17) as f64 / 17.0)).collect();
         let noise = crate::noise::NoiseConfig::new(2.0).build();
         let (o, stop) = (FilterOptions::default(), AtomicBool::new(false));
-        let whole = run_filter(&*WINDOW9X9, &z, Some(&coh), rows, cols, &noise, &o, g, usize::MAX, &stop).unwrap();
+        let whole = block_on(run_filter(&*WINDOW9X9, &z, Some(&coh), rows, cols, &noise, &o, g, usize::MAX, Outputs::All, &stop)).unwrap();
         for band in [1, 3, 10, 38] {
-            assert_eq!(run_filter(&*WINDOW9X9, &z, Some(&coh), rows, cols, &noise, &o, g, band, &stop).unwrap(), whole, "band {band}");
+            assert_eq!(block_on(run_filter(&*WINDOW9X9, &z, Some(&coh), rows, cols, &noise, &o, g, band, Outputs::All, &stop)).unwrap(), whole, "band {band}");
+        }
+    }
+
+    /// Planes: phase-only equals the phase plane of the full readback, which equals the records,
+    /// and the pooled buffers (larger ones reused for a smaller image, then grown again) change
+    /// nothing, with or without a coherence raster.
+    #[test]
+    fn planes_phase_only_and_pool() {
+        let Some(g) = gpu() else { return };
+        let (noise, o) = (crate::noise::NoiseConfig::new(4.0).build(), FilterOptions::default());
+        let stop = AtomicBool::new(false);
+        let w = &crate::model::vieira::ADAPTIVE9;
+        let run = |rows: usize, cols: usize, coh: bool, out: Outputs| {
+            let z = image(rows, cols, 3, |x, y| 0.4 * x - 0.2 * y + (0.05 * x * y).sin());
+            let c: Vec<f64> = (0..rows * cols).map(|k| 0.3 + 0.6 * ((k % 17) as f64 / 17.0)).collect();
+            lee2020_filter_gpu_planes(w, &z, coh.then_some(&c[..]), rows, cols, &noise, &o, g, out, &stop).unwrap()
+        };
+        for coh in [false, true] {
+            let big = run(90, 110, coh, Outputs::All);
+            let small = run(40, 50, coh, Outputs::All);
+            let phase = run(40, 50, coh, Outputs::PhaseOnly);
+            assert_eq!((phase.b.len(), phase.count.len()), (0, 0));
+            assert_eq!(phase.phase, small.phase);
+            assert_eq!(run(90, 110, coh, Outputs::All), big);
+            assert_eq!(small, run(40, 50, coh, Outputs::All));
+            let z = image(40, 50, 3, |x, y| 0.4 * x - 0.2 * y + (0.05 * x * y).sin());
+            let c: Vec<f64> = (0..40 * 50).map(|k| 0.3 + 0.6 * ((k % 17) as f64 / 17.0)).collect();
+            assert_eq!(small.to_filtered(), lee2020_filter_gpu(w, &z, coh.then_some(&c[..]), 40, 50, &noise, &o, g));
         }
     }
 

@@ -1,0 +1,28 @@
+[package]
+name = "wasm"
+version = "0.1.0"
+edition = "2024"
+description = "WebAssembly bindings of the refined Lee filter: CPU (single or Web Worker threads) and WebGPU"
+
+[lib]
+name = "lee_filter"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lib = { path = "../../lib", features = ["gpu"] }
+num-complex = "0.4.6"
+ndarray = "0.17.2"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+wasm-bindgen-rayon = { version = "1.3", optional = true }
+
+[features]
+default = []
+## Multi-threaded CPU (rayon over Web Workers). Needs a nightly build with atomics (see build.sh)
+## and a cross-origin-isolated page (COOP/COEP headers).
+threads = ["dep:wasm-bindgen-rayon"]
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"

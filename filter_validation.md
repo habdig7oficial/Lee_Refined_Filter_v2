@@ -202,7 +202,19 @@ $f\_{32}$ (`gpu::lee2020_filter_gpu`, details in `optimizations.md` §21):
 | vieira 11×11, C, gpu | 18.4 ms | 73.6 ms |
 | vieira 11×11, A, gpu | 18.3 ms | 74.1 ms |
 
-- About 5.5× the rayon CPU; from Python at 2048²: 95 ms gpu vs 401 ms cpu.
+After the GPU host and kernel work (`optimizations.md` §22–23), idle Criterion run, same benchmark:
+
+| | 1024² | 2048² |
+|---|---|---|
+| vieira 9×9, C, rayon CPU | 92.5 ms | 361 ms |
+| vieira 9×9, C, **gpu** | **7.7 ms** | **31.1 ms** |
+| vieira 9×9, adaptive width (now the default), rayon CPU | 104 ms | 401 ms |
+| vieira 9×9, adaptive width, **gpu** | **9.9 ms** | **33.6 ms** |
+| vieira 11×11, C, gpu | 8.2 ms | 34.0 ms |
+| vieira 11×11, A, gpu | 8.3 ms | 33.7 ms |
+
+- About 5.5× the rayon CPU before that work, 11–13× after. From Python at 2048² (before): 95 ms
+  gpu vs 401 ms cpu.
 - **Same results to $f\_{32}$ rounding:** median $\vert\Delta\hat\psi\vert \approx 6 \times 10^{-8}$ rad.
   No centre of the Rust test images (every variant, centre value, window set and revision side)
   differs by more than $10^{-3}$ rad; on a 2048² image 16 of 4.2 M centres do (selection or
@@ -214,11 +226,14 @@ $f\_{32}$ (`gpu::lee2020_filter_gpu`, details in `optimizations.md` §21):
 
 | setting | default | why |
 |---|---|---|
-| MMSE variant | C `"complex"` | best variant in every case (§2); kept as the default for now, the others stay selectable with `variant=` |
+| MMSE variant | C `"complex"` | best variant in every case (§2); **final** (user, 2026-12-21); the others stay selectable with `variant=` for comparison |
 | centre in eq. 6 | `"revised"` | lower error in every case at equal residues (§3), for one 3×3 revision pass (about 8 ms rayon at 1024²) |
 | window set | vieira 9×9 | as accurate as 11×11 and the paper's windows, here and in `model_comparison.md`; the fastest |
+| MMSE strip width | adaptive (vieira 9×9 / 11×11) | per centre from $(\psi\_\xi, \hat k)$, held-out RMS error 1.5–2.5 % below fixed $w = 3$ on average, as good as the best fixed width per case, worst case +1.3 %; about +10 % run time; `width=` fixes it (`adaptive_width.md`) |
+| device (Python) | `"gpu"` | native WGSL kernels, falling back to `"cpu"` with a `RuntimeWarning` |
 
-The new default configuration, measured with the same script (row
+The tables below predate the adaptive strip width (they use $w = 3$); its effect is measured in
+`adaptive_width.md`. The new default configuration, measured with the same script (row
 `default: vieira 9x9, complex, revised centre` in `numbers.json`), residues / error std:
 
 | gentle fringes | $L = 1$, 0.3 | $L = 1$, 0.7 | $L = 1$, 0.9 | $L = 4$, 0.3 | $L = 4$, 0.7 | $L = 4$, 0.9 |

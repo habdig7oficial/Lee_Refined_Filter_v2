@@ -90,8 +90,6 @@ mod filter {
         fn side(&self) -> usize;
         fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
         fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
-        #[cfg(feature = "burn")]
-        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
         #[cfg(feature = "gpu")]
         fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
         /// [`lib::lee2020_filter_cancellable`] (CPU; `parallel` selects rayon).
@@ -100,7 +98,7 @@ mod filter {
         /// [`lib::gpu::lee2020_filter_gpu_cancellable`] (native WGSL kernel).
         #[cfg(feature = "gpu")]
         #[allow(clippy::too_many_arguments)]
-        fn lee2020_filter_gpu(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<Array2<Filtered>, Cancelled>;
+        fn lee2020_filter_gpu(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<lib::gpu::FilteredPlanes, Cancelled>;
     }
 
     /// `$call` on the window set itself, or wrapped in [`WithIdw`] when an IDW mode is given.
@@ -119,18 +117,15 @@ mod filter {
             with_idw!(self, idw, |m| lib::lee2020_filter_cancellable(m, arr, coherence, rows, cols, noise, opts, parallel, cancel))
         }
         #[cfg(feature = "gpu")]
-        fn lee2020_filter_gpu(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<Array2<Filtered>, Cancelled> {
-            with_idw!(self, idw, |m| lib::gpu::lee2020_filter_gpu_cancellable(m, arr, coherence, rows, cols, noise, opts, gpu, cancel))
+        fn lee2020_filter_gpu(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<lib::gpu::FilteredPlanes, Cancelled> {
+            // planes straight from the GPU: no per-centre records on the host
+            with_idw!(self, idw, |m| lib::gpu::lee2020_filter_gpu_planes(m, arr, coherence, rows, cols, noise, opts, gpu, lib::gpu::Outputs::All, cancel))
         }
         fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
             with_idw!(self, idw, |m| lib::sar_filter_cancellable(m, arr, rows, cols, cancel))
         }
         fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
             with_idw!(self, idw, |m| lib::sar_filter_par_cancellable(m, arr, rows, cols, block, cancel))
-        }
-        #[cfg(feature = "burn")]
-        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
-            with_idw!(self, idw, |m| lib::sar_filter_burn_cancellable(m, arr, rows, cols, dev, cancel))
         }
         #[cfg(feature = "gpu")]
         fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
@@ -153,15 +148,16 @@ mod filter {
         a.as_slice().map_err(|_| PyValueError::new_err("array must be C-contiguous (use numpy.ascontiguousarray)"))
     }
 
-    /// Error raised by `parallel=True` when the module was built without the `burn` feature.
-    #[cfg(not(feature = "burn"))]
-    fn no_burn<T>() -> PyResult<T> {
-        Err(PyValueError::new_err("parallel=True needs the module built with `--features burn` (or `gpu`)"))
+    /// Result of `lee2020_filter` per device: CPU records or GPU planes.
+    enum Res {
+        Cpu(Array2<Filtered>),
+        #[cfg(feature = "gpu")]
+        Gpu(lib::gpu::FilteredPlanes),
     }
 
     /// Execution targets of `sar_filter`, in fallback order:
-    /// $\text{gpu} \to \text{burn} \to \text{cpu} \to \text{single}$.
-    const DEVICES: [&str; 4] = ["gpu", "burn", "cpu", "single"];
+    /// $\text{gpu} \to \text{cpu} \to \text{single}$.
+    const DEVICES: [&str; 3] = ["gpu", "cpu", "single"];
 
     /// The native GPU kernel's context, created once; `None` if the module was built without
     /// `gpu` or no adapter works.
@@ -172,26 +168,6 @@ mod filter {
     }
     #[cfg(not(feature = "gpu"))]
     fn gpu_kernel() -> Option<&'static ()> { None }
-
-    /// Burn's wgpu device, probed once with a tiny `narrow_down_burn`; `None` if the module was
-    /// built without `gpu` or no adapter works.
-    #[cfg(feature = "gpu")]
-    fn gpu_device() -> Option<&'static lib::parallel::Device> {
-        static GPU: std::sync::OnceLock<Option<lib::parallel::Device>> = std::sync::OnceLock::new();
-        GPU.get_or_init(|| {
-            std::panic::catch_unwind(|| {
-                let d = lib::parallel::Device::wgpu(Default::default());
-                let z = numpy::ndarray::Array2::from_elem((11, 11), Complex64::new(1.0, 0.0));
-                static M: MaskList<11, { total_pre_count::<11>(PRE_THICKNESS) }> = mask_list!(11, STRIP_WIDTH);
-                lib::parallel::narrow_down_burn(&M, &z, &d);
-                d
-            })
-            .ok()
-        })
-        .as_ref()
-    }
-    #[cfg(not(feature = "gpu"))]
-    fn gpu_device() -> Option<&'static ()> { None }
 
     /// Outcome of [`run_with_fallback`].
     enum Run {
@@ -227,13 +203,6 @@ mod filter {
                     #[cfg(not(feature = "gpu"))]
                     Some(_) => None,
                     None => { why.push("gpu unavailable (module built without `gpu`, or no working adapter)".into()); continue; }
-                },
-                "burn" => match gpu_device() {
-                    #[cfg(feature = "gpu")]
-                    Some(g) => catch_unwind(AssertUnwindSafe(|| m.sar_filter_burn(data, rows, cols, g, idw, cancel))).ok(),
-                    #[cfg(not(feature = "gpu"))]
-                    Some(_) => None,
-                    None => { why.push("burn unavailable (module built without `gpu`, or no working adapter)".into()); continue; }
                 },
                 "cpu" => catch_unwind(AssertUnwindSafe(|| m.sar_filter_par(data, rows, cols, block, idw, cancel))).ok(),
                 _ => catch_unwind(AssertUnwindSafe(|| m.sar_filter(data, rows, cols, idw, cancel))).ok(),
@@ -532,7 +501,7 @@ mod filter {
         /// $\psi = \arg z = \operatorname{atan2}(\Im z, \Re z)$ per pixel.
         ///
         /// Rust Complex32 is Python Complex64 (`numpy.complex64`).
-        /// `parallel=True` runs it with Burn (GPU when built with `--features gpu`).
+        /// `parallel=True` runs it on all cores (rayon), bit-identical to the sequential version.
         #[pyfunction]
         #[pyo3(signature = (ptr, parallel = false))]
         fn gen_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<Complex32>, parallel: bool) -> PyResult<Bound<'py, PyArray2<f32>>> {
@@ -540,10 +509,7 @@ mod filter {
             let data = contiguous(&ptr)?;
 
             let res = if parallel {
-                #[cfg(feature = "burn")]
-                { lib::parallel::gen_phase(data, rows, cols, &lib::parallel::default_device()) }
-                #[cfg(not(feature = "burn"))]
-                { return no_burn(); }
+                lib::parallel::gen_phase(data, rows, cols)
             } else {
                 lib::interferogram::gen_phase(data, rows, cols)
             };
@@ -554,17 +520,14 @@ mod filter {
 
     /// $e^{j\psi} = \cos\psi + j\sin\psi$ per pixel.
     ///
-    /// `parallel=True` runs it with Burn (GPU when built with `--features gpu`).
+    /// `parallel=True` runs it on all cores (rayon), bit-identical to the sequential version.
     #[pyfunction]
     #[pyo3(signature = (ptr, parallel = false))]
     fn e_pow_phase<'py>(py: Python<'py>, ptr: PyReadonlyArray2<f32>, parallel: bool) -> PyResult<Bound<'py, PyArray2<Complex<f32>>>> {
         let matrix = ptr.as_array();
 
         let res = if parallel {
-            #[cfg(feature = "burn")]
-            { lib::parallel::e_pow_phase(&matrix, &lib::parallel::default_device()) }
-            #[cfg(not(feature = "burn"))]
-            { return no_burn(); }
+            lib::parallel::e_pow_phase(&matrix)
         } else {
             lib::e_pow_phase(&matrix)
         };
@@ -618,14 +581,12 @@ mod filter {
     /// input.
     ///
     /// `device` selects where it runs, falling back in the order
-    /// $\text{gpu} \to \text{burn} \to \text{cpu} \to \text{single}$ (with a `RuntimeWarning`) if it
+    /// $\text{gpu} \to \text{cpu} \to \text{single}$ (with a `RuntimeWarning`) if it
     /// fails:
     ///
     /// * `"gpu"` (default): native WGSL kernel on wgpu (`lib::gpu`), $e^{j\psi}$ computed on the
     ///   device, $f_{32}$; values within $\approx 10^{-5}$ of the CPU versions, decisions may differ
     ///   only on numerical near-ties.
-    /// * `"burn"`: the same selection as Burn `conv2d`s on wgpu, $f_{32}$ (slower; kept for
-    ///   comparison).
     /// * `"cpu"`: all cores (rayon) in tiles of `block` $= (b_h, b_w)$ centres, $f_{64}$,
     ///   bit-identical to `"single"`.
     /// * `"single"`: one thread, $f_{64}$.
@@ -1027,7 +988,7 @@ mod filter {
                 match gpu_kernel() {
                     #[cfg(feature = "gpu")]
                     Some(g) => match catch_unwind(AssertUnwindSafe(|| f.lee2020_filter_gpu(data, coh, rows, cols, stats, &opts, idw, g, &cancel))) {
-                        Ok(r) => return (r, None),
+                        Ok(r) => return (r.map(Res::Gpu), None),
                         Err(_) => why = Some("the gpu kernel failed"),
                     },
                     #[cfg(not(feature = "gpu"))]
@@ -1035,22 +996,44 @@ mod filter {
                     None => why = Some("gpu unavailable (module built without `gpu`, or no working adapter)"),
                 }
             }
-            (f.lee2020_filter(data, coh, rows, cols, stats, &opts, idw, device != "single", &cancel), why)
+            (f.lee2020_filter(data, coh, rows, cols, stats, &opts, idw, device != "single", &cancel).map(Res::Cpu), why)
         })?;
         if let Some(why) = why {
             let msg = std::ffi::CString::new(format!("lee2020_filter: {why}; fell back to \"cpu\"")).unwrap();
             PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), &msg, 1)?;
         }
         let r = r.map_err(|_| pyo3::exceptions::PyKeyboardInterrupt::new_err("lee2020_filter cancelled"))?;
-        let mut items: Vec<Bound<'py, PyAny>> = vec![
-            r.mapv(|v| v.phase).into_pyarray(py).into_any(),
-            r.mapv(|v| v.b).into_pyarray(py).into_any(),
-            r.mapv(|v| v.rho).into_pyarray(py).into_any(),
-            r.mapv(|v| v.count).into_pyarray(py).into_any(),
-        ];
-        if with_width {
-            items.push(r.mapv(|v| v.width).into_pyarray(py).into_any());
-        }
+        let items: Vec<Bound<'py, PyAny>> = match &r {
+            Res::Cpu(r) => {
+                let mut v = vec![
+                    r.mapv(|v| v.phase).into_pyarray(py).into_any(),
+                    r.mapv(|v| v.b).into_pyarray(py).into_any(),
+                    r.mapv(|v| v.rho).into_pyarray(py).into_any(),
+                    r.mapv(|v| v.count).into_pyarray(py).into_any(),
+                ];
+                if with_width {
+                    v.push(r.mapv(|v| v.width).into_pyarray(py).into_any());
+                }
+                v
+            }
+            #[cfg(feature = "gpu")]
+            Res::Gpu(p) => {
+                use rayon::prelude::*;
+                // f32 planes widened to the float64 arrays of the CPU path
+                let shape = (p.rows, p.cols);
+                let wide = |x: &[f32]| Array2::from_shape_vec(shape, x.par_iter().map(|&v| v as f64).collect()).unwrap();
+                let mut v = vec![
+                    wide(&p.phase).into_pyarray(py).into_any(),
+                    wide(&p.b).into_pyarray(py).into_any(),
+                    wide(&p.rho).into_pyarray(py).into_any(),
+                    Array2::from_shape_vec(shape, p.count.clone()).unwrap().into_pyarray(py).into_any(),
+                ];
+                if with_width {
+                    v.push(wide(&p.width).into_pyarray(py).into_any());
+                }
+                v
+            }
+        };
         pyo3::types::PyTuple::new(py, items)
     }
 
@@ -1140,7 +1123,6 @@ mod filter {
             .into_iter()
             .filter(|d| match *d {
                 "gpu" => gpu_kernel().is_some(),
-                "burn" => gpu_device().is_some(),
                 _ => true,
             })
             .collect()
