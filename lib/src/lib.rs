@@ -170,6 +170,156 @@ pub fn sar_filter_par_cancellable<T: Float + Send + Sync, W: WindowSet>(
     Ok(out)
 }
 
+/// Options of the full filter ([`lee2020_filter`]) besides the windows and the noise model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilterOptions {
+    /// Side $K$ of the centre revision ([`revise_sized`](model::lee::revise::revise_sized),
+    /// Sec. II-B): $K \in \{3, 5, 7, 9, 11\}$, at most the window side $N$; `None` skips the
+    /// revision ($\tilde\psi\_c = \psi\_c$). Default $3$, as the paper.
+    pub revise: Option<usize>,
+    /// Trim $t$ of the revision; `None` is $\lfloor K^2/4 \rfloor$ (the paper's rule for $3 \times 3$).
+    pub trim: Option<usize>,
+    /// Which centre phase eq. 6 filters ([`CentreValue`](model::mmse::CentreValue)); default the
+    /// revised centre (lower error in every case of `filter_validation.md`, one 3×3 pass).
+    pub centre: model::mmse::CentreValue,
+    /// Anchor, sigma-range centre and plane of the local mean
+    /// ([`MmseVariant`](model::mmse::MmseVariant)); default the complex-plane mean around $\varphi\_0$.
+    pub variant: model::mmse::MmseVariant,
+}
+
+impl Default for FilterOptions {
+    fn default() -> Self {
+        Self { revise: Some(3), trim: None, centre: model::mmse::CentreValue::Revised, variant: model::mmse::MmseVariant::Complex }
+    }
+}
+
+/// Phase $\psi = \arg z$ in $f\_{64}$ (sequential or rayon; same values).
+fn phase_f64<T: Float + Send + Sync>(arr: &[Complex<T>], rows: usize, cols: usize, par: bool) -> Array2<f64> {
+    use rayon::prelude::*;
+    let f = |z: &Complex<T>| z.arg().to_f64().unwrap();
+    let v: Vec<f64> = if par { arr.par_iter().map(f).collect() } else { arr.iter().map(f).collect() };
+    Array2::from_shape_vec((rows, cols), v).expect("Array dimensions do not match input lenght")
+}
+
+/// The full refined InSAR filter of Lee et al. (2020), on the CPU:
+///
+/// 1. $\psi = \arg z$;
+/// 2. revised centre $\tilde\psi\_c$ ([`revise_sized`](model::lee::revise::revise_sized), Sec. II-B),
+///    computed only when the variant or [`FilterOptions::centre`] uses it;
+/// 3. window selection (as [`sar_filter`]: coarse step, IDW, directional vs. $\Omega$), on the
+///    same $e^{j\psi}$ the MMSE stage reads;
+/// 4. sigma range and MMSE ([`mmse`](model::mmse), eqs. 3–7) with $(\psi\_\xi, \sigma\_v^2)$ from
+///    `noise` at $\vert\rho\vert$ = the `coherence` raster (row-major, $R \times C$) or, when `None`,
+///    the homogeneity $h\_{\hat q}$ of the chosen window.
+///
+/// Returns shape $(R - 2e, C - 2e)$ ([`Filtered`](model::mmse::Filtered): $\hat\psi\_x$, $b$,
+/// $\vert\rho\vert$, kept pixels); [`lee2020_filter_same`] pads first for an $(R, C)$ result.
+/// Sequential; [`lee2020_filter_par`] gives the same result in parallel, and
+/// `gpu::lee2020_filter_gpu` (feature `gpu`) the whole filter on the GPU in $f\_{32}$.
+///
+/// # Panics
+///
+/// If `coherence` has the wrong length, or the revision side is unsupported or larger than $N$.
+pub fn lee2020_filter<T: Float + Send + Sync, W: WindowSet>(
+    window: &W,
+    arr: &[Complex<T>],
+    coherence: Option<&[f64]>,
+    rows: usize,
+    cols: usize,
+    noise: &noise::NoiseStats,
+    opts: &FilterOptions,
+) -> Array2<model::mmse::Filtered> {
+    lee2020_filter_cancellable(window, arr, coherence, rows, cols, noise, opts, false, &AtomicBool::new(false)).unwrap()
+}
+
+/// Parallel [`lee2020_filter`] (rayon), bit-identical results.
+pub fn lee2020_filter_par<T: Float + Send + Sync, W: WindowSet>(
+    window: &W,
+    arr: &[Complex<T>],
+    coherence: Option<&[f64]>,
+    rows: usize,
+    cols: usize,
+    noise: &noise::NoiseStats,
+    opts: &FilterOptions,
+) -> Array2<model::mmse::Filtered> {
+    lee2020_filter_cancellable(window, arr, coherence, rows, cols, noise, opts, true, &AtomicBool::new(false)).unwrap()
+}
+
+/// [`lee2020_filter`] (`parallel = false`) or [`lee2020_filter_par`] (`true`) that stops with
+/// [`Cancelled`] once `cancel` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn lee2020_filter_cancellable<T: Float + Send + Sync, W: WindowSet>(
+    window: &W,
+    arr: &[Complex<T>],
+    coherence: Option<&[f64]>,
+    rows: usize,
+    cols: usize,
+    noise: &noise::NoiseStats,
+    opts: &FilterOptions,
+    parallel: bool,
+    cancel: &AtomicBool,
+) -> Result<Array2<model::mmse::Filtered>, Cancelled> {
+    use model::mmse;
+    if let Some(c) = coherence {
+        assert_eq!(c.len(), rows * cols, "coherence raster must have rows * cols elements");
+    }
+    if let Some(k) = opts.revise {
+        assert!(k <= W::SIDE, "revision side {k} exceeds the window side {}", W::SIDE);
+    }
+    let psi = phase_f64(arr, rows, cols, parallel);
+    let u: Vec<Complex64> = if parallel {
+        use rayon::prelude::*;
+        arr.par_iter().map(phasor).collect()
+    } else {
+        arr.iter().map(phasor).collect()
+    };
+    let u = Array2::from_shape_vec((rows, cols), u).unwrap();
+    let needs_revision = opts.variant.uses_revised_centre() || opts.centre == mmse::CentreValue::Revised;
+    let revised = match opts.revise {
+        Some(k) if needs_revision => Some(model::lee::revise::revise_sized(psi.view(), k, opts.trim, parallel, cancel)?.0),
+        _ => None,
+    };
+    let selected = if parallel {
+        let coarse = coarse::narrow_down_par_cancellable(window, &u, DEFAULT_BLOCK, cancel)?;
+        let refined = refine::refine_par_cancellable(window, &coarse, cancel)?;
+        select::select_par_cancellable(window, &u, &coarse, &refined, cancel)?
+    } else {
+        let coarse = coarse::narrow_down_all_cancellable(window, &u, cancel)?;
+        let refined = refine::refine_all_cancellable(window, &coarse, cancel)?;
+        select::select_all_cancellable(window, &u, &coarse, &refined, cancel)?
+    };
+    let inp = mmse::MmseInput {
+        psi: psi.view(),
+        phasors: u.view(),
+        reference: revised.as_ref().map_or(psi.view(), |r| r.view()),
+        coherence: coherence.map(|c| ndarray::ArrayView2::from_shape((rows, cols), c).unwrap()),
+    };
+    if parallel {
+        mmse::mmse_par_cancellable(window, inp, &selected, noise, opts.centre, opts.variant, cancel)
+    } else {
+        mmse::mmse_all_cancellable(window, inp, &selected, noise, opts.centre, opts.variant, cancel)
+    }
+}
+
+/// [`lee2020_filter`] / [`lee2020_filter_par`] on the image (and coherence raster) padded by $e$
+/// ([`pad_symmetric`]): shape $(R, C)$, one result per input pixel.
+#[allow(clippy::too_many_arguments)]
+pub fn lee2020_filter_same<T: Float + Send + Sync, W: WindowSet>(
+    window: &W,
+    arr: &[Complex<T>],
+    coherence: Option<&[f64]>,
+    rows: usize,
+    cols: usize,
+    noise: &noise::NoiseStats,
+    opts: &FilterOptions,
+    parallel: bool,
+) -> Array2<model::mmse::Filtered> {
+    let e = W::SIDE / 2;
+    let (padded, pr, pc) = pad_symmetric(arr, rows, cols, e);
+    let coh = coherence.map(|c| pad_symmetric(c, rows, cols, e).0);
+    lee2020_filter_cancellable(window, &padded, coh.as_deref(), pr, pc, noise, opts, parallel, &AtomicBool::new(false)).unwrap()
+}
+
 /// Runs `f` on `arr` padded symmetrically by $e = \lfloor N/2 \rfloor$ ([`pad_symmetric`]), so
 /// the filter's $(R + 2e - 2e) \times (C + 2e - 2e)$ output has one element per input pixel.
 fn same<T: Copy, R>(e: usize, arr: &[Complex<T>], rows: usize, cols: usize, f: impl FnOnce(&[Complex<T>], usize, usize) -> R) -> R {

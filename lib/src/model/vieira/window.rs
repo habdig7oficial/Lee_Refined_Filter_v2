@@ -70,3 +70,8 @@ pub const WINDOW11X11: Window<11, PRE_POINTS_11X11> = make_window!(11, 3.0);
 /// # $9 \times 9$ Pre Windows
 /// ![$9 \times 9$](../../../../window9x9_pre.png)
 pub const WINDOW9X9: Window<9, PRE_POINTS_9X9> = make_window!(9, 3.0);
+
+/// The default window set: vieira $9 \times 9$. Equally accurate as the paper's windows and as
+/// $11 \times 11$ in direction (`model_comparison.md`) and in the filtered phase
+/// (`filter_validation.md`), and the fastest on the CPU and in Burn.
+pub const DEFAULT_WINDOW: Window<9, PRE_POINTS_9X9> = WINDOW9X9;

@@ -7,6 +7,7 @@ mod filter {
     use numpy::ndarray::{Array2, ArrayView2};
     use lib::{mask_list, Cancelled, model::vieira::*};
     use lib::model::{lee::{LeeWindows, LEE2020}, windows::{IdwAngle, WindowSet, WithIdw}};
+    use lib::model::mmse::Filtered;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -93,6 +94,13 @@ mod filter {
         fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
         #[cfg(feature = "gpu")]
         fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
+        /// [`lib::lee2020_filter_cancellable`] (CPU; `parallel` selects rayon).
+        #[allow(clippy::too_many_arguments)]
+        fn lee2020_filter(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, parallel: bool, cancel: &AtomicBool) -> Result<Array2<Filtered>, Cancelled>;
+        /// [`lib::gpu::lee2020_filter_gpu_cancellable`] (native WGSL kernel).
+        #[cfg(feature = "gpu")]
+        #[allow(clippy::too_many_arguments)]
+        fn lee2020_filter_gpu(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<Array2<Filtered>, Cancelled>;
     }
 
     /// `$call` on the window set itself, or wrapped in [`WithIdw`] when an IDW mode is given.
@@ -107,6 +115,13 @@ mod filter {
 
     impl<W: WindowSet> DynFilter for W {
         fn side(&self) -> usize { W::SIDE }
+        fn lee2020_filter(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, parallel: bool, cancel: &AtomicBool) -> Result<Array2<Filtered>, Cancelled> {
+            with_idw!(self, idw, |m| lib::lee2020_filter_cancellable(m, arr, coherence, rows, cols, noise, opts, parallel, cancel))
+        }
+        #[cfg(feature = "gpu")]
+        fn lee2020_filter_gpu(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<Array2<Filtered>, Cancelled> {
+            with_idw!(self, idw, |m| lib::gpu::lee2020_filter_gpu_cancellable(m, arr, coherence, rows, cols, noise, opts, gpu, cancel))
+        }
         fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
             with_idw!(self, idw, |m| lib::sar_filter_cancellable(m, arr, rows, cols, cancel))
         }
@@ -367,7 +382,7 @@ mod filter {
     #[pymethods]
     impl PyMaskList {
         #[new]
-        #[pyo3(signature = (size = 11))]
+        #[pyo3(signature = (size = DEFAULT_SIZE))]
         fn new(size: usize) -> PyResult<Self> {
             lookup(size)
                 .map(|inner| Self { inner })
@@ -551,9 +566,9 @@ mod filter {
     /// `model` chooses the windows:
     ///
     /// * `"vieira"` (default): geometric strips and bow-tie sectors for any `size` $= N$ in
-    ///   `MaskList.supported_sizes()`; IDW on the doubled angle;
-    /// * `"lee"`: the windows of the paper (Figs. 1–3, see `LeeWindows`), $11 \times 11$ only;
-    ///   IDW as eq. 9 is printed (`"literal"`).
+    ///   `MaskList.supported_sizes()` (default $N = 9$); IDW on the doubled angle;
+    /// * `"lee"`: the windows of the paper (Figs. 1–3, see `LeeWindows`), $11 \times 11$ only
+    ///   (`size=None` or 11); IDW as eq. 9 is printed (`"literal"`).
     ///
     /// `idw` overrides the IDW averaging: `"literal"` ($\sum w e^{j\gamma}$, closest window, no
     /// wrap) or `"doubled"` ($\sum w e^{j2\gamma}$, halved); `None` keeps the model's default.
@@ -589,12 +604,12 @@ mod filter {
     ///   bit-identical to `"single"`.
     /// * `"single"`: one thread, $f_{64}$.
     #[pyfunction]
-    #[pyo3(signature = (ptr, size = 11, device = "gpu", block = lib::DEFAULT_BLOCK, same = false, model = "vieira", idw = None))]
+    #[pyo3(signature = (ptr, size = None, device = "gpu", block = lib::DEFAULT_BLOCK, same = false, model = "vieira", idw = None))]
     #[allow(clippy::too_many_arguments)]
     fn sar_filter<'py>(
         py: Python<'py>,
         ptr: PyReadonlyArray2<Complex32>,
-        size: usize,
+        size: Option<usize>,
         device: &str,
         block: (usize, usize),
         same: bool,
@@ -602,14 +617,22 @@ mod filter {
         idw: Option<&str>,
     ) -> PyResult<SelectedArrays<'py>> {
         let idw = parse_idw(idw)?;
+        run_filter(py, window_set(model, size)?, ptr, device, block, same, idw)
+    }
+
+    /// Default vieira window side: $9 \times 9$ (as accurate as the paper's windows and the
+    /// fastest; `model_comparison.md`, `filter_validation.md`).
+    const DEFAULT_SIZE: usize = 9;
+
+    /// The window set of `model` (`"vieira"` / `"lee"`) and `size` (`None`: 9 for vieira, 11 for
+    /// lee, the only size the paper's windows exist in).
+    fn window_set(model: &str, size: Option<usize>) -> PyResult<&'static dyn DynFilter> {
         match model {
-            "vieira" => run_filter(py, PyMaskList::new(size)?.inner.filter(), ptr, device, block, same, idw),
-            "lee" => {
-                if size != LeeWindows::SIDE {
-                    return Err(PyValueError::new_err(format!("model=\"lee\" has 11x11 windows only, got size={size}")));
-                }
-                run_filter(py, &LEE2020, ptr, device, block, same, idw)
-            }
+            "vieira" => Ok(PyMaskList::new(size.unwrap_or(DEFAULT_SIZE))?.inner.filter()),
+            "lee" => match size {
+                None | Some(LeeWindows::SIDE) => Ok(&LEE2020),
+                Some(s) => Err(PyValueError::new_err(format!("model=\"lee\" has 11x11 windows only, got size={s}"))),
+            },
             o => Err(PyValueError::new_err(format!("model must be \"vieira\" or \"lee\", got {o:?}"))),
         }
     }
@@ -846,6 +869,137 @@ mod filter {
             format!("NoiseStats(looks={}, distribution={:?}, lookup={}, xi={}, normalized={})",
                 c.looks, self.distribution(), c.lookup, c.xi, c.normalized)
         }
+    }
+
+    type FilteredArrays<'py> = (F64Array<'py>, F64Array<'py>, F64Array<'py>, Bound<'py, PyArray2<u32>>);
+
+    /// The full refined InSAR filter of Lee et al. (2020) (`lib::lee2020_filter`, or
+    /// `lib::gpu::lee2020_filter_gpu` with `device="gpu"`):
+    /// centre revision, window selection (coarse step, IDW, directional vs. $\Omega$), sigma range
+    /// and MMSE (eqs. 3–7).
+    ///
+    /// * `z`: complex interferogram (`complex64`), shape $(R, C)$;
+    /// * `noise`: a `NoiseStats` (number of looks, distribution, $\xi$); build it once and reuse it;
+    /// * `coherence`: optional $\vert\rho\vert$ raster of shape $(R, C)$; `None` uses the
+    ///   homogeneity $\vert\langle e^{j\psi}\rangle\vert$ of the chosen window;
+    /// * `size`, `model`, `idw`: the windows, as in `sar_filter` (default vieira 9×9);
+    /// * `revise`: side $K$ of the centre revision (3, 5, 7, 9 or 11, at most `size`), `None` to
+    ///   skip it; `trim`: its trim $t$ (default $\lfloor K^2/4 \rfloor$);
+    /// * `centre`: the phase eq. 6 filters, `"revised"` (default: the revised centre $\tilde\psi\_c$,
+    ///   lower error in every validation case at the cost of one 3×3 pass) or `"observed"`
+    ///   (Lee 2020's $\psi\_z$ as printed);
+    /// * `variant`: anchor / sigma-range centre / local mean (`lib::model::mmse::MmseVariant`):
+    ///   `"complex"` (default: around $\varphi\_0$, the phase of the 3×3 complex average, mean = phase
+    ///   of the phasor sum), `"anchor"` (around $\varphi\_0$, linear mean), `"literal"` (unwrap around
+    ///   $\varphi\_0$, range around the revised centre as Lee 2020 prints it) or `"centre"` (everything
+    ///   around the revised centre);
+    /// * `device`: `"cpu"` (rayon, default) or `"single"`, same results in $f\_{64}$; or `"gpu"`, the
+    ///   native WGSL kernel from $z$ to $\hat\psi\_x$ in $f\_{32}$ (phase within $\approx 10^{-6}$ rad of
+    ///   the CPU; a centre may differ more where a near-tie flips), falling back to `"cpu"` with a
+    ///   `RuntimeWarning` when no GPU is available;
+    /// * `same`: pad symmetrically first so the output is $(R, C)$.
+    ///
+    /// Returns `(phase, b, rho, count)`: $\hat\psi\_x \in (-\pi, \pi]$, the MMSE weight $b$, the
+    /// $\vert\rho\vert$ used and the number of window pixels in the sigma range, each of shape
+    /// $(R - 2e, C - 2e)$ (or $(R, C)$ with `same=True`).
+    #[pyfunction]
+    #[pyo3(signature = (z, noise, coherence = None, size = None, model = "vieira", idw = None, revise = Some(3), trim = None, centre = "revised", variant = "complex", device = "cpu", same = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn lee2020_filter<'py>(
+        py: Python<'py>,
+        z: PyReadonlyArray2<Complex32>,
+        noise: PyRef<'py, PyNoiseStats>,
+        coherence: Option<PyReadonlyArray2<f64>>,
+        size: Option<usize>,
+        model: &str,
+        idw: Option<&str>,
+        revise: Option<usize>,
+        trim: Option<usize>,
+        centre: &str,
+        variant: &str,
+        device: &str,
+        same: bool,
+    ) -> PyResult<FilteredArrays<'py>> {
+        use lib::model::mmse::{CentreValue, MmseVariant};
+        let variant = match variant {
+            "complex" => MmseVariant::Complex,
+            "anchor" => MmseVariant::Anchor,
+            "literal" => MmseVariant::Literal,
+            "centre" => MmseVariant::Centre,
+            o => return Err(PyValueError::new_err(format!("variant must be \"complex\", \"anchor\", \"literal\" or \"centre\", got {o:?}"))),
+        };
+        let idw = parse_idw(idw)?;
+        let f = window_set(model, size)?;
+        if !["gpu", "cpu", "single"].contains(&device) {
+            return Err(PyValueError::new_err(format!("device must be \"gpu\", \"cpu\" or \"single\" for lee2020_filter, got {device:?}")));
+        }
+        let centre = match centre {
+            "observed" => CentreValue::Observed,
+            "revised" => CentreValue::Revised,
+            o => return Err(PyValueError::new_err(format!("centre must be \"observed\" or \"revised\", got {o:?}"))),
+        };
+        if let Some(k) = revise {
+            if !REVISE_SIZES.contains(&k) || k > f.side() {
+                return Err(PyValueError::new_err(format!("revise must be one of {REVISE_SIZES:?} and at most size={}, or None; got {k}", f.side())));
+            }
+            if let Some(t) = trim && 2 * t >= k * k {
+                return Err(PyValueError::new_err(format!("trim {t} leaves no value of {}", k * k)));
+            }
+        }
+        let (rows, cols) = { let s = z.shape(); (s[0], s[1]) };
+        let data = contiguous(&z)?;
+        let coh = match &coherence {
+            Some(c) => {
+                if c.shape() != [rows, cols] {
+                    return Err(PyValueError::new_err(format!("coherence must have the shape of z {:?}, got {:?}", (rows, cols), c.shape())));
+                }
+                Some(contiguous(c)?)
+            }
+            None => None,
+        };
+        let opts = lib::FilterOptions { revise, trim, centre, variant };
+        let stats = &noise.inner;
+        let (pz, pc);
+        let (data, coh, rows, cols) = if same {
+            let e = f.side() / 2;
+            let (v, r, c) = lib::pad_symmetric(data, rows, cols, e);
+            pz = v;
+            pc = coh.map(|c| lib::pad_symmetric(c, rows, cols, e).0);
+            (&pz[..], pc.as_deref(), r, c)
+        } else {
+            (data, coh, rows, cols)
+        };
+        let cancel = AtomicBool::new(false);
+        // "gpu": the native kernel, falling back to "cpu" (with a RuntimeWarning) when the module
+        // was built without `gpu`, no adapter works, or the kernel panics
+        let (r, why) = interruptible(py, &cancel, || {
+            use std::panic::{catch_unwind, AssertUnwindSafe};
+            let mut why = None;
+            if device == "gpu" {
+                match gpu_kernel() {
+                    #[cfg(feature = "gpu")]
+                    Some(g) => match catch_unwind(AssertUnwindSafe(|| f.lee2020_filter_gpu(data, coh, rows, cols, stats, &opts, idw, g, &cancel))) {
+                        Ok(r) => return (r, None),
+                        Err(_) => why = Some("the gpu kernel failed"),
+                    },
+                    #[cfg(not(feature = "gpu"))]
+                    Some(_) => {}
+                    None => why = Some("gpu unavailable (module built without `gpu`, or no working adapter)"),
+                }
+            }
+            (f.lee2020_filter(data, coh, rows, cols, stats, &opts, idw, device != "single", &cancel), why)
+        })?;
+        if let Some(why) = why {
+            let msg = std::ffi::CString::new(format!("lee2020_filter: {why}; fell back to \"cpu\"")).unwrap();
+            PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), &msg, 1)?;
+        }
+        let r = r.map_err(|_| pyo3::exceptions::PyKeyboardInterrupt::new_err("lee2020_filter cancelled"))?;
+        Ok((
+            r.mapv(|v| v.phase).into_pyarray(py),
+            r.mapv(|v| v.b).into_pyarray(py),
+            r.mapv(|v| v.rho).into_pyarray(py),
+            r.mapv(|v| v.count).into_pyarray(py),
+        ))
     }
 
     /// Sorting algorithms available to `revise_center`.

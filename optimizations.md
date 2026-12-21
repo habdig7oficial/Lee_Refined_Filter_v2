@@ -263,10 +263,95 @@ runtime dispatch) were measured on the whole revision of a 1024² image, one thr
 | insertion | 74.0 | 224.2 | 588.8 | 1241.1 | 2265.9 |
 | Batcher network (compile-time, branchless) | **56.3** | **109.2** | **254.7** | 533.1 | 754.4 |
 | two quickselects + sum ($O(n)$) | 80.9 | 208.3 | 317.1 | **414.9** | **540.8** |
+| rayon, Batcher network | 8.6 | **16.8** | **39.1** | **82.1** | **118.6** |
+| rayon, Rust `sort` | 8.5 | 24.5 | 66.2 | 95.3 | 147.5 |
 
-Network up to 7×7, selection from 9×9 (Python `sorter="auto"`). With rayon the 3×3 revision
-takes 8.6 ms. Measured per window in isolation, the ranking at $n = 9$ differs (insertion and
-`sort` faster than the network), so the defaults follow the full-kernel numbers.
+- **Default:** network up to 7×7 (`DefaultSorter`), selection from 9×9 (Python `sorter="auto"`).
+- **Rayon:** only the network and `sort` were measured. The network is also fastest there from
+  5×5 up; at 3×3 the two are equal.
+- **Isolated sort:** measured per window in isolation, the ranking at $n = 9$ differs (insertion
+  and `sort` faster than the network), so the defaults follow the full-kernel numbers.
+
+### Visual check and how often the centre is revised
+
+`scripts/revise_check.py` writes the maps of revised centres to `docs/revise/`. Revised centres
+are spread evenly over noisy areas, smooth coherent patches are left alone, and there are no
+seams or fringe-edge artefacts.
+
+The share of revised centres has a closed form in two limits. It depends on the noise, because
+the window is unwrapped **around the centre**:
+
+| input | 3×3 measured | 3×3 theory | 5×5 measured | 5×5 theory |
+|---|---|---|---|---|
+| i.i.d. Gaussian phase noise, $\sigma = 0.5$ | 44.4 % | $2t/n = 4/9 = 44.4$ % | 48.1 % | $12/25 = 48.0$ % |
+| uniform phase (no coherence) | 7.05 % | $2P(B \le t-1) = 7.03$ % | 0.65 % | 0.66 % |
+| linear ramp, no noise | 0 | 0 | 0 | 0 |
+| `phi_raster_noisy` (128²) | 39.8 % | | 39.5 % | |
+| `swiss_alps`, 512² crop (rows 4000–4511, cols 5000–5511) | 37.8 % | | 41.1 % | |
+
+- **Moderate noise** (spread well below $\pi$): unwrapping changes nothing, so the centre's rank
+  among the $n$ values is uniform, and it falls in the trimmed tails with probability $2t/n$.
+- **Uniform phase:** each neighbour lands below the centre with probability $\frac12$, so the
+  rank is $1 + B$, $B \sim \mathrm{Bin}(n - 1, \frac12)$, which is concentrated at the median.
+  Pure noise is therefore rarely revised: 7 % for 3×3, under 1 % for 5×5.
+- **Real data:** the two images sit near the moderate-noise value. In `swiss_alps` the 3×3 share
+  barely depends on the coherence map (38.6 % at coherence 0–0.2, 34.9 % at 0.8–1).
+
+So the rule is a robust local smoother for moderate noise (median change of a revised centre
+0.3–0.5 rad), not a detector of rare corrupted pixels.
+
+## 20. MMSE stage (sigma range + eqs. 6–7)
+
+`lib/src/model/mmse.rs`, measured in `filter_validation.md` → Speed.
+
+- **One branch-free pass per centre:** the sigma-range test becomes a $0/1$ factor on the
+  accumulators $n$, $\sum d$, $\sum d^2$ (and $\sum e^{j\psi}$ for variant C), so the loop over the
+  window's point list does not depend on the data. Variance in the same pass
+  ($\frac1n\sum d^2 - \bar d^2$; $\vert d \vert \le \pi$, so no cancellation problem at these sizes).
+- **Phasors computed once and shared:** the pipeline computes $e^{j\psi}$ once; the coarse step,
+  the IDW, the selection and the MMSE (for $\varphi\_0$ and the complex mean) all read it.
+  $\varphi\_0$ costs 9 additions and one `atan2` per centre, no trigonometry per neighbour.
+- **The variant is a const generic of the kernel** (`kernel::<W, COMPLEX>`), dispatched once per
+  centre, so variants without the phasor sum do not pay for it.
+- **The revision is skipped when unused:** variants B and C never read $\tilde\psi\_c$ unless eq. 6
+  is given it, which saves the 3×3 sort pass (about 8 ms rayon / 60 ms single at 1024²).
+- **One table lookup per centre** for $(\psi\_\xi, \sigma\_v^2)$ (`NoiseStats`, built once per image).
+
+Cost: the full filter is about 1.35× the window selection alone (vieira 11×11, rayon,
+1024²: 75 → 102 ms).
+
+## 21. Full filter on the GPU (native WGSL)
+
+`lib/src/gpu/mmse.wgsl`, `gpu::lee2020_filter_gpu`; details in the `gpu` module docs (The MMSE pass).
+
+- **One extra pass, no extra transfer:** after `refine_select`, an `mmse` pass per centre reads the
+  selection record and the phasors already on the device and writes 16 bytes
+  ($\hat\psi\_x, b, \vert\rho\vert, n$). Only that is read back, instead of the 28-byte selection
+  record, so the full filter is **no slower than the selection alone**: 2048², vieira 9×9,
+  67 ms vs 71 ms (same session), 5.5× the rayon CPU filter (373 ms). 1024²: 16.8 ms vs 93 ms.
+- **No absolute phase on the device:** every angle is $\arg(u\_k \bar A)$ relative to the anchor
+  phasor, which is exactly the CPU's wrapped difference; no $\psi$ buffer, no `atan2` per pixel
+  for $\psi$, one `atan2` per kept pixel.
+- **Revision by rank counting** instead of a sorting network: $O(n^2)$ comparisons (81 for 3×3),
+  no data-dependent swaps; $K$ is compiled into the shader (one pipeline per $K$, built on first
+  use) so the rank array has a fixed size.
+- **Noise table on the device:** the CPU's 4 Hermite arrays as $f\_{32}$, same index map.
+- **Pitfall:** $\arg(u\_c \bar u\_c) \ne 0$ after `fma` contraction ($\pm 10^{-8}$); it flipped the
+  rank test at 11 % of the centres until $d\_c$ was pinned to $0$.
+
+Agreement: median $\vert\Delta\hat\psi\vert \approx 6 \times 10^{-8}$ rad; 0 centres off by
+$> 10^{-3}$ rad on the test images (all variants, centre values, window sets, revision sides),
+16 of 4.2 M on a 2048² image.
+
+| lee2020_filter, Criterion | 1024² | 2048² |
+|---|---|---|
+| vieira 9×9 C, cpu (rayon) | 93.1 ms | 373 ms |
+| vieira 9×9 C, gpu | **16.8 ms** | **67.3 ms** |
+| vieira 11×11 C, gpu | 18.4 ms | 73.6 ms |
+| vieira 11×11 A (with revision), gpu | 18.3 ms | 74.1 ms |
+
+The CPU rows of this run were about 10 % slower than the earlier run in
+`filter_validation.md` (85.3 / 332 ms) with no CPU code changed: machine noise.
 
 ## Current timings
 
@@ -307,7 +392,11 @@ The IDW adds about 0.77 s single / 115 ms cpu / 19 ms native GPU.
   $m/4 + 1$ strips of the winning sector (6 for $N = 11$) with $h\_q$, as Chao 2012 scored all
   windows. That adds about $6 \times 33$ reads per centre.
 - **GPU output record:** pack it from 28 to about 12 bytes per centre (sector 2 bits, windows
-  `u8`, magnitudes `f16` or `f32`). Transfers dominate the GPU time.
+  `u8`, magnitudes `f16` or `f32`). Transfers dominate the GPU time. For the full filter the
+  record is already 16 bytes; returning only $\hat\psi\_x$ (4 bytes) when $b$, $\vert\rho\vert$, $n$
+  are not wanted would cut the readback 4×.
+- **GPU full filter, phase input:** the host could upload $e^{j\psi}$ or $\psi$ as `f16` pairs, or
+  the GPU could keep $z$ across calls; the upload (8 B/pixel) is now the larger transfer.
 - **GPU buffers:** keep them alive between calls, and overlap the upload / readback of
   consecutive bands.
 - **GPU IDW:** `refine_select` reads the 121 neighbours' 16-byte coarse records twice (once for

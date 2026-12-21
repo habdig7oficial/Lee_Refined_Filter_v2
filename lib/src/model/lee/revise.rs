@@ -71,12 +71,32 @@
 //! | [`Insertion`] | 74.0 | 224.2 | 588.8 | 1241.1 | 2265.9 |
 //! | [`Network`] | **56.3** | **109.2** | **254.7** | 533.1 | 754.4 |
 //! | [`Select`] | 80.9 | 208.3 | 317.1 | **414.9** | **540.8** |
+//! | rayon, [`Network`] | 8.6 | **16.8** | **39.1** | **82.1** | **118.6** |
+//! | rayon, [`StdSort`] | 8.5 | 24.5 | 66.2 | 95.3 | 147.5 |
 //!
 //! The network is fastest up to $7 \times 7$ ([`DefaultSorter`]); from $9 \times 9$ the $O(n)$
 //! [`Select`] wins, since only two ranks and a sum are needed. With rayon the $3 \times 3$ revision
 //! takes 8.6 ms (network or `std`). Measured per window in isolation (1024 random windows) the
 //! ranking at $n = 9$ differs (insertion and `std` about 13 µs, network 34 µs), so the defaults
 //! follow the full-kernel numbers above, which are what the filter pays.
+//!
+//! # How often the centre is revised
+//!
+//! The window is unwrapped around the centre, so the share of revised centres depends on the
+//! noise. With $n = K^2$ and $t$ the trim:
+//!
+//! * **moderate i.i.d. noise** (spread well below $\pi$): the centre's rank is uniform, so it is
+//!   revised with probability $\frac{2t}{n}$ ($\frac49$ for $3 \times 3$, $\frac{12}{25}$ for
+//!   $5 \times 5$);
+//! * **uniform phase:** every neighbour lies below the centre with probability $\frac12$, the rank
+//!   is $1 + B$ with $B \sim \mathrm{Bin}(n - 1, \frac12)$, and the probability is
+//!   $2 P(B \le t - 1)$ (7.0 % for $3 \times 3$, 0.66 % for $5 \times 5$);
+//! * **a noise-free linear ramp:** the centre is the median and is never revised.
+//!
+//! All three are reproduced by `scripts/revise_check.py` to within 0.05 points. The real images
+//! (`phi_raster_noisy`, a `swiss_alps` crop) revise 38–41 %, close to the moderate-noise value:
+//! the rule acts as a robust local smoother, not as a detector of rare outliers. Maps:
+//! `docs/revise/`.
 //!
 //! On the GPU (Step 5) the [`Network`] is the variant to port: a fixed sequence of min/max
 //! operations, no data-dependent branches.
@@ -354,6 +374,36 @@ pub fn revise_par_cancellable<const K: usize, const N: usize, S: Sorter>(
     }
     let (val, mask): (Vec<f64>, Vec<bool>) = out.into_iter().unzip();
     Ok((Array2::from_shape_vec((out_r, out_c), val).unwrap(), Array2::from_shape_vec((out_r, out_c), mask).unwrap()))
+}
+
+/// Window sides $K$ with a compiled revision kernel ([`revise_sized`]).
+pub const REVISE_SIZES: [usize; 5] = [3, 5, 7, 9, 11];
+
+/// Revision with the side $K$ chosen at run time, using the fastest sorter measured for that
+/// size: [`Network`] for $K \le 7$, [`Select`] for $K \ge 9$ (table above). `parallel` selects
+/// [`revise_par_cancellable`] over [`revise_all_cancellable`]; both give the same result.
+///
+/// # Panics
+///
+/// If $K \notin$ [`REVISE_SIZES`].
+pub fn revise_sized(psi: ArrayView2<f64>, k: usize, trim: Option<usize>, parallel: bool, cancel: &AtomicBool) -> Result<Revised, Cancelled> {
+    macro_rules! run {
+        ($k:literal, $n:literal, $s:ty) => {
+            if parallel {
+                revise_par_cancellable::<$k, $n, $s>(psi, trim, cancel)
+            } else {
+                revise_all_cancellable::<$k, $n, $s>(psi, trim, cancel)
+            }
+        };
+    }
+    match k {
+        3 => run!(3, 9, Network),
+        5 => run!(5, 25, Network),
+        7 => run!(7, 49, Network),
+        9 => run!(9, 81, Select),
+        11 => run!(11, 121, Select),
+        _ => panic!("revision window side must be one of {REVISE_SIZES:?}, got {k}"),
+    }
 }
 
 #[cfg(test)]

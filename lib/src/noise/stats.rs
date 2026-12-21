@@ -186,6 +186,18 @@ impl NoiseStats {
     }
 }
 
+impl NoiseStats {
+    /// The lookup table: its own in table mode; in direct mode one is built (the GPU kernel
+    /// cannot run the root search and integrals per pixel, so it always interpolates).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn table(&self) -> std::borrow::Cow<'_, NoiseTable> {
+        match &self.source {
+            Source::Table(t) => std::borrow::Cow::Borrowed(t),
+            Source::Direct(m) => std::borrow::Cow::Owned(NoiseTable::build(&**m, self.config.xi, self.config.normalized)),
+        }
+    }
+}
+
 /// Same domain as the table: $\vert\rho\vert \in [0, 0.999]$.
 fn clamp(rho: f64) -> f64 {
     rho.abs().min(NoiseTable::RHO_MAX)

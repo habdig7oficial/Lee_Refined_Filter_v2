@@ -1,5 +1,5 @@
 //! End-to-end [`lib::sar_filter`] (premask direction + IDW refinement + directional / $\Omega$
-//! selection) on every backend, for vieira's windows and the paper's (`LEE2020`), plus the IDW
+//! selection) on every backend, for vieira's windows (11×11 and 9×9) and the paper's (`LEE2020`), plus the IDW
 //! refinement alone (`cargo bench -p app`):
 //!
 //! * `single_thread`: [`lib::sar_filter`], one core, $f_{64}$;
@@ -17,7 +17,7 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use lib::gpu::{Gpu, sar_filter_gpu};
 use lib::model::lee::LEE2020;
-use lib::model::vieira::WINDOW11X11;
+use lib::model::vieira::{WINDOW9X9, WINDOW11X11};
 use lib::model::windows::WindowSet;
 use lib::parallel::Device;
 use num_complex::Complex;
@@ -41,10 +41,11 @@ fn image(size: usize) -> Vec<Complex<f32>> {
 
 fn bench(c: &mut Criterion) {
     bench_model(c, "sar_filter 11x11", &*WINDOW11X11);
+    bench_model(c, "sar_filter 9x9", &*WINDOW9X9);
     bench_model(c, "sar_filter lee2020", &LEE2020);
 }
 
-/// The 4 backends on one window set (vieira's `WINDOW11X11`, or the paper's `LEE2020`, each with
+/// The 4 backends on one window set (vieira's `WINDOW11X11` / `WINDOW9X9`, or the paper's `LEE2020`, each with
 /// its default IDW).
 fn bench_model<W: WindowSet>(c: &mut Criterion, name: &str, w: &W) {
     let burn = Device::wgpu(Default::default());
@@ -95,5 +96,50 @@ fn bench_refine(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench, bench_refine);
+/// The full filter ([`lib::lee2020_filter`], CPU): revision (when the variant uses it), window
+/// selection and sigma range + MMSE, $L = 4$ Lee noise table built once outside the timing.
+/// Compared with the `sar_filter` groups this gives the cost of the MMSE stage.
+fn bench_full(c: &mut Criterion) {
+    use lib::model::mmse::MmseVariant;
+    let noise = lib::noise::NoiseConfig::new(4.0).build();
+    let gpu = Gpu::new().expect("no GPU adapter");
+    let mut g = c.benchmark_group("lee2020_filter");
+    g.sample_size(10);
+    for size in [1024usize, 2048] {
+        let z = image(size);
+        let (r, cl) = <lib::model::vieira::Window<11, { lib::model::vieira::PRE_POINTS_11X11 }> as WindowSet>::interior(size, size);
+        g.throughput(Throughput::Elements((r * cl) as u64));
+        for (name, variant) in [("complex", MmseVariant::Complex), ("literal", MmseVariant::Literal)] {
+            let opts = lib::FilterOptions { variant, ..Default::default() };
+            g.bench_with_input(BenchmarkId::new(format!("vieira11 {name} single_thread"), size), &z, |b, z| {
+                b.iter(|| black_box(lib::lee2020_filter(&*WINDOW11X11, z, None, size, size, &noise, &opts)))
+            });
+            g.bench_with_input(BenchmarkId::new(format!("vieira11 {name} cpu"), size), &z, |b, z| {
+                b.iter(|| black_box(lib::lee2020_filter_par(&*WINDOW11X11, z, None, size, size, &noise, &opts)))
+            });
+        }
+        let opts = lib::FilterOptions::default();
+        g.bench_with_input(BenchmarkId::new("vieira9 complex cpu", size), &z, |b, z| {
+            b.iter(|| black_box(lib::lee2020_filter_par(&*WINDOW9X9, z, None, size, size, &noise, &opts)))
+        });
+        g.bench_with_input(BenchmarkId::new("lee complex cpu", size), &z, |b, z| {
+            b.iter(|| black_box(lib::lee2020_filter_par(&LEE2020, z, None, size, size, &noise, &opts)))
+        });
+        // native WGSL kernel, z to the filtered phase on the device (pipelines compiled on warm-up)
+        lib::gpu::lee2020_filter_gpu(&*WINDOW9X9, &z, None, size, size, &noise, &opts, &gpu);
+        g.bench_with_input(BenchmarkId::new("vieira9 complex gpu", size), &z, |b, z| {
+            b.iter(|| black_box(lib::gpu::lee2020_filter_gpu(&*WINDOW9X9, z, None, size, size, &noise, &opts, &gpu)))
+        });
+        let lit = lib::FilterOptions { variant: MmseVariant::Literal, ..opts };
+        g.bench_with_input(BenchmarkId::new("vieira11 literal gpu", size), &z, |b, z| {
+            b.iter(|| black_box(lib::gpu::lee2020_filter_gpu(&*WINDOW11X11, z, None, size, size, &noise, &lit, &gpu)))
+        });
+        g.bench_with_input(BenchmarkId::new("vieira11 complex gpu", size), &z, |b, z| {
+            b.iter(|| black_box(lib::gpu::lee2020_filter_gpu(&*WINDOW11X11, z, None, size, size, &noise, &opts, &gpu)))
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(benches, bench, bench_refine, bench_full);
 criterion_main!(benches);

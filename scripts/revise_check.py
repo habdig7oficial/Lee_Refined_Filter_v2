@@ -4,11 +4,16 @@ r"""Visual check of Step 3 (revised centre estimate, `filter.revise_center`), K 
     binds/python/.env/bin/python scripts/revise_check.py
 
 Writes ``docs/revise/revise_{phi_raster_noisy,swiss_alps}.png`` and prints the numbers quoted in
-``optimizations.md`` (section 19). Theory for the revised fraction: on pure noise the centre's
-rank among the n = K^2 values is uniform, so it is revised with probability 2t/n (4/9 for 3x3,
-12/25 for 5x5); on smooth fringes (a locally linear ramp) the centre is the median and is never
-revised.
+``optimizations.md`` (section 19). Theory for the revised fraction (n = K^2, t = n // 4):
+
+* i.i.d. noise with a spread well below pi (unwrapping changes nothing): the centre's rank is
+  uniform, revised with probability 2t/n (4/9 for 3x3, 12/25 for 5x5);
+* uniform (fully decorrelated) phase: the window is unwrapped *around the centre*, so the
+  n - 1 neighbours fall below it with probability 1/2 each; its rank is 1 + Bin(n - 1, 1/2) and
+  it is revised with probability 2 P(B <= t - 1) (7.0 % for 3x3, 0.66 % for 5x5);
+* a smooth fringe (locally linear ramp): the centre is the median, never revised.
 """
+from math import comb
 from pathlib import Path
 
 import h5py
@@ -31,6 +36,12 @@ plt.rcParams.update({"font.size": 10, "axes.titlesize": 10, "axes.titlecolor": T
                      "savefig.bbox": "tight"})
 
 
+def theory(k):
+    n, t = k * k, k * k // 4
+    return {"theory_iid": 2 * t / n,
+            "theory_uniform": 2 * sum(comb(n - 1, b) for b in range(t)) / 2 ** (n - 1)}
+
+
 def wrap(x):
     return (x + np.pi) % (2 * np.pi) - np.pi
 
@@ -45,7 +56,7 @@ def check(name, psi, coherence=None):
         r = k // 2
         frac = float(mask.mean())
         change = np.abs(wrap(rev - psi[r:-r, r:-r]))[mask]
-        res[k] = {"revised": frac, "theory_noise": 2 * (k * k // 4) / (k * k),
+        res[k] = {"revised": frac, **theory(k),
                   "median_change": float(np.median(change)) if change.size else 0.0}
         if coherence is not None:
             coh = coherence[r:-r, r:-r]
@@ -83,6 +94,11 @@ if __name__ == "__main__":
     y, x = np.mgrid[0:512, 0:512]
     ramp = wrap(0.3 * x - 0.2 * y)
     for name, z in [("uniform_noise", noise), ("linear_ramp", ramp)]:
-        out[name] = {k: float(filter.revise_center(z, size=k, parallel=True)[1].mean()) for k in [3, 5]}
+        out[name] = {k: {"revised": float(filter.revise_center(z, size=k, parallel=True)[1].mean()), **theory(k)}
+                     for k in [3, 5]}
+    # i.i.d. Gaussian phase noise, sigma = 0.5 rad (spread well below pi)
+    gauss = 0.5 * rng.standard_normal((512, 512))
+    out["gaussian_0.5"] = {k: {"revised": float(filter.revise_center(gauss, size=k, parallel=True)[1].mean()), **theory(k)}
+                           for k in [3, 5]}
     import json
     print(json.dumps(out, indent=1))

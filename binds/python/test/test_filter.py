@@ -81,10 +81,11 @@ def test_omni_window_and_mean_at():
 
 def test_sar_filter_padded_keeps_shape():
     z = image(30, 40)
-    e = 11 // 2
+    e = 9 // 2  # default window: vieira 9x9
     sector, *_ = filter.sar_filter(np.pad(z, e, mode="symmetric"))
     assert sector.shape == z.shape
-    assert filter.MaskList(9).sar_filter(z)[0].shape == (30 - 8, 40 - 8)
+    assert filter.MaskList(11).sar_filter(z)[0].shape == (30 - 10, 40 - 10)
+    assert filter.MaskList().size == 9
 
 
 @pytest.mark.parametrize("p", [0, 1, 5, 13])
@@ -181,7 +182,7 @@ def test_sar_filter_ctrl_c(device):
         filter.sar_filter(z, device=device)
     assert time.perf_counter() - t < 2.0
     # still usable afterwards
-    assert filter.sar_filter(image(20, 20), device=device)[0].shape == (10, 10)
+    assert filter.sar_filter(image(20, 20), device=device)[0].shape == (12, 12)  # default 9x9
 
 
 @pytest.mark.skipif(not has_parallel(), reason="built without the `burn` feature")

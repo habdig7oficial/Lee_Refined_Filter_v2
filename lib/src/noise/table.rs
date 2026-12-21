@@ -232,6 +232,16 @@ impl NoiseTable {
         (0..=self.n).map(|i| (phi_max * i as f64 / self.n as f64).sin()).collect()
     }
 
+    /// The table as the GPU kernel reads it: `(rho_max, scale, extra, data)` with
+    /// $t = \arcsin(\min(\vert\rho\vert, \rho\_{max}))\cdot\mathrm{scale} + \mathrm{extra}$ and `data` the
+    /// node values and slopes of $\psi\_\xi$ then $\sigma\_v^2$, each `nodes` long, in $f\_{32}$:
+    /// `[psi_y, psi_d, sig_y, sig_d]`.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_data(&self) -> (f32, f32, f32, Vec<f32>) {
+        let data = [&self.psi.y, &self.psi.d, &self.sig.y, &self.sig.d].into_iter().flatten().map(|&v| v as f32).collect();
+        (self.rho_max as f32, (self.n as f64 / self.rho_max.asin()) as f32, Self::EXTRA as f32, data)
+    }
+
     pub fn name(&self) -> &str { &self.name }
     pub fn xi(&self) -> f64 { self.xi }
     pub fn normalized(&self) -> bool { self.normalized }
