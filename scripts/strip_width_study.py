@@ -6,9 +6,11 @@ Vieira's window :math:`q` is the strip :math:`|x\sin\theta_q - y\cos\theta_q| \l
 filter (``filter.lee2020_filter``, defaults otherwise: complex variant, revised centre) for every
 compiled width (``filter.MaskList.supported_widths``: 1.0 ... 5.0) and :math:`N \in \{9, 11\}`.
 
-What :math:`w` changes: only the directional strips (how many pixels the sigma range and MMSE
-see, and :math:`h_q` in the strip-vs-:math:`\Omega` decision). The premask, :math:`\Omega` and the
-IDW do not depend on it, so the chosen direction :math:`q^*` is the same for every width.
+What :math:`w` changes: only the strip the MMSE stage averages over (``width=`` fixes it; the
+default, ``width=None``, is the adaptive width calibrated by ``adaptive_width.py``). The window
+selection (premask, IDW, strip vs. :math:`\Omega`) always uses the :math:`w = 3` strips.
+(Before the adaptive width, ``width=`` also changed the selection's strips; the numbers in
+``docs/strip_width/`` were regenerated with the current meaning.)
 
 1. **Simulation (known truth, the main criterion).** The surfaces and noise model of
    ``lee2020_validate.py`` ("gentle" and "steep" fringes, :math:`|\rho| \in \{0.3, 0.5, 0.7, 0.9\}`,

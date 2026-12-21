@@ -6,23 +6,30 @@ The filter picks, per pixel, the width :math:`w` of vieira's strip
 indexed by the noise limit :math:`\psi_\xi(|\rho|, L)` and the local fringe rate :math:`\hat k`
 (``filter.fringe_rate``). The window selection keeps the :math:`w = 3` strips.
 
-``calibrate`` (CPU, f64):
-    Simulates interferograms with known phase (the surfaces and noise model of
-    ``lee2020_validate.py``) on the *training* surfaces, runs the filter with every fixed width
-    (``width=w``), and puts in each :math:`(\psi_\xi, \hat k)` cell the width with the lowest total
-    squared error of the filtered phase (w = 3 unless another is better by more than ``--margin``
-    or the cell has fewer than ``--min-count`` pixels). Pixels that averaged :math:`\Omega` are
-    left out (the width does not apply). Writes ``lib/src/model/vieira/strip_table.rs``;
-    rebuild the module afterwards (``maturin develop --release --features gpu``).
+``collect``:
+    Simulates interferograms with known phase (surfaces and noise model of ``lee2020_validate.py``)
+    for the *training* and the held-out *validation* specs, runs the filter with every fixed width
+    (``width=w``), with the true coherence raster and with the local estimate, and stores per case
+    the summed squared error of the filtered phase per :math:`(\psi_\xi, \hat k)` cell and width
+    (plus the :math:`\Omega` pixels, which no width changes). Because an adaptive pixel *is* the
+    fixed-width result of the width its cell picks (Rust test
+    ``adaptive_is_the_picked_fixed_width_per_pixel``), any table can then be scored exactly
+    from these sums. Writes ``docs/adaptive_width/sums_{train,valid}.npz``.
+
+``calibrate``:
+    Fits the table on the training sums: each case is normalised by its own w = 3 error (so
+    low-noise cases weigh as much as noisy ones), both coherence sources pooled; a cell leaves
+    w = 3 for the best width in 1.5 ... 6.0 if that lowers its error by more than ``--margin``.
+    Writes ``lib/src/model/vieira/strip_table.rs``; rebuild the module afterwards.
 
 ``validate`` (needs the rebuilt module):
-    Held-out surface, fringe scales, look numbers and coherences not used for calibration:
-    RMS error of adaptive vs. fixed w = 3 vs. the best fixed width per case (an oracle), with the
-    coherence raster and with the local estimate; then the ``swiss_alps`` crop (residues,
-    pseudo-coherence, width map) and the run time (GPU and CPU). Writes ``docs/adaptive_width/``.
+    Scores the table on the held-out sums (adaptive vs. w = 3 vs. the best fixed width per case),
+    checks the rebuilt module against that score on a few cases, then the ``swiss_alps`` crop
+    (residues, pseudo-coherence, width map) and run times. Writes ``docs/adaptive_width/``.
 
 Usage (repo root, ``binds/python/.env`` active)::
 
+    python scripts/adaptive_width.py collect          # ~10 min on the GPU
     python scripts/adaptive_width.py calibrate
     (cd binds/python && maturin develop --release --features gpu)
     python scripts/adaptive_width.py validate
@@ -80,54 +87,94 @@ def cases(spec, n):
 
 
 # --------------------------------------------------------------------------------------------
-def calibrate(args):
-    widths = filter.MaskList.supported_widths(9)
-    i3 = widths.index(3.0)
-    ncell = (len(PSI_EDGES) + 1) * (len(K_EDGES) + 1)
-    sums = {s: np.zeros((len(widths), ncell)) for s in SIZES}
-    counts = {s: np.zeros(ncell) for s in SIZES}
-    t0 = time.time()
-    for meta, phi, z in cases(TRAIN, args.n):
-        noise = filter.NoiseStats(float(meta["looks"]))
-        coh = np.full(phi.shape, meta["rho"])
-        for size in SIZES:
-            e = size // 2
-            k = filter.fringe_rate(z, size)
-            pc = phi[e:-e, e:-e]
-            base = filter.lee2020_filter(z, noise, coherence=coh, size=size, width=3.0, device="cpu", with_width=True)
-            used = base[4] > 0  # strip pixels (Omega: width 0)
-            cell = cell_of(noise.psi_xi(base[2].ravel()).reshape(k.shape), k)[used]
-            counts[size] += np.bincount(cell, minlength=ncell)
-            for wi, w in enumerate(widths):
-                est = base[0] if w == 3.0 else filter.lee2020_filter(z, noise, coherence=coh, size=size, width=w, device="cpu")[0]
-                err = wrap(est - pc)[used] ** 2
-                sums[size][wi] += np.bincount(cell, weights=err, minlength=ncell)
-        print(f"  {meta}  {time.time() - t0:.0f} s", flush=True)
-    tables, report = {}, {}
+WIDTHS = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0]  # filter.MaskList.supported_widths(9)
+I3 = WIDTHS.index(3.0)
+ALLOWED = [WIDTHS.index(w) for w in (1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0)]
+NCELL = (len(PSI_EDGES) + 1) * (len(K_EDGES) + 1)
+
+
+def collect(args):
+    assert filter.MaskList.supported_widths(9) == WIDTHS
+    OUT.mkdir(parents=True, exist_ok=True)
+    for name, spec in (("train", TRAIN), ("valid", VALID)):
+        sums, meta, t0 = [], [], time.time()
+        for m, phi, z in cases(spec, args.n):
+            noise = filter.NoiseStats(float(m["looks"]))
+            for size in SIZES:
+                e = size // 2
+                pc, k = phi[e:-e, e:-e], filter.fringe_rate(z, size)
+                for mode, coh in (("raster", np.full(phi.shape, m["rho"])), ("local", None)):
+                    base = filter.lee2020_filter(z, noise, coherence=coh, size=size, width=3.0, device=args.device, with_width=True)
+                    used = base[4] > 0
+                    cell = cell_of(noise.psi_xi(base[2].ravel()).reshape(k.shape), k)[used]
+                    s = np.zeros((len(WIDTHS), NCELL + 1))
+                    for wi, w in enumerate(WIDTHS):
+                        est = base[0] if w == 3.0 else filter.lee2020_filter(z, noise, coherence=coh, size=size, width=w, device=args.device)[0]
+                        err = wrap(est - pc) ** 2
+                        s[wi, :NCELL] = np.bincount(cell, weights=err[used], minlength=NCELL)
+                        s[wi, NCELL] = err[~used].sum()
+                    sums.append(s)
+                    meta.append({**m, "size": size, "coherence": mode, "pixels": int(err.size)})
+            print(f"  {name} {m}  {time.time() - t0:.0f} s", flush=True)
+        np.savez(OUT / f"sums_{name}.npz", sums=np.array(sums), meta=json.dumps(meta))
+
+
+def load_sums(name):
+    d = np.load(OUT / f"sums_{name}.npz")
+    return d["sums"], json.loads(str(d["meta"]))
+
+
+def fit(sums, meta, size, margin):
+    t = sum(s / s[I3].sum() for s, m in zip(sums, meta) if m["size"] == size)
+    tab = np.full(NCELL, I3)
+    for c in range(NCELL):
+        b = ALLOWED[int(np.argmin(t[ALLOWED, c]))]
+        if t[I3, c] - t[b, c] > margin * t[I3, c]:
+            tab[c] = b
+    return tab
+
+
+def score(sums, meta, tab):
+    """Per case: RMS of adaptive / w = 3 and of the best fixed width / w = 3 (exact, see collect)."""
+    out = []
+    for s, m in zip(sums, meta):
+        e3 = s[I3].sum()
+        ea = s[tab, np.arange(NCELL)].sum() + s[I3, NCELL]
+        out.append({**m, "adaptive": float(np.sqrt(ea / e3)), "oracle": float(np.sqrt(s.sum(1).min() / e3)),
+                    "oracle_width": WIDTHS[int(np.argmin(s.sum(1)))], "w3_rms_deg": float(np.degrees(np.sqrt(e3 / m["pixels"])))})
+    return out
+
+
+def summarise(rows):
+    res = {}
     for size in SIZES:
-        tab = np.full(ncell, i3, dtype=int)
-        for c in range(ncell):
-            if counts[size][c] < args.min_count:
-                continue
-            best = int(np.argmin(sums[size][:, c]))
-            if sums[size][best, c] < (1 - args.margin) * sums[size][i3, c]:
-                tab[c] = best
-        tables[size] = tab
-        tot3 = sums[size][i3].sum()
-        totad = sum(sums[size][tab[c], c] for c in range(ncell))
-        report[size] = {"train_mse_ratio": float(totad / tot3), "cells_used": int((counts[size] >= args.min_count).sum()),
-                        "cells_changed": int((tab != i3).sum())}
-        print(f"{size}x{size}: training MSE ratio adaptive / w=3 = {totad / tot3:.4f}, cells changed {report[size]['cells_changed']}")
-        nk = len(K_EDGES) + 1
-        print("   rows: psi_xi bins (low noise first), columns: k-hat bins (slow first); values: width")
+        for mode in ("raster", "local"):
+            r = [x for x in rows if x["size"] == size and x["coherence"] == mode]
+            a, o = np.array([x["adaptive"] for x in r]), np.array([x["oracle"] for x in r])
+            res[f"{size}x{size} {mode}"] = {"cases": len(r), "mean": float(a.mean()), "worst": float(a.max()), "best": float(a.min()),
+                                            "share_better": float((a < 1).mean()), "share_worse_1pct": float((a > 1.01).mean()),
+                                            "oracle_mean": float(o.mean())}
+    return res
+
+
+def calibrate(args):
+    sums, meta = load_sums("train")
+    tables = {s: fit(sums, meta, s, args.margin) for s in SIZES}
+    train = summarise([r for s in SIZES for r in score(sums[[m["size"] == s for m in meta]], [m for m in meta if m["size"] == s], tables[s])])
+    for k, v in train.items():
+        print(f"training {k:16} adaptive / w=3: mean {v['mean']:.4f}  worst {v['worst']:.4f}")
+    nk = len(K_EDGES) + 1
+    for s in SIZES:
+        print(f"{s}x{s}: rows psi_xi bins (low noise first), columns k-hat bins (slow first)")
         for bp in range(len(PSI_EDGES) + 1):
-            print("   " + " ".join(f"{widths[tab[bp * nk + bk]]:4.1f}" for bk in range(nk)))
+            print("   " + " ".join(f"{WIDTHS[tables[s][bp * nk + bk]]:4.1f}" for bk in range(nk)))
     fmt = lambda v: ", ".join(str(x) for x in v)
     TABLE_RS.write_text(
         "//! Generated by `scripts/adaptive_width.py calibrate`; do not edit by hand.\n"
-        f"//! Training: {json.dumps(TRAIN)}, {args.n}^2 pixels per image, true coherence raster,\n"
-        f"//! min count {args.min_count}, margin {args.margin}. Training MSE ratio adaptive / w = 3:\n"
-        f"//! 9x9 {report[9]['train_mse_ratio']:.4f}, 11x11 {report[11]['train_mse_ratio']:.4f}.\n"
+        f"//! Training: {json.dumps(TRAIN)}, {args.n}^2 pixels per image, coherence raster and local\n"
+        f"//! estimate pooled, each case normalised by its w = 3 error, widths 1.5 ... 6.0, margin {args.margin}.\n"
+        f"//! Training RMS ratio adaptive / w = 3 (mean): "
+        + ", ".join(f"{k} {v['mean']:.4f}" for k, v in train.items()) + ".\n"
         "//! Rows: psi_xi bins (low noise first); columns: k-hat bins; values: index into STRIP_WIDTHS.\n\n"
         "/// Bin edges of $\\psi\\_\\xi$ (rad).\n"
         f"pub const PSI_EDGES: [f64; {len(PSI_EDGES)}] = [{fmt(PSI_EDGES)}];\n"
@@ -135,14 +182,12 @@ def calibrate(args):
         f"pub const K_EDGES: [f64; {len(K_EDGES)}] = [{fmt(K_EDGES)}];\n"
         + "".join(
             f"/// Candidate index per cell, ${s} \\times {s}$ windows.\n"
-            f"#[rustfmt::skip]\npub const TABLE{s}: [u8; {ncell}] = [\n"
-            + "".join("    " + ", ".join(f"{v:2d}" for v in tables[s][r * (len(K_EDGES) + 1):(r + 1) * (len(K_EDGES) + 1)]) + ",\n"
-                      for r in range(len(PSI_EDGES) + 1))
+            f"#[rustfmt::skip]\npub const TABLE{s}: [u8; {NCELL}] = [\n"
+            + "".join("    " + ", ".join(f"{v:2d}" for v in tables[s][r * nk:(r + 1) * nk]) + ",\n" for r in range(len(PSI_EDGES) + 1))
             + "];\n" for s in SIZES))
-    (OUT / "calibration.json").parent.mkdir(parents=True, exist_ok=True)
-    json.dump({"train": TRAIN, "n": args.n, "psi_edges": PSI_EDGES, "k_edges": K_EDGES, "widths": widths,
-               "tables": {s: tables[s].tolist() for s in SIZES}, "counts": {s: counts[s].tolist() for s in SIZES},
-               "report": report}, open(OUT / "calibration.json", "w"), indent=1)
+    json.dump({"train": TRAIN, "n": args.n, "margin": args.margin, "psi_edges": PSI_EDGES, "k_edges": K_EDGES, "widths": WIDTHS,
+               "allowed": [WIDTHS[i] for i in ALLOWED], "tables": {s: tables[s].tolist() for s in SIZES}, "training": train},
+              open(OUT / "calibration.json", "w"), indent=1)
     print(f"wrote {TABLE_RS.relative_to(ROOT)}; now rebuild the Python module, then run `validate`")
 
 
@@ -160,37 +205,32 @@ def validate(args):
                          "ytick.color": TEXT2, "axes.spines.top": False, "axes.spines.right": False,
                          "figure.dpi": 110, "savefig.bbox": "tight"})
     OUT.mkdir(parents=True, exist_ok=True)
-    widths = filter.MaskList.supported_widths(9)
+    widths = WIDTHS
+    cal = json.load(open(OUT / "calibration.json"))
+    sums, meta = load_sums("valid")
     rows = []
-    for meta, phi, z in cases(VALID, args.n):
-        noise = filter.NoiseStats(float(meta["looks"]))
-        pc = interior(phi, 0)
-        for size in SIZES:
-            for mode, coh in (("raster", np.full(phi.shape, meta["rho"])), ("local", None)):
-                rms = lambda est: float(np.degrees(np.sqrt(np.mean(wrap(interior(est, size) - pc) ** 2))))
-                ad = filter.lee2020_filter(z, noise, coherence=coh, size=size, device="cpu", with_width=True)
-                fixed = {w: rms(filter.lee2020_filter(z, noise, coherence=coh, size=size, width=w, device="cpu")[0]) for w in widths}
-                wmap = ad[4][ad[4] > 0]
-                rows.append({**meta, "size": size, "coherence": mode, "adaptive": rms(ad[0]), "w3": fixed[3.0],
-                             "oracle": min(fixed.values()), "oracle_width": min(fixed, key=fixed.get),
-                             "adaptive_residues": residues(interior(ad[0], size)),
-                             "mean_width": float(wmap.mean()) if wmap.size else 0.0})
-        print(f"  {meta}", flush=True)
-
-    summary = {}
     for size in SIZES:
-        for mode in ("raster", "local"):
-            sel = [r for r in rows if r["size"] == size and r["coherence"] == mode]
-            ra = np.array([r["adaptive"] / r["w3"] for r in sel])
-            ro = np.array([r["oracle"] / r["w3"] for r in sel])
-            summary[f"{size}x{size} {mode}"] = {
-                "cases": len(sel), "mean_ratio_adaptive": float(ra.mean()), "mean_ratio_oracle": float(ro.mean()),
-                "worst_ratio_adaptive": float(ra.max()), "best_ratio_adaptive": float(ra.min()),
-                "share_better_than_w3": float((ra < 1).mean()), "share_worse_than_1pct": float((ra > 1.01).mean())}
-    print("\nRMS error relative to fixed w = 3 (validation; < 1 is better):")
-    for k, s in summary.items():
-        print(f"  {k:16} adaptive mean {s['mean_ratio_adaptive']:.4f} (best {s['best_ratio_adaptive']:.3f}, worst {s['worst_ratio_adaptive']:.3f}, "
-              f"better in {s['share_better_than_w3']:.0%}, >1% worse in {s['share_worse_than_1pct']:.0%})   oracle {s['mean_ratio_oracle']:.4f}")
+        sel = [i for i, m in enumerate(meta) if m["size"] == size]
+        rows += score(sums[sel], [meta[i] for i in sel], np.array(cal["tables"][str(size)]))
+    summary = summarise(rows)
+    print("\nRMS error relative to fixed w = 3, held-out validation (< 1 is better):")
+    for k, v in summary.items():
+        print(f"  {k:16} adaptive mean {v['mean']:.4f} (best {v['best']:.3f}, worst {v['worst']:.3f}, better in {v['share_better']:.0%}, "
+              f">1% worse in {v['share_worse_1pct']:.0%})   best fixed per case {v['oracle_mean']:.4f}")
+    # the rebuilt module must reproduce the table's score (it is the same rule)
+    check = []
+    for m, phi, z in cases({**VALID, "scales": VALID["scales"][1:2], "looks": [4], "rhos": [0.45, 0.85]}, args.n):
+        noise = filter.NoiseStats(float(m["looks"]))
+        for size in SIZES:
+            e = size // 2
+            pc = phi[e:-e, e:-e]
+            ad = filter.lee2020_filter(z, noise, coherence=np.full(phi.shape, m["rho"]), size=size, device=args.device)[0]
+            w3 = filter.lee2020_filter(z, noise, coherence=np.full(phi.shape, m["rho"]), size=size, width=3.0, device=args.device)[0]
+            got = float(np.sqrt(np.mean(wrap(ad - pc) ** 2) / np.mean(wrap(w3 - pc) ** 2)))
+            want = next(r["adaptive"] for r in rows if r["size"] == size and r["coherence"] == "raster" and r["scale"] == m["scale"]
+                        and r["looks"] == m["looks"] and r["rho"] == m["rho"])
+            check.append(abs(got - want))
+    print(f"  module vs table score: max |difference| {max(check):.1e} (should be ~0)")
 
     # ---- real data ---------------------------------------------------------------------------
     with h5py.File(ROOT / "inputs" / "swiss_alps.h5") as f:
@@ -227,11 +267,10 @@ def validate(args):
             print(f"  {k:16} residues {v['residues']:6d}  pseudo-coh {v['pseudo_coherence']:.4f}  gpu {1e3 * v['seconds']['gpu']:.1f} ms  "
                   f"cpu {1e3 * v['seconds']['cpu']:.1f} ms  gpu-vs-cpu >1e-3 rad {v['gpu_vs_cpu_share_over_1e-3']:.2e}")
 
-    json.dump({"valid": VALID, "n": args.n, "rows": rows, "summary": summary, "real": real},
+    json.dump({"valid": VALID, "n": args.n, "rows": rows, "summary": summary, "module_check_max_diff": max(check), "real": real},
               open(OUT / "numbers.json", "w"), indent=1)
 
     # ---- figures -----------------------------------------------------------------------------
-    cal = json.load(open(OUT / "calibration.json"))
     seq = ListedColormap(["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e", "#0b2f61", "#08224a", "#05172f", "#020a17"])
     fig, axes = plt.subplots(1, 2, figsize=(14, 5.5), layout="constrained")
     for ax, size in zip(axes, SIZES):
@@ -252,7 +291,7 @@ def validate(args):
     for ax, size in zip(axes, SIZES):
         for mode, color, mk in (("raster", "#1757ac", "o"), ("local", "#f47230", "s")):
             sel = [r for r in rows if r["size"] == size and r["coherence"] == mode]
-            ax.scatter([r["oracle"] / r["w3"] for r in sel], [r["adaptive"] / r["w3"] for r in sel], s=14, color=color, marker=mk,
+            ax.scatter([r["oracle"] for r in sel], [r["adaptive"] for r in sel], s=14, color=color, marker=mk,
                        label=f"coherence {mode}", alpha=0.8)
         lo = min(ax.get_xlim()[0], ax.get_ylim()[0])
         ax.plot([lo, 1.05], [lo, 1.05], color=TEXT2, linewidth=1, linestyle=":")
@@ -286,13 +325,13 @@ def validate(args):
 
 def main():
     p = argparse.ArgumentParser(description="adaptive strip width: calibrate / validate")
-    p.add_argument("command", choices=["calibrate", "validate"])
+    p.add_argument("command", choices=["collect", "calibrate", "validate"])
+    p.add_argument("--device", default="gpu", choices=["gpu", "cpu"], help="device of the filter runs")
     p.add_argument("--n", type=int, default=384, help="side of the simulated images")
-    p.add_argument("--min-count", type=int, default=2000, help="pixels a cell needs to leave w = 3")
-    p.add_argument("--margin", type=float, default=0.002, help="relative MSE gain needed to leave w = 3")
+    p.add_argument("--margin", type=float, default=0.01, help="relative (normalised) error gain a cell needs to leave w = 3")
     p.add_argument("--repeats", type=int, default=5, help="timed runs (validate)")
     args = p.parse_args()
-    calibrate(args) if args.command == "calibrate" else validate(args)
+    {"collect": collect, "calibrate": calibrate, "validate": validate}[args.command](args)
 
 
 if __name__ == "__main__":
