@@ -692,6 +692,67 @@ mod filter {
         }
     }
 
+    /// Sorting algorithms available to `revise_center`.
+    const REVISE_SORTERS: [&str; 6] = ["auto", "std", "std_unstable", "insertion", "network", "select"];
+    /// Window sides available to `revise_center`.
+    const REVISE_SIZES: [usize; 5] = [3, 5, 7, 9, 11];
+
+    /// Revised centre estimate (Lee 2020 / Chao 2012, Sec. II-B): for every centre whose
+    /// `size` × `size` window fits, the phases are unwrapped around the centre and sorted; if the
+    /// centre falls outside ranks $t+1 \ldots n-t$ it is replaced by their mean. `trim` is $t$
+    /// (default $\lfloor n/4 \rfloor$, which is the paper's 2 for 3×3). `sorter` is `"auto"`
+    /// (default: the fastest measured, `"network"` for size $\le 7$, `"select"` from 9), `"std"`
+    /// (Rust's default sort), `"std_unstable"`, `"insertion"`, `"network"` (Batcher sorting network)
+    /// or `"select"` (two quickselects). Returns `(psi_revised, revised_mask)`
+    /// of shape $(R - 2r, C - 2r)$, $r = \lfloor size/2 \rfloor$.
+    #[pyfunction]
+    #[pyo3(signature = (psi, size = 3, sorter = "auto", trim = None, parallel = false))]
+    fn revise_center<'py>(
+        py: Python<'py>,
+        psi: PyReadonlyArray2<f64>,
+        size: usize,
+        sorter: &str,
+        trim: Option<usize>,
+        parallel: bool,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<bool>>)> {
+        use lib::model::lee::revise::*;
+        if !REVISE_SIZES.contains(&size) {
+            return Err(PyValueError::new_err(format!("size must be one of {REVISE_SIZES:?}, got {size}")));
+        }
+        if !REVISE_SORTERS.contains(&sorter) {
+            return Err(PyValueError::new_err(format!("sorter must be one of {REVISE_SORTERS:?}, got {sorter:?}")));
+        }
+        if let Some(t) = trim && 2 * t >= size * size {
+            return Err(PyValueError::new_err(format!("trim {t} leaves no value of {}", size * size)));
+        }
+        let view = psi.as_array();
+        let sorter = if sorter == "auto" { if size <= 7 { "network" } else { "select" } } else { sorter };
+        macro_rules! go {
+            ($k:literal, $n:literal, $s:ty) => {
+                if parallel { revise_par::<$k, $n, $s>(view, trim) } else { revise_all::<$k, $n, $s>(view, trim) }
+            };
+        }
+        macro_rules! by_sorter {
+            ($k:literal, $n:literal) => {
+                match sorter {
+                    "std" => go!($k, $n, StdSort),
+                    "std_unstable" => go!($k, $n, StdUnstable),
+                    "insertion" => go!($k, $n, Insertion),
+                    "network" => go!($k, $n, Network),
+                    _ => go!($k, $n, Select),
+                }
+            };
+        }
+        let (v, m) = py.detach(|| match size {
+            3 => by_sorter!(3, 9),
+            5 => by_sorter!(5, 25),
+            7 => by_sorter!(7, 49),
+            9 => by_sorter!(9, 81),
+            _ => by_sorter!(11, 121),
+        });
+        Ok((v.into_pyarray(py), m.into_pyarray(py)))
+    }
+
     /// Devices `sar_filter` can use right now, in fallback order.
     #[pyfunction]
     fn available_devices() -> Vec<&'static str> {

@@ -39,6 +39,7 @@ end-to-end numbers are in [Current timings](#current-timings).
 | 16 | Coarse map kept on the device | `gpu/select.wgsl`, Burn pipeline | no readback between coarse step, IDW and selection | identical |
 | 17 | Noise tables instead of per-pixel integration | `noise::NoiseTable` | $(\psi_\xi, \sigma_v^2)$ per pixel: 159 µs → 27 ns (≈ 5900×); one-off build 3–23 ms | $\le 10^{-6}$ rad / $10^{-5}$ rel. interpolation error |
 | 18 | Lee pdf via the connection formula | `noise::lee` | $O(L)$ terms in every regime, no overflow for any $L$, no tail cancellation | more accurate than the direct formula |
+| 19 | Revised centre: sorter chosen by measurement, $O(n)$ selection for large windows | `model::lee::revise` | 3×3: network 56 ms vs Rust `sort` 66 ms (1024², 1 thread); 11×11: select 541 ms vs `sort` 1111 ms | network bit-identical; select $\le 10^{-14}$ |
 
 Tried and dropped or neutral: see [Tried, not kept](#tried-not-kept).
 
@@ -249,6 +250,24 @@ cancellation in the tail, $O(L)$ series terms. With the $L$-only constants preco
 series summed multiplicatively (instead of in log scale), the Lee pdf costs 105–355 µs per 1000
 points; the same precomputation made Gierull's 2–8× faster than its first version.
 
+## 19. Revised centre: which sorter
+
+Step 3 sorts the $n = K^2$ unwrapped phases of each window, but only needs ranks $t+1$ and
+$n-t$ and the sum between them. Five interchangeable sorters (a template parameter, so no
+runtime dispatch) were measured on the whole revision of a 1024² image, one thread:
+
+| sorter | 3×3 | 5×5 | 7×7 | 9×9 | 11×11 |
+|---|---|---|---|---|---|
+| Rust `sort` (default, stable) | 66.0 ms | 172.6 | 503.7 | 700.8 | 1110.6 |
+| `sort_unstable` | 64.6 | 155.9 | 345.0 | 618.7 | 978.5 |
+| insertion | 74.0 | 224.2 | 588.8 | 1241.1 | 2265.9 |
+| Batcher network (compile-time, branchless) | **56.3** | **109.2** | **254.7** | 533.1 | 754.4 |
+| two quickselects + sum ($O(n)$) | 80.9 | 208.3 | 317.1 | **414.9** | **540.8** |
+
+Network up to 7×7, selection from 9×9 (Python `sorter="auto"`). With rayon the 3×3 revision
+takes 8.6 ms. Measured per window in isolation, the ranking at $n = 9$ differs (insertion and
+`sort` faster than the network), so the defaults follow the full-kernel numbers.
+
 ## Current timings
 
 End to end at 2048² (Criterion), including the IDW refinement (Step 1):
@@ -295,5 +314,7 @@ The IDW adds about 0.77 s single / 115 ms cpu / 19 ms native GPU.
   windows; `f32` would double the SIMD width. This changes results at rounding near-ties, so it
   is a trade-off against bit-identity with the current `f64` path.
 - **CPU atom sums:** use unchecked reads; interior centres need no per-point check.
+- **Revised centre, 3×3:** the best known 9-input sorting network has 25 comparators instead of
+  Batcher's 28; a median-of-9-style network that only produces ranks 3 and 7 would need fewer.
 - **CPU layout:** split real and imaginary parts into separate arrays for SIMD, still in
   $f_{64}$.

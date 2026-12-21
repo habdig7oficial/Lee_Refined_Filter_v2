@@ -20,3 +20,7 @@ harness = false
 [[bench]]
 name = "noise"
 harness = false
+
+[[bench]]
+name = "revise"
+harness = false

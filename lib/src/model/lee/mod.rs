@@ -1,4 +1,10 @@
-//! TODO implements [(Lee et al., 2020)](https://ieeexplore.ieee.org/document/8906002)
+//! Lee et al. (2020) steps that are not window geometry.
+//!
+//! * [`revise`]: the revised centre estimate (Sec. II-B), $K \times K$ with pluggable sorting.
+//!
+//! The remaining items of this module are earlier experiments, kept for `app`.
+
+pub mod revise;
 
 pub const DIM : usize = 11;
 
