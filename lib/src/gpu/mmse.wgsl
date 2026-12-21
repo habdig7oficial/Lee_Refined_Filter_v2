@@ -29,7 +29,7 @@ struct Params {
     _pad2: u32,
 };
 
-// MMSE settings and the noise-table mapping.
+// MMSE settings, the noise-table mapping and the strip-width rule.
 struct MParams {
     rho_max: f32,   // largest tabulated coherence
     scale: f32,     // t = asin(rho) * scale + extra
@@ -39,10 +39,14 @@ struct MParams {
     revised: u32,   // 1: eq. 6 on the revised centre (CentreValue::Revised)
     trim: u32,      // revision trim t
     has_coh: u32,   // 1: coherence raster bound, 0: use the window's homogeneity
-    omega_len: u32, // points of Omega
+    omega_len: u32, // points of Omega (first in mlist)
+    m: u32,         // directional windows
+    has_rule: u32,  // 1: StripRule (mstart has n_w * m + 1 entries), 0: one strip set
+    n_psi: u32,     // psi_xi edges
+    n_k: u32,       // fringe-rate edges (0: the rule does not read k)
+    rule_off: u32,  // offset in `table` of [psi edges, k edges, cells]
     _p0: u32,
     _p1: u32,
-    _p2: u32,
 };
 
 struct Out {
@@ -55,7 +59,8 @@ struct Out {
     refined: u32,
 };
 
-// Filtered (lib::model::mmse::Filtered) in f32.
+// Filtered (lib::model::mmse::Filtered) in f32; count holds n (low 16 bits) and the candidate
+// width index (high 16 bits, 0xffff: Omega).
 struct FOut {
     phase: f32,
     b: f32,
@@ -65,12 +70,13 @@ struct FOut {
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(2) var<storage, read_write> u: array<vec2<f32>>;
-@group(0) @binding(4) var<storage, read> fine: array<vec2<i32>>;
-@group(0) @binding(5) var<storage, read> fine_start: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out: array<Out>;
 @group(0) @binding(10) var<uniform> M: MParams;
-@group(0) @binding(11) var<storage, read> omega: array<vec2<i32>>;
+// Omega's points, then strip q of candidate width i at mstart[i * m + q] .. mstart[i * m + q + 1]
+@group(0) @binding(11) var<storage, read> mlist: array<vec2<i32>>;
+@group(0) @binding(15) var<storage, read> mstart: array<u32>;
 @group(0) @binding(12) var<storage, read> coh: array<f32>;
+// noise table [psi_y, psi_d, sig_y, sig_d] (nodes each), then the rule at rule_off
 @group(0) @binding(13) var<storage, read> table: array<f32>;
 @group(0) @binding(14) var<storage, read_write> fout: array<FOut>;
 
@@ -111,12 +117,41 @@ fn table_eval(k: u32, t_in: f32) -> f32 {
     return h00 * table[y + i] + h10 * table[d + i] + h01 * table[y + i + 1u] + h11 * table[d + i + 1u];
 }
 
-// The window's point at index k: strip q < m from `fine`, Omega (q = m) from `omega`.
-fn point(q: u32, m: u32, k: u32) -> vec2<i32> {
-    if (q == m) {
-        return omega[k];
+// Local fringe rate k = |(arg Sx, arg Sy)|, Sx / Sy the sums of u[x+1] conj(u[x]) / u[y+1] conj(u[y])
+// over the neighbour pairs inside the N x N window (lib::model::fringe).
+fn fringe(base: i32, w: i32) -> f32 {
+    let e = i32(P.e);
+    var sx = vec2<f32>(0.0, 0.0);
+    var sy = vec2<f32>(0.0, 0.0);
+    for (var dy = -e; dy <= e; dy = dy + 1) {
+        for (var dx = -e; dx <= e; dx = dx + 1) {
+            let a = u[u32(base + dy * w + dx)];
+            if (dx < e) {
+                let b = u[u32(base + dy * w + dx + 1)];
+                sx = sx + vec2<f32>(b.x * a.x + b.y * a.y, b.y * a.x - b.x * a.y);
+            }
+            if (dy < e) {
+                let b = u[u32(base + (dy + 1) * w + dx)];
+                sy = sy + vec2<f32>(b.x * a.x + b.y * a.y, b.y * a.x - b.x * a.y);
+            }
+        }
     }
-    return fine[fine_start[q] + k];
+    let gx = arg(sx);
+    let gy = arg(sy);
+    return sqrt(gx * gx + gy * gy);
+}
+
+// StripRule::pick: candidate index from the psi_xi and k bins.
+fn pick(psi_xi: f32, k: f32) -> u32 {
+    var bp = 0u;
+    for (var i = 0u; i < M.n_psi; i = i + 1u) {
+        bp = bp + select(0u, 1u, table[M.rule_off + i] <= psi_xi);
+    }
+    var bk = 0u;
+    for (var i = 0u; i < M.n_k; i = i + 1u) {
+        bk = bk + select(0u, 1u, table[M.rule_off + M.n_psi + i] <= k);
+    }
+    return u32(table[M.rule_off + M.n_psi + M.n_k + bp * (M.n_k + 1u) + bk]);
 }
 
 // Revised centre relative to the observed one: the trimmed mean of the K x K values
@@ -173,7 +208,7 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
     let e = P.e;
     let w = i32(P.cols);
     let base = i32(r + P.off + e) * w + i32(c + e);
-    let m = arrayLength(&fine_start) - 1u;
+    let m = M.m;
 
     // |rho|: the coherence raster (band rows) or the chosen window's homogeneity.
     var rho = o.sel_mag;
@@ -212,12 +247,24 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
     var s = 0.0;
     var s2 = 0.0;
     var cs = vec2<f32>(0.0, 0.0);
+    // the points: Omega, or strip q-hat of candidate width wi (0 without a rule)
+    var wi = 0xffffu;
+    var first = 0u;
     var len = M.omega_len;
     if (o.sel_window < m) {
-        len = fine_start[o.sel_window + 1u] - fine_start[o.sel_window];
+        wi = 0u;
+        if (M.has_rule == 1u) {
+            var kk = 0.0;
+            if (M.n_k > 0u) {
+                kk = fringe(base, w);
+            }
+            wi = pick(psi_xi, kk);
+        }
+        first = mstart[wi * m + o.sel_window];
+        len = mstart[wi * m + o.sel_window + 1u] - first;
     }
     for (var k = 0u; k < len; k = k + 1u) {
-        let p = point(o.sel_window, m, k);
+        let p = mlist[first + k];
         let uk = u[u32(base + p.y * w + p.x)];
         let d = wrap(rel(uk, A) - alpha);
         let keep = select(0.0, 1.0, d > lo && d <= hi);
@@ -229,7 +276,7 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
 
     var res: FOut;
     if (n == 0.0) {
-        res = FOut(wrap(a_abs + alpha + delta), 0.0, rho, 0u);
+        res = FOut(wrap(a_abs + alpha + delta), 0.0, rho, wi << 16u);
     } else {
         let mean = s / n;
         let var_ = max(s2 / n - mean * mean, 0.0);
@@ -245,7 +292,7 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
         if (M.revised == 1u) {
             cval = rv;
         }
-        res = FOut(wrap(a_abs + mrel + b * wrap(cval - mrel)), b, rho, u32(n));
+        res = FOut(wrap(a_abs + mrel + b * wrap(cval - mrel)), b, rho, u32(n) | (wi << 16u));
     }
     // (-pi, pi], the phase convention of arg
     if (res.phase <= -PI) {

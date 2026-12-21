@@ -8,11 +8,13 @@
 //! | [`coarse`] | coarse step: best preprocessing window per centre (shared-point atoms) |
 //! | [`refine`] | IDW refinement of the window angle (eqs. 8–11) |
 //! | [`select`] | directional vs. omnidirectional window per centre |
+//! | [`fringe`] | local fringe rate $\hat k$ (input of the adaptive strip width) |
 //! | [`mmse`] | sigma-range pixel selection and MMSE estimate of the filtered phase (eqs. 3–7) |
 //!
 //! The stages are generic over the window set and monomorphised, so there is no dynamic
 //! dispatch in the hot loops.
 pub mod coarse;
+pub mod fringe;
 pub mod lee;
 pub mod mmse;
 pub mod refine;

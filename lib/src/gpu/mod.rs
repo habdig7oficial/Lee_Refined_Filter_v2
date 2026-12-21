@@ -424,7 +424,11 @@ where
 struct MmseHost<'a> {
     pipeline: &'a wgpu::ComputePipeline,
     mparams: Vec<u8>,
-    omega: Vec<i32>,
+    /// $\Omega$'s points, then every candidate strip (pairs).
+    mlist: Vec<i32>,
+    /// Starts of the strips in `mlist` (in pairs), $n\_w m + 1$ entries.
+    mstart: Vec<u32>,
+    /// Noise table, then the strip rule (edges and cells as $f\_{32}$).
     table: Vec<f32>,
     /// $\vert\rho\vert$ raster in $f\_{32}$, $R \times C$.
     coherence: Option<Vec<f32>>,
@@ -470,7 +474,7 @@ where
     // MMSE: settings, Omega's list and the noise table, uploaded once
     let mm = mmse.map(|m| {
         let mp = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mparams"), contents: &m.mparams, usage: wgpu::BufferUsages::UNIFORM });
-        (mp, storage("omega", &words(&m.omega)), storage("table", &floats(&m.table)))
+        (mp, storage("mlist", &words(&m.mlist)), storage("table", &floats(&m.table)), storage("mstart", &bytes(&m.mstart)))
     });
     let rec = if mmse.is_some() { FOUT_BYTES } else { OUT_BYTES };
 
@@ -520,13 +524,13 @@ where
         let bg_coarse = bind(&gpu.coarse, &[(0, &params), (2, &u), (3, &atoms), (7, &atom_start), (8, &cb)]);
         let bg_select = bind(&gpu.select, &[(0, &params), (2, &u), (4, &fine), (5, &fine_start), (6, &ob), (8, &cb), (9, &idw)]);
         // the MMSE pass: coherence rows of the band (4-byte dummy without a raster) and the output
-        let mmse_pass = mmse.zip(mm.as_ref()).map(|(m, (mp, omega, table))| {
+        let mmse_pass = mmse.zip(mm.as_ref()).map(|(m, (mp, mlist, table, mstart))| {
             let coh = match &m.coherence {
                 Some(c) => storage("coherence", &floats(&c[cr0 * cols..cr0 * cols + n_in])),
                 None => storage("coherence", &[0; 4]),
             };
             let fb = scratch("fout", out_size, wgpu::BufferUsages::COPY_SRC);
-            let bg = bind(m.pipeline, &[(0, &params), (2, &u), (4, &fine), (5, &fine_start), (6, &ob), (10, mp), (11, omega), (12, &coh), (13, table), (14, &fb)]);
+            let bg = bind(m.pipeline, &[(0, &params), (2, &u), (6, &ob), (10, mp), (11, mlist), (12, &coh), (13, table), (14, &fb), (15, mstart)]);
             (m.pipeline, bg, fb)
         });
 
@@ -638,7 +642,7 @@ where
         None => (0, 0),
     };
     let table = noise.table();
-    let (rho_max, scale, extra, data) = table.gpu_data();
+    let (rho_max, scale, extra, mut data) = table.gpu_data();
     let nodes = (data.len() / 4) as u32;
     let variant = match opts.variant {
         MmseVariant::Centre => 0u32,
@@ -646,18 +650,44 @@ where
         MmseVariant::Anchor => 2,
         MmseVariant::Complex => 3,
     };
+    // the MMSE's strips: Omega, then strip q of every candidate width (one set without a rule)
+    let m = window.num_windows();
+    let mut mlist = Vec::new();
+    window.iter_win(m, |dx, dy| mlist.extend([dx, dy]));
+    let omega_len = (mlist.len() / 2) as u32;
+    let rule = window.strip_rule();
+    let n_w = rule.map_or(1, |r| r.widths.len());
+    let mut mstart = vec![omega_len];
+    for wi in 0..n_w {
+        for q in 0..m {
+            match rule {
+                Some(_) => window.iter_strip(wi, q, |dx, dy| mlist.extend([dx, dy])),
+                None => window.iter_win(q, |dx, dy| mlist.extend([dx, dy])),
+            }
+            mstart.push((mlist.len() / 2) as u32);
+        }
+    }
+    let rule_off = data.len() as u32;
+    let (n_psi, n_k) = rule.map_or((0, 0), |r| (r.psi_edges.len() as u32, r.k_edges.len() as u32));
+    if let Some(r) = rule {
+        data.extend(r.psi_edges.iter().chain(r.k_edges).map(|&v| v as f32));
+        data.extend(r.table.iter().map(|&i| i as f32));
+    }
     let mut mparams: Vec<u8> = [rho_max, scale, extra].iter().flat_map(|x| x.to_ne_bytes()).collect();
-    let flags = [nodes, variant, (opts.centre == CentreValue::Revised) as u32, trim as u32, coherence.is_some() as u32, window.len(window.num_windows()) as u32, 0, 0, 0];
+    let flags = [
+        nodes, variant, (opts.centre == CentreValue::Revised) as u32, trim as u32, coherence.is_some() as u32,
+        omega_len, m as u32, rule.is_some() as u32, n_psi, n_k, rule_off, 0, 0,
+    ];
     mparams.extend(flags.iter().flat_map(|x| x.to_ne_bytes()));
-    let mut omega = Vec::new();
-    window.iter_win(window.num_windows(), |dx, dy| omega.extend([dx, dy]));
     let host = MmseHost {
         pipeline: gpu.mmse_pipeline(k),
         mparams,
-        omega,
+        mlist,
+        mstart,
         table: data,
         coherence: coherence.map(|c| c.par_iter().map(|&v| v as f32).collect()),
     };
+    let widths: Vec<f64> = rule.map_or(Vec::new(), |r| r.widths.to_vec());
 
     let (out_r, out_c) = W::interior(rows, cols);
     let mut out = Vec::with_capacity(out_r * out_c);
@@ -665,7 +695,8 @@ where
         out.extend(view.chunks_exact(FOUT_BYTES as usize).map(|b| {
             let w = |k: usize| u32::from_ne_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
             let f = |k: usize| f32::from_bits(w(k)) as f64;
-            Filtered { phase: f(0), b: f(1), rho: f(2), count: w(3) }
+            let (n, wi) = (w(3) & 0xffff, (w(3) >> 16) as usize);
+            Filtered { phase: f(0), b: f(1), rho: f(2), count: n, width: widths.get(wi).copied().unwrap_or(0.0) }
         }))
     })?;
     Ok(Array2::from_shape_vec((out_r, out_c), out).unwrap())
@@ -931,6 +962,44 @@ mod tests {
                     let (phase, count, median) = filter_diff(&*WINDOW11X11, &z, c, rows, cols, &o, g);
                     assert!(phase <= 5e-3 && count <= 5e-3 && median < 1e-6, "{o:?} coherence {}: {phase} {count} {median}", c.is_some());
                 }
+            }
+        }
+    }
+
+    /// The adaptive strip width ([`ADAPTIVE9`](crate::model::vieira::ADAPTIVE9), 11×11) and fixed
+    /// MMSE widths agree with the CPU: phase as in [`filter_matches_cpu`], and the width chosen per
+    /// pixel the same except where $\hat k$ or $\psi\_\xi$ ($f\_{32}$ vs $f\_{64}$) sits on a bin edge:
+    /// at most 0.5 % of the centres.
+    #[test]
+    fn adaptive_width_matches_cpu() {
+        let Some(g) = gpu() else { return };
+        use crate::model::vieira::{ADAPTIVE11, ADAPTIVE9, FIXED9};
+        let noise = crate::noise::NoiseConfig::new(4.0).build();
+        let mut s = 61;
+        let (rows, cols) = (80, 96);
+        let noise_px: Vec<f64> = (0..rows * cols).map(|_| lcg(&mut s)).collect();
+        let coh: Vec<f64> = (0..rows * cols).map(|k| 0.3 + 0.65 * ((k * 7 % 101) as f64 / 101.0)).collect();
+        let data = [
+            crate::testutil::noisy_fringes(rows, cols, 62),
+            image(rows, cols, 63, |x, y| 0.6 * x + 0.02 * y * y + 1.5 * noise_px[y as usize * cols + x as usize]),
+        ];
+        for z in &data {
+            for c in [None, Some(&coh[..])] {
+                let o = FilterOptions::default();
+                macro_rules! cmp {
+                    ($w:expr) => {{
+                        let (phase, count, median) = filter_diff($w, z, c, rows, cols, &o, g);
+                        assert!(phase <= 5e-3 && count <= 5e-3 && median < 1e-6, "{phase} {count} {median}");
+                        let a = lee2020_filter_gpu($w, z, c, rows, cols, &noise, &o, g);
+                        let b = crate::lee2020_filter_par($w, z, c, rows, cols, &noise, &o);
+                        let differ = a.iter().zip(b.iter()).filter(|(a, b)| a.width != b.width).count();
+                        assert!(differ as f64 <= 5e-3 * a.len() as f64, "width differs at {differ} of {}", a.len());
+                    }};
+                }
+                cmp!(&ADAPTIVE9);
+                cmp!(&ADAPTIVE11);
+                cmp!(&FIXED9[0]);
+                cmp!(&FIXED9[10]);
             }
         }
     }

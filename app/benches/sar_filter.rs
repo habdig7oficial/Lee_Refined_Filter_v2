@@ -125,6 +125,18 @@ fn bench_full(c: &mut Criterion) {
         g.bench_with_input(BenchmarkId::new("lee complex cpu", size), &z, |b, z| {
             b.iter(|| black_box(lib::lee2020_filter_par(&LEE2020, z, None, size, size, &noise, &opts)))
         });
+        // adaptive MMSE strip width (the default of the Python binding) vs fixed w = 3
+        use lib::model::vieira::{ADAPTIVE9, DEFAULT_INDEX, FIXED9};
+        g.bench_with_input(BenchmarkId::new("vieira9 adaptive cpu", size), &z, |b, z| {
+            b.iter(|| black_box(lib::lee2020_filter_par(&ADAPTIVE9, z, None, size, size, &noise, &opts)))
+        });
+        lib::gpu::lee2020_filter_gpu(&ADAPTIVE9, &z, None, size, size, &noise, &opts, &gpu);
+        g.bench_with_input(BenchmarkId::new("vieira9 adaptive gpu", size), &z, |b, z| {
+            b.iter(|| black_box(lib::gpu::lee2020_filter_gpu(&ADAPTIVE9, z, None, size, size, &noise, &opts, &gpu)))
+        });
+        g.bench_with_input(BenchmarkId::new("vieira9 fixed3 gpu", size), &z, |b, z| {
+            b.iter(|| black_box(lib::gpu::lee2020_filter_gpu(&FIXED9[DEFAULT_INDEX], z, None, size, size, &noise, &opts, &gpu)))
+        });
         // native WGSL kernel, z to the filtered phase on the device (pipelines compiled on warm-up)
         lib::gpu::lee2020_filter_gpu(&*WINDOW9X9, &z, None, size, size, &noise, &opts, &gpu);
         g.bench_with_input(BenchmarkId::new("vieira9 complex gpu", size), &z, |b, z| {

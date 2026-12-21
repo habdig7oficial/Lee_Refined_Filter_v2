@@ -122,6 +122,10 @@ pub struct Filtered {
     pub rho: f64,
     /// $n$: window pixels inside the sigma range.
     pub count: u32,
+    /// Strip width $w$ the MMSE averaged over when the window set has a
+    /// [`StripRule`](super::windows::StripRule) (adaptive or fixed); $0$ when it used $\Omega$ or the
+    /// selection's own window.
+    pub width: f64,
 }
 
 /// $\operatorname{wrap}$ into $(-\pi, \pi]$ (the phase convention of `arg`).
@@ -150,7 +154,9 @@ pub unsafe fn anchor3(u: &ArrayView2<Complex64>, i: usize, j: usize) -> f64 {
 
 /// The MMSE estimate for window `q` centred at column `i`, row `j`: `psi` the observed phases,
 /// `u` $= e^{j\psi}$ (same shape), `reference` $= \tilde\psi\_c$, `centre` the value eq. 6 filters
-/// ([`CentreValue`]), `rho` $= \vert\rho\_c\vert$ and the noise statistics.
+/// ([`CentreValue`]), `rho` $= \vert\rho\_c\vert$ and the noise statistics. `strip`: candidate
+/// width index of the window set's [`StripRule`](super::windows::StripRule) for a directional
+/// window ([`WindowSet::iter_strip`]); `None` averages window `q` itself.
 ///
 /// # Safety
 ///
@@ -165,6 +171,7 @@ pub unsafe fn mmse_unchecked<W: WindowSet>(
     i: usize,
     j: usize,
     q: usize,
+    strip: Option<usize>,
     reference: f64,
     centre: f64,
     rho: f64,
@@ -172,19 +179,24 @@ pub unsafe fn mmse_unchecked<W: WindowSet>(
     variant: MmseVariant,
 ) -> Filtered {
     debug_assert!(W::fits(psi.dim(), i, j) && psi.dim() == u.dim(), "window centred at ({i}, {j}) leaves the image");
+    let strip = strip.filter(|_| q < W::NUM_WINDOWS);
     // SAFETY (all calls): forwarded from the caller.
-    match variant {
-        MmseVariant::Centre => unsafe { kernel::<W, false>(w, psi, u, i, j, q, reference, reference, centre, rho, stats) },
-        MmseVariant::Literal => unsafe { kernel::<W, false>(w, psi, u, i, j, q, anchor3(u, i, j), reference, centre, rho, stats) },
+    let mut f = match variant {
+        MmseVariant::Centre => unsafe { kernel::<W, false>(w, psi, u, i, j, q, strip, reference, reference, centre, rho, stats) },
+        MmseVariant::Literal => unsafe { kernel::<W, false>(w, psi, u, i, j, q, strip, anchor3(u, i, j), reference, centre, rho, stats) },
         MmseVariant::Anchor => unsafe {
             let a = anchor3(u, i, j);
-            kernel::<W, false>(w, psi, u, i, j, q, a, a, centre, rho, stats)
+            kernel::<W, false>(w, psi, u, i, j, q, strip, a, a, centre, rho, stats)
         },
         MmseVariant::Complex => unsafe {
             let a = anchor3(u, i, j);
-            kernel::<W, true>(w, psi, u, i, j, q, a, a, centre, rho, stats)
+            kernel::<W, true>(w, psi, u, i, j, q, strip, a, a, centre, rho, stats)
         },
+    };
+    if let (Some(wi), Some(rule)) = (strip, w.strip_rule()) {
+        f.width = rule.widths[wi];
     }
+    f
 }
 
 /// The loop shared by every variant: anchor `a`, range centre `r`; `COMPLEX` adds the phasor sum.
@@ -197,6 +209,7 @@ unsafe fn kernel<W: WindowSet, const COMPLEX: bool>(
     i: usize,
     j: usize,
     q: usize,
+    strip: Option<usize>,
     a: f64,
     r: f64,
     centre: f64,
@@ -207,7 +220,7 @@ unsafe fn kernel<W: WindowSet, const COMPLEX: bool>(
     let (lo, hi) = (delta - psi_xi, delta + psi_xi);
     let (mut n, mut s, mut s2) = (0.0f64, 0.0f64, 0.0f64);
     let mut cs = Complex64::new(0.0, 0.0);
-    w.iter_win(q, |dx, dy| {
+    let body = |dx: i32, dy: i32| {
         let (px, py) = (i.wrapping_add_signed(dx as isize), j.wrapping_add_signed(dy as isize));
         // SAFETY: $\vert \Delta x \vert, \vert \Delta y \vert \le e$ and the caller guarantees the fit.
         let d = wrap(unsafe { *psi.uget((py, px)) } - a);
@@ -219,15 +232,19 @@ unsafe fn kernel<W: WindowSet, const COMPLEX: bool>(
             // SAFETY: as above.
             cs += unsafe { *u.uget((py, px)) } * keep;
         }
-    });
+    };
+    match strip {
+        Some(wi) => w.iter_strip(wi, q, body),
+        None => w.iter_win(q, body),
+    }
     if n == 0.0 {
-        return Filtered { phase: wrap_half_open(r), b: 0.0, rho, count: 0 };
+        return Filtered { phase: wrap_half_open(r), b: 0.0, rho, count: 0, width: 0.0 };
     }
     let mean = s / n;
     let var = (s2 / n - mean * mean).max(0.0);
     let b = if var > 0.0 { ((var - sigma_v2) / var).max(0.0) } else { 0.0 };
     let m = if COMPLEX && cs.norm_sqr() > 0.0 { cs.im.atan2(cs.re) } else { a + mean };
-    Filtered { phase: wrap_half_open(m + b * wrap(centre - m)), b, rho, count: n as u32 }
+    Filtered { phase: wrap_half_open(m + b * wrap(centre - m)), b, rho, count: n as u32, width: 0.0 }
 }
 
 /// Checks the inputs of [`mmse_all`] / [`mmse_par`] and returns the margin $r$ of `reference`.
@@ -260,7 +277,8 @@ pub struct MmseInput<'a> {
 
 /// One output row (`a`) of the MMSE stage.
 #[inline]
-fn row<W: WindowSet>(w: &W, inp: &MmseInput, r: usize, selected: &Array2<Selected>, noise: &NoiseStats, centre: CentreValue, variant: MmseVariant, a: usize, dst: &mut [Filtered]) {
+#[allow(clippy::too_many_arguments)]
+fn row<W: WindowSet>(w: &W, inp: &MmseInput, r: usize, selected: &Array2<Selected>, fringe: Option<&Array2<f64>>, noise: &NoiseStats, centre: CentreValue, variant: MmseVariant, a: usize, dst: &mut [Filtered]) {
     let e = W::SIDE / 2;
     let j = a + e;
     for (b, (d, s)) in dst.iter_mut().zip(selected.row(a)).enumerate() {
@@ -271,8 +289,19 @@ fn row<W: WindowSet>(w: &W, inp: &MmseInput, r: usize, selected: &Array2<Selecte
             CentreValue::Revised => reference,
         };
         let rho = inp.coherence.as_ref().map_or(s.magnitude, |c| c[(j, i)]);
+        let stats = noise.stats(rho);
+        let strip = w.strip_rule().map(|rule| rule.pick(stats.0, fringe.map_or(0.0, |k| k[(a, b)])));
         // SAFETY: $(i, j)$ is an interior centre (`check`), so its window fits, and $e \ge 1$.
-        *d = unsafe { mmse_unchecked(w, &inp.psi, &inp.phasors, i, j, s.window, reference, c, rho, noise.stats(rho), variant) };
+        *d = unsafe { mmse_unchecked(w, &inp.psi, &inp.phasors, i, j, s.window, strip, reference, c, rho, stats, variant) };
+    }
+}
+
+/// The fringe-rate map $\hat k$ ([`fringe_map`](super::fringe::fringe_map)) when the window set's
+/// strip rule reads it, else `None` (no cost).
+fn fringe_for<W: WindowSet>(w: &W, inp: &MmseInput, parallel: bool, cancel: &AtomicBool) -> Result<Option<Array2<f64>>, Cancelled> {
+    match w.strip_rule() {
+        Some(rule) if rule.uses_fringe_rate() => super::fringe::fringe_map(&inp.phasors, W::SIDE / 2, parallel, cancel).map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -301,13 +330,14 @@ pub fn mmse_all_cancellable<W: WindowSet>(
     let (rows, cols) = inp.psi.dim();
     let r = check(rows, cols, W::SIDE / 2, &inp.phasors, &inp.reference, selected, inp.coherence.as_ref());
     let (out_r, out_c) = selected.dim();
+    let fringe = fringe_for(w, &inp, false, cancel)?;
     let mut out = vec![Filtered::default(); out_r * out_c];
     if out_c > 0 {
         for (a, dst) in out.chunks_mut(out_c).enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled);
             }
-            row(w, &inp, r, selected, noise, centre, variant, a, dst);
+            row(w, &inp, r, selected, fringe.as_ref(), noise, centre, variant, a, dst);
         }
     }
     Ok(Array2::from_shape_vec((out_r, out_c), out).unwrap())
@@ -331,13 +361,14 @@ pub fn mmse_par_cancellable<W: WindowSet>(
     let (rows, cols) = inp.psi.dim();
     let r = check(rows, cols, W::SIDE / 2, &inp.phasors, &inp.reference, selected, inp.coherence.as_ref());
     let (out_r, out_c) = selected.dim();
+    let fringe = fringe_for(w, &inp, true, cancel)?;
     let mut out = vec![Filtered::default(); out_r * out_c];
     if out_c > 0 {
         out.par_chunks_mut(out_c).enumerate().try_for_each(|(a, dst)| {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled);
             }
-            row(w, &inp, r, selected, noise, centre, variant, a, dst);
+            row(w, &inp, r, selected, fringe.as_ref(), noise, centre, variant, a, dst);
             Ok(())
         })?;
     }
@@ -371,7 +402,7 @@ mod tests {
     fn omni(psi: &Array2<f64>, reference: f64, centre: f64, stats: (f64, f64), v: MmseVariant) -> Filtered {
         let w = &*WINDOW11X11;
         let u = phasors(psi);
-        unsafe { mmse_unchecked(w, &psi.view(), &u.view(), 5, 5, w.omni(), reference, centre, 0.5, stats, v) }
+        unsafe { mmse_unchecked(w, &psi.view(), &u.view(), 5, 5, w.omni(), None, reference, centre, 0.5, stats, v) }
     }
 
     fn omni_points(psi: &Array2<f64>) -> Vec<f64> {

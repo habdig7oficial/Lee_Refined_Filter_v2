@@ -176,3 +176,54 @@ def test_defaults_are_vieira_9x9_and_revised_centre():
     assert default[0].shape == (30 - 8, 32 - 8)
     assert filter.lee2020_filter(z, NOISE, model="lee")[0].shape == (30 - 10, 32 - 10)
     assert filter.sar_filter(z, device="cpu")[0].shape == (30 - 8, 32 - 8)
+
+
+def test_strip_width_option():
+    """`width=None` (default) is the adaptive MMSE strip width; a number fixes it (sizes 9 and 11,
+    any width of `MaskList.supported_widths`); the selection always uses the w = 3 strips."""
+    assert filter.MaskList(9).width == 3.0
+    widths = filter.MaskList.supported_widths(9)
+    assert widths == [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0]
+    assert filter.MaskList.supported_widths(7) == [3.0]
+    narrow, wide = filter.MaskList(9, 2.0), filter.MaskList(9, 4.0)
+    assert narrow.width == 2.0 and all(narrow.len(q) < wide.len(q) for q in range(narrow.num_windows()))
+    z = image(48, 52, 12, sigma=1.0)
+    phase, b, rho, count, width = filter.lee2020_filter(z, NOISE, device="cpu", with_width=True)
+    assert width.shape == phase.shape and set(np.unique(width)) <= set(widths) | {0.0}
+    # every adaptive pixel is the fixed-width filter of the width it reports (Omega: width 0)
+    for w in np.unique(width):
+        fixed = filter.lee2020_filter(z, NOISE, device="cpu", width=3.0 if w == 0 else float(w))
+        m = width == w
+        for x, y in zip((phase, b, rho, count), fixed):
+            np.testing.assert_array_equal(x[m], y[m])
+    fixed3 = filter.lee2020_filter(z, NOISE, device="cpu", width=3.0, with_width=True)
+    assert set(np.unique(fixed3[4])) <= {0.0, 3.0}
+    # sizes without extra widths: w = 3 only
+    assert filter.lee2020_filter(z, NOISE, size=7, device="cpu")[0].shape == (42, 46)
+    with pytest.raises(ValueError, match="width"):
+        filter.lee2020_filter(z, NOISE, size=7, width=2.0)
+    with pytest.raises(ValueError, match="width"):
+        filter.lee2020_filter(z, NOISE, width=2.2)
+    with pytest.raises(ValueError, match="width"):
+        filter.lee2020_filter(z, NOISE, model="lee", width=2.0)
+
+
+def test_adaptive_width_on_gpu():
+    z = image(60, 64, 13, sigma=1.0)
+    cpu = filter.lee2020_filter(z, NOISE, device="cpu", with_width=True)
+    gpu = filter.lee2020_filter(z, NOISE, device="gpu", with_width=True)
+    assert np.mean(cpu[4] != gpu[4]) <= 5e-3
+    d = np.abs(wrap(cpu[0] - gpu[0]))
+    assert np.median(d) < 1e-6 and np.mean(d > 1e-3) <= 5e-3
+
+
+def test_fringe_rate():
+    """k-hat is the gradient magnitude on a plane, 0 on a constant phase; shape (R - 2e, C - 2e)."""
+    y, x = np.mgrid[0:30, 0:40]
+    z = np.exp(1j * (0.3 * x - 0.4 * y)).astype(np.complex64)
+    k = filter.fringe_rate(z, 9)
+    assert k.shape == (22, 32)
+    np.testing.assert_allclose(k, 0.5, atol=1e-6)
+    assert np.all(filter.fringe_rate(np.ones((20, 20), np.complex64), 11) == 0)
+    with pytest.raises(ValueError, match="odd"):
+        filter.fringe_rate(z, 8)

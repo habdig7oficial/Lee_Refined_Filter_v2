@@ -28,6 +28,7 @@
 //! | [`refine`] | IDW refinement of the window angle (eqs. 8–11), [`max_map`] (re-exported from [`crate::model::refine`]) |
 //! | [`select`] | directional vs. $5 \times 5$ omnidirectional window per centre, [`Selected`] (re-exported from [`crate::model::select`]) |
 //! | [`window`] | [`Window`], [`make_window!`](crate::make_window), predefined $9 \times 9$ / $11 \times 11$ |
+//! | [`adaptive`] | strips of several widths and [`Adaptive`]: the MMSE strip width per centre |
 //!
 //! Everything is re-exported here, so `use lib::model::vieira::*` keeps working. The stages
 //! ([`coarse`], [`refine`], [`select`]) are generic over
@@ -36,6 +37,7 @@
 //!
 //! Needs Rust Nightly (floating point and generics in `const fn`).
 
+pub mod adaptive;
 pub mod cck;
 pub mod geometry;
 pub mod mask_list;
@@ -44,6 +46,7 @@ pub mod symmetry;
 pub mod window;
 pub use super::{coarse, refine, select};
 
+pub use adaptive::{Adaptive, ADAPTIVE11, ADAPTIVE9, DEFAULT_INDEX, FIXED11, FIXED9, STRIPS11, STRIPS9, STRIP_WIDTHS};
 pub use cck::*;
 pub use coarse::Narrowed;
 pub use mask_list::*;

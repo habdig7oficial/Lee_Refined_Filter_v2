@@ -111,6 +111,62 @@ impl<'a> Atoms<'a> {
     }
 }
 
+/// How the MMSE stage ([`mmse`](super::mmse)) picks the strip it averages over, per centre:
+/// a table indexed by the noise limit $\psi\_\xi$ and the local fringe rate $\hat k$
+/// ([`fringe`](super::fringe)).
+///
+/// $$i = \mathrm{table}\big[b\_\psi (n\_k + 1) + b\_k\big], \quad
+///   b\_\psi = \\#\\{\text{psi edges} \le \psi\_\xi\\},\quad b\_k = \\#\\{\text{k edges} \le \hat k\\},$$
+///
+/// and the MMSE averages strip $q$ of width `widths[i]` (window sets with a rule provide them,
+/// [`WindowSet::iter_strip`]). With no edges the table has one entry: a fixed width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StripRule<'a> {
+    /// Strip width $w$ of each candidate index.
+    pub widths: &'a [f64],
+    /// Increasing bin edges of $\psi\_\xi$ (rad).
+    pub psi_edges: &'a [f64],
+    /// Increasing bin edges of $\hat k$ (rad/px).
+    pub k_edges: &'a [f64],
+    /// $(n\_\psi + 1)(n\_k + 1)$ candidate indices, row-major in $b\_\psi$.
+    pub table: &'a [u8],
+}
+
+impl StripRule<'_> {
+    /// Whether the rule reads $\hat k$ (so the stage must compute the fringe rate).
+    pub const fn uses_fringe_rate(&self) -> bool {
+        !self.k_edges.is_empty()
+    }
+
+    /// Candidate index for $(\psi\_\xi, \hat k)$.
+    #[inline(always)]
+    pub fn pick(&self, psi_xi: f64, k: f64) -> usize {
+        let bp = self.psi_edges.iter().filter(|&&e| e <= psi_xi).count();
+        let bk = self.k_edges.iter().filter(|&&e| e <= k).count();
+        self.table[bp * (self.k_edges.len() + 1) + bk] as usize
+    }
+
+    /// Checks the shape: table size, increasing edges, indices in range.
+    pub const fn check(&self) {
+        assert!(self.table.len() == (self.psi_edges.len() + 1) * (self.k_edges.len() + 1), "strip table has the wrong size");
+        let mut i = 0;
+        while i < self.table.len() {
+            assert!((self.table[i] as usize) < self.widths.len(), "strip table index out of range");
+            i += 1;
+        }
+        let mut i = 1;
+        while i < self.psi_edges.len() {
+            assert!(self.psi_edges[i - 1] < self.psi_edges[i], "psi edges must increase");
+            i += 1;
+        }
+        let mut i = 1;
+        while i < self.k_edges.len() {
+            assert!(self.k_edges[i - 1] < self.k_edges[i], "k edges must increase");
+            i += 1;
+        }
+    }
+}
+
 /// A set of windows the pipeline can run on. See the [module docs](self).
 ///
 /// All offsets $(\Delta x, \Delta y)$ ($\Delta y$ = row offset) lie in $[-e, e]^2$,
@@ -147,6 +203,20 @@ pub trait WindowSet: Sync {
     fn atoms(&self) -> Atoms<'_>;
     /// IDW table $T\_{idw}(r^2)$, $r^2 = \Delta x^2 + \Delta y^2 \in [0, 2e^2]$, $T\_{idw}(0) = 0$.
     fn idw_table(&self) -> &[f64];
+
+    /// The MMSE's strip-width rule, or `None` (default): the MMSE averages the selection's own
+    /// window $\hat q$.
+    #[inline(always)]
+    fn strip_rule(&self) -> Option<&StripRule<'_>> {
+        None
+    }
+    /// Visit the MMSE strip $q < m$ of candidate width `wi` of [`strip_rule`](Self::strip_rule)
+    /// (default: the selection's window $q$).
+    #[inline(always)]
+    fn iter_strip(&self, wi: usize, q: usize, f: impl FnMut(i32, i32)) {
+        let _ = wi;
+        self.iter_win(q, f)
+    }
 
     /// IDW weight $c\_{ck}$ of offset $(\Delta x, \Delta y)$ (eq. 10), $0$ at the centre.
     #[inline(always)]
@@ -322,6 +392,14 @@ impl<const N: usize, const PP: usize> WindowSet for Window<N, PP> {
     fn idw_table(&self) -> &[f64] {
         WindowSet::idw_table(&**self)
     }
+    #[inline(always)]
+    fn strip_rule(&self) -> Option<&StripRule<'_>> {
+        WindowSet::strip_rule(&**self)
+    }
+    #[inline(always)]
+    fn iter_strip(&self, wi: usize, q: usize, f: impl FnMut(i32, i32)) {
+        WindowSet::iter_strip(&**self, wi, q, f)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -392,5 +470,13 @@ impl<W: WindowSet> WindowSet for WithIdw<'_, W> {
     #[inline(always)]
     fn idw_table(&self) -> &[f64] {
         self.windows.idw_table()
+    }
+    #[inline(always)]
+    fn strip_rule(&self) -> Option<&StripRule<'_>> {
+        self.windows.strip_rule()
+    }
+    #[inline(always)]
+    fn iter_strip(&self, wi: usize, q: usize, f: impl FnMut(i32, i32)) {
+        self.windows.iter_strip(wi, q, f)
     }
 }

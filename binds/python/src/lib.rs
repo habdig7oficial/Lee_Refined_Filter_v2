@@ -352,6 +352,26 @@ mod filter {
 
     supported_sizes!(5, 7, 9, 11, 13, 15, 17, 19, 21);
 
+    /// Masks of size `n` and strip width `w`: every size has [`STRIP_WIDTH`]; 9 and 11 also every
+    /// width of `lib::model::vieira::STRIP_WIDTHS` (compiled in the library).
+    fn lookup_width(n: usize, w: f64) -> PyResult<&'static dyn DynMask> {
+        use lib::model::vieira::{STRIPS11, STRIPS9, STRIP_WIDTHS};
+        let i = STRIP_WIDTHS.iter().position(|&x| x == w);
+        let found: Option<&'static dyn DynMask> = match (n, i) {
+            (9, Some(i)) => Some(&STRIPS9[i]),
+            (11, Some(i)) => Some(&STRIPS11[i]),
+            _ if w == STRIP_WIDTH => lookup(n),
+            _ => None,
+        };
+        found.ok_or_else(|| {
+            if lookup(n).is_none() {
+                PyValueError::new_err(format!("unsupported size {n}, expected one of {SUPPORTED:?}"))
+            } else {
+                PyValueError::new_err(format!("unsupported width {w} for size {n}: every size has {STRIP_WIDTH}; sizes 9 and 11 also have {STRIP_WIDTHS:?}"))
+            }
+        })
+    }
+
     /// Directional masks of the refined Lee filter for an $N \times N$ window.
     ///
     /// `MaskList(size=11)`: $N$ defaults to $11$ ($11 \times 11$, Lee et al., 2020);
@@ -361,6 +381,7 @@ mod filter {
     #[pyclass(name = "MaskList", frozen)]
     struct PyMaskList {
         inner: &'static dyn DynMask,
+        width: f64,
     }
 
     impl PyMaskList {
@@ -382,11 +403,16 @@ mod filter {
     #[pymethods]
     impl PyMaskList {
         #[new]
-        #[pyo3(signature = (size = DEFAULT_SIZE))]
-        fn new(size: usize) -> PyResult<Self> {
-            lookup(size)
-                .map(|inner| Self { inner })
-                .ok_or_else(|| PyValueError::new_err(format!("unsupported size {size}, expected one of {SUPPORTED:?}")))
+        #[pyo3(signature = (size = DEFAULT_SIZE, width = None))]
+        fn new(size: usize, width: Option<f64>) -> PyResult<Self> {
+            let width = width.unwrap_or(STRIP_WIDTH);
+            Ok(Self { inner: lookup_width(size, width)?, width })
+        }
+
+        /// Strip widths available for `size` (always includes the default 3.0).
+        #[staticmethod]
+        fn supported_widths(size: usize) -> Vec<f64> {
+            if size == 9 || size == 11 { lib::model::vieira::STRIP_WIDTHS.to_vec() } else { vec![STRIP_WIDTH] }
         }
 
         /// Supported window sizes $N$.
@@ -399,7 +425,7 @@ mod filter {
 
         /// Strip width $w$.
         #[getter]
-        fn width(&self) -> f64 { STRIP_WIDTH }
+        fn width(&self) -> f64 { self.width }
 
         /// $m = 2(N-1)$.
         fn num_windows(&self) -> usize { self.inner.num_windows() }
@@ -495,7 +521,7 @@ mod filter {
         }
 
         fn __repr__(&self) -> String {
-            format!("MaskList(size={}, width={STRIP_WIDTH})", self.inner.size())
+            format!("MaskList(size={}, width={})", self.inner.size(), self.width)
         }
     }
 
@@ -617,7 +643,7 @@ mod filter {
         idw: Option<&str>,
     ) -> PyResult<SelectedArrays<'py>> {
         let idw = parse_idw(idw)?;
-        run_filter(py, window_set(model, size)?, ptr, device, block, same, idw)
+        run_filter(py, window_set(model, size, None)?, ptr, device, block, same, idw)
     }
 
     /// Default vieira window side: $9 \times 9$ (as accurate as the paper's windows and the
@@ -626,9 +652,24 @@ mod filter {
 
     /// The window set of `model` (`"vieira"` / `"lee"`) and `size` (`None`: 9 for vieira, 11 for
     /// lee, the only size the paper's windows exist in).
-    fn window_set(model: &str, size: Option<usize>) -> PyResult<&'static dyn DynFilter> {
+    fn window_set(model: &str, size: Option<usize>, width: Option<f64>) -> PyResult<&'static dyn DynFilter> {
+        use lib::model::vieira::{ADAPTIVE11, ADAPTIVE9, FIXED11, FIXED9, STRIP_WIDTHS};
         match model {
-            "vieira" => Ok(PyMaskList::new(size.unwrap_or(DEFAULT_SIZE))?.inner.filter()),
+            "vieira" => {
+                let n = size.unwrap_or(DEFAULT_SIZE);
+                let i = width.map(|w| STRIP_WIDTHS.iter().position(|&x| x == w));
+                match (n, i) {
+                    // adaptive MMSE strip width (default), selection on the w = 3 strips
+                    (9, None) => Ok(&ADAPTIVE9),
+                    (11, None) => Ok(&ADAPTIVE11),
+                    // manual: MMSE strips of one width, selection on the w = 3 strips
+                    (9, Some(Some(i))) => Ok(&FIXED9[i]),
+                    (11, Some(Some(i))) => Ok(&FIXED11[i]),
+                    // other sizes: the w = 3 strips everywhere
+                    _ => Ok(PyMaskList::new(n, width)?.inner.filter()),
+                }
+            }
+            "lee" if width.is_some() => Err(PyValueError::new_err("width applies to model=\"vieira\" only (the paper's windows are fixed)")),
             "lee" => match size {
                 None | Some(LeeWindows::SIDE) => Ok(&LEE2020),
                 Some(s) => Err(PyValueError::new_err(format!("model=\"lee\" has 11x11 windows only, got size={s}"))),
@@ -871,8 +912,6 @@ mod filter {
         }
     }
 
-    type FilteredArrays<'py> = (F64Array<'py>, F64Array<'py>, F64Array<'py>, Bound<'py, PyArray2<u32>>);
-
     /// The full refined InSAR filter of Lee et al. (2020) (`lib::lee2020_filter`, or
     /// `lib::gpu::lee2020_filter_gpu` with `device="gpu"`):
     /// centre revision, window selection (coarse step, IDW, directional vs. $\Omega$), sigma range
@@ -883,6 +922,13 @@ mod filter {
     /// * `coherence`: optional $\vert\rho\vert$ raster of shape $(R, C)$; `None` uses the
     ///   homogeneity $\vert\langle e^{j\psi}\rangle\vert$ of the chosen window;
     /// * `size`, `model`, `idw`: the windows, as in `sar_filter` (default vieira 9×9);
+    /// * `width`: strip width $w$ of the MMSE stage (vieira, sizes 9 and 11). `None` (default):
+    ///   **adaptive**, chosen per pixel from the noise limit $\psi\_\xi$ and the local fringe rate
+    ///   (`fringe_rate`) by a table calibrated on simulations (`adaptive_width.md`); a number from
+    ///   `MaskList.supported_widths(size)` fixes it (manual; `3.0` is the earlier fixed default).
+    ///   The window selection always uses the $w = 3$ strips. Other sizes: $w = 3$ only. Not for
+    ///   `model="lee"`;
+    /// * `with_width`: also return the width used per pixel ($0$ where $\Omega$ was averaged);
     /// * `revise`: side $K$ of the centre revision (3, 5, 7, 9 or 11, at most `size`), `None` to
     ///   skip it; `trim`: its trim $t$ (default $\lfloor K^2/4 \rfloor$);
     /// * `centre`: the phase eq. 6 filters, `"revised"` (default: the revised centre $\tilde\psi\_c$,
@@ -903,7 +949,7 @@ mod filter {
     /// $\vert\rho\vert$ used and the number of window pixels in the sigma range, each of shape
     /// $(R - 2e, C - 2e)$ (or $(R, C)$ with `same=True`).
     #[pyfunction]
-    #[pyo3(signature = (z, noise, coherence = None, size = None, model = "vieira", idw = None, revise = Some(3), trim = None, centre = "revised", variant = "complex", device = "gpu", same = false))]
+    #[pyo3(signature = (z, noise, coherence = None, size = None, model = "vieira", idw = None, revise = Some(3), trim = None, centre = "revised", variant = "complex", device = "gpu", same = false, width = None, with_width = false))]
     #[allow(clippy::too_many_arguments)]
     fn lee2020_filter<'py>(
         py: Python<'py>,
@@ -919,7 +965,9 @@ mod filter {
         variant: &str,
         device: &str,
         same: bool,
-    ) -> PyResult<FilteredArrays<'py>> {
+        width: Option<f64>,
+        with_width: bool,
+    ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
         use lib::model::mmse::{CentreValue, MmseVariant};
         let variant = match variant {
             "complex" => MmseVariant::Complex,
@@ -929,7 +977,7 @@ mod filter {
             o => return Err(PyValueError::new_err(format!("variant must be \"complex\", \"anchor\", \"literal\" or \"centre\", got {o:?}"))),
         };
         let idw = parse_idw(idw)?;
-        let f = window_set(model, size)?;
+        let f = window_set(model, size, width)?;
         if !["gpu", "cpu", "single"].contains(&device) {
             return Err(PyValueError::new_err(format!("device must be \"gpu\", \"cpu\" or \"single\" for lee2020_filter, got {device:?}")));
         }
@@ -994,12 +1042,34 @@ mod filter {
             PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), &msg, 1)?;
         }
         let r = r.map_err(|_| pyo3::exceptions::PyKeyboardInterrupt::new_err("lee2020_filter cancelled"))?;
-        Ok((
-            r.mapv(|v| v.phase).into_pyarray(py),
-            r.mapv(|v| v.b).into_pyarray(py),
-            r.mapv(|v| v.rho).into_pyarray(py),
-            r.mapv(|v| v.count).into_pyarray(py),
-        ))
+        let mut items: Vec<Bound<'py, PyAny>> = vec![
+            r.mapv(|v| v.phase).into_pyarray(py).into_any(),
+            r.mapv(|v| v.b).into_pyarray(py).into_any(),
+            r.mapv(|v| v.rho).into_pyarray(py).into_any(),
+            r.mapv(|v| v.count).into_pyarray(py).into_any(),
+        ];
+        if with_width {
+            items.push(r.mapv(|v| v.width).into_pyarray(py).into_any());
+        }
+        pyo3::types::PyTuple::new(py, items)
+    }
+
+    /// Local fringe rate $\hat k$ (rad/px, `lib::model::fringe`): the magnitude of the phase
+    /// gradient from the phasor averages of the horizontal and vertical neighbour steps inside the
+    /// `size` × `size` window of each centre. Shape $(R - 2e, C - 2e)$; the input of the adaptive
+    /// strip width.
+    #[pyfunction]
+    #[pyo3(signature = (z, size = DEFAULT_SIZE))]
+    fn fringe_rate<'py>(py: Python<'py>, z: PyReadonlyArray2<Complex32>, size: usize) -> PyResult<F64Array<'py>> {
+        if size < 3 || size % 2 == 0 {
+            return Err(PyValueError::new_err(format!("size must be odd and at least 3, got {size}")));
+        }
+        let (rows, cols) = { let s = z.shape(); (s[0], s[1]) };
+        let data = contiguous(&z)?;
+        // the same phasors as the filter (lib::phasor), so the values match its strip choice
+        let u = Array2::from_shape_vec((rows, cols), data.iter().map(lib::phasor).collect()).unwrap();
+        let k = lib::model::fringe::fringe_map(&u.view(), size / 2, true, &AtomicBool::new(false)).unwrap();
+        Ok(k.into_pyarray(py))
     }
 
     /// Sorting algorithms available to `revise_center`.

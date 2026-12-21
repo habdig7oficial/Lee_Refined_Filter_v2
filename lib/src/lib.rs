@@ -51,7 +51,7 @@ pub fn e_pow_phase<T: Float, S>(arr: &ArrayBase<S, Ix2>) -> Array2<Complex<T>> w
 /// [`e_pow_phase`]) and widened to $\mathbb{C}\_{64}$, the input of
 /// the coarse step ([`coarse::narrow_down`]).
 #[inline]
-fn phasor<T: Float>(z: &Complex<T>) -> Complex64 {
+pub fn phasor<T: Float>(z: &Complex<T>) -> Complex64 {
     let psi = z.arg();
     Complex64::new(psi.cos().to_f64().unwrap(), psi.sin().to_f64().unwrap())
 }
