@@ -9,20 +9,20 @@
 //! channels, real and imaginary part), although the windows are sparse. The CPU kernel only
 //! reads the points of each window:
 //!
-//! $$U + \vert S_1(\theta_{q_0}) \vert = 121 + 33 = 154 \text{ reads per pixel} \quad (N = 11,\ w = 3),$$
+//! $$U + \vert S\_1(\theta\_{q\_0}) \vert = 121 + 33 = 154 \text{ reads per pixel} \quad (N = 11,\ w = 3),$$
 //!
 //! where $U$ is the union of the 4 sectors and $\Omega$, read once thanks to the shared-point
-//! atoms of [`PreMask::narrow_down_with`] (instead of $4 \vert K_s \vert + \vert \Omega \vert = 269$).
+//! atoms of [`PreMask::narrow_down_with`] (instead of $4 \vert K\_s \vert + \vert \Omega \vert = 269$).
 //!
 //! This kernel does the same as the CPU on the GPU: it walks the **same point lists** (the
-//! $D_4$ walks of [`PreMask::iter_win`] and [`MaskList::iter_win`], expanded once on the host)
-//! in the **same order**, and only for the one strip $q_0$ that is actually needed instead of
+//! $D\_4$ walks of [`PreMask::iter_win`] and [`MaskList::iter_win`], expanded once on the host)
+//! in the **same order**, and only for the one strip $q\_0$ that is actually needed instead of
 //! all $m$.
 //!
 //! # Passes
 //!
 //! For a band of input rows (see [Tiling](#tiling)), with $z$ uploaded once as
-//! $(\Re z, \Im z) \in f_{32}^2$:
+//! $(\Re z, \Im z) \in f\_{32}^2$:
 //!
 //! 1. **`phasor`**, one invocation per pixel: $e^{j\psi}$ is computed **on the device**,
 //!
@@ -32,26 +32,26 @@
 //!    This equals $\cos\psi + j \sin\psi$ with $\psi = \arg z$ (the CPU's `gen_phase` then
 //!    `e_pow_phase`) without any trigonometry, and so without the GPU's approximate
 //!    `atan2` / `cos` / `sin`. Scaling by $a$ keeps $\vert z/a \vert^2 \in [1, 2]$, so no finite $z$
-//!    overflows or underflows in $f_{32}$. $z = 0$ maps to $1$ because $\arg 0 = 0$ on the CPU.
+//!    overflows or underflows in $f\_{32}$. $z = 0$ maps to $1$ because $\arg 0 = 0$ on the CPU.
 //! 2. **`select`**, one invocation per interior centre $c = (i, j)$, exactly
 //!    [`PreMask::narrow_down_with`] followed by [`MaskList::select_unchecked`]:
-//!    * every atom $A_m$ (the points in exactly the windows of mask $m$) is summed once and added
-//!      to the sums of its windows, giving $\Sigma_s$ for the 4 sectors and $\Sigma_\Omega$;
-//!    * $h_s^2 = \vert \Sigma_s / \vert K_s \vert \vert^2$, $\hat s = \arg\max_s h_s^2$ with the lowest
-//!      $s$ winning ties (strict $>$ from $-1$), and $h_\Omega^2 = \vert \Sigma_\Omega / 25 \vert^2$;
-//!    * $q_0 = $ [`PreMask::sector_center_window`]$(\hat s)$ and $h_{q_0}^2$ over $S_1(\theta_{q_0})$;
-//!    * $\hat q = q_\Omega$ if $h_\Omega^2 > h_{q_0}^2$, else $q_0$.
+//!    * every atom $A\_m$ (the points in exactly the windows of mask $m$) is summed once and added
+//!      to the sums of its windows, giving $\Sigma\_s$ for the 4 sectors and $\Sigma\_\Omega$;
+//!    * $h\_s^2 = \vert \Sigma\_s / \vert K\_s \vert \vert^2$, $\hat s = \arg\max\_s h\_s^2$ with the lowest
+//!      $s$ winning ties (strict $>$ from $-1$), and $h\_\Omega^2 = \vert \Sigma\_\Omega / 25 \vert^2$;
+//!    * $q\_0 = $ [`PreMask::sector_center_window`]$(\hat s)$ and $h\_{q\_0}^2$ over $S\_1(\theta\_{q\_0})$;
+//!    * $\hat q = q\_\Omega$ if $h\_\Omega^2 > h\_{q\_0}^2$, else $q\_0$.
 //!
 //! The 6 output fields of a centre (24 bytes) are read back and widened to [`Selected`].
 //!
 //! # Precision
 //!
-//! The GPU computes in $f_{32}$ (most GPUs, Metal included, have no $f_{64}$); the CPU paths
-//! stay in $f_{64}$. The algorithm and the summation order are the same, so the only
+//! The GPU computes in $f\_{32}$ (most GPUs, Metal included, have no $f\_{64}$); the CPU paths
+//! stay in $f\_{64}$. The algorithm and the summation order are the same, so the only
 //! difference is rounding:
 //!
 //! * the phasor differs by $\lesssim 10^{-7}$ per component;
-//! * a sum of $n \le 61$ unit phasors has an absolute error $\lesssim n\,\varepsilon_{32}$, so
+//! * a sum of $n \le 61$ unit phasors has an absolute error $\lesssim n\\,\varepsilon\_{32}$, so
 //!   $h$ and $h^2$ agree with the CPU to $\approx 10^{-6}$;
 //! * a decision (sector, $\Omega$ vs. strip) can differ only where the two competing $h^2$
 //!   are that close on the CPU too. The tests check this: every disagreement must be such a
@@ -67,7 +67,7 @@
 //! # Performance notes (what did **not** help)
 //!
 //! * **Shared-point atoms had no measurable effect here.** Switching this kernel from
-//!   $4 \vert K_s \vert + \vert \Omega \vert = 269$ reads to the $U = 121$ atom reads (see
+//!   $4 \vert K\_s \vert + \vert \Omega \vert = 269$ reads to the $U = 121$ atom reads (see
 //!   [`PreMask::narrow_down_with`]) left the end-to-end time unchanged: 55.9 ms before and after
 //!   (2048², $N = 11$, Criterion, within noise), while the same change made the CPU paths
 //!   about 30 % faster. The run is bound by host $\leftrightarrow$ device transfers
@@ -77,7 +77,7 @@
 //!   overlapped bands, not fewer reads.
 //! * **The IDW refinement costs about 19 ms** at 2048² (56 → 75 ms end to end): the
 //!   `refine_select` pass reads the 16-byte coarse records of all 121 neighbours twice, once
-//!   for $\mathrm{Max}_c$ and once for the weights. Candidates: a separate max-map pass and a
+//!   for $\mathrm{Max}\_c$ and once for the weights. Candidates: a separate max-map pass and a
 //!   tile of the coarse map in workgroup memory (see `optimizations.md`, "Open").
 //! * Raw Vulkan instead of wgpu was considered and rejected: wgpu already runs on native
 //!   Metal / Vulkan / DX12, and a different API cannot reduce transfer time.
@@ -203,8 +203,8 @@ impl Gpu {
     }
 
     /// Output rows per band so that every buffer of the band fits [`Self::max_buffer`]:
-    /// $8 (h + 4e)\,C \le L$ (input and phasor), $16 (h + 2e)(C - 2e) \le L$ (coarse map) and
-    /// $28\, h\, (C - 2e) \le L$ (output).
+    /// $8 (h + 4e)\\,C \le L$ (input and phasor), $16 (h + 2e)(C - 2e) \le L$ (coarse map) and
+    /// $28\\, h\\, (C - 2e) \le L$ (output).
     fn band_rows(&self, cols: usize, out_c: usize, e: usize) -> usize {
         let l = self.max_buffer as usize;
         let by_in = (l / (8 * cols.max(1))).saturating_sub(4 * e);
@@ -245,7 +245,7 @@ impl Lists {
     }
 }
 
-/// $z$ as interleaved $f_{32}$ pairs. `Complex<f32>` is `#[repr(C)]` `{re, im}`, so it is
+/// $z$ as interleaved $f\_{32}$ pairs. `Complex<f32>` is `#[repr(C)]` `{re, im}`, so it is
 /// reinterpreted without a copy; other `T` are converted in parallel.
 fn as_f32_pairs<T: Float + Send + Sync + 'static>(arr: &[Complex<T>]) -> std::borrow::Cow<'_, [u8]> {
     if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
@@ -264,7 +264,7 @@ fn as_f32_pairs<T: Float + Send + Sync + 'static>(arr: &[Complex<T>]) -> std::bo
 }
 
 /// [`sar_filter`](crate::sar_filter) on the GPU with the native kernel: same input, output
-/// layout and algorithm, computed in $f_{32}$ (see the [module docs](self)).
+/// layout and algorithm, computed in $f\_{32}$ (see the [module docs](self)).
 pub fn sar_filter_gpu<T, const N: usize, const PP: usize>(
     window: &MaskList<N, PP>,
     arr: &[Complex<T>],
@@ -429,7 +429,7 @@ mod tests {
         ((*seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
     }
 
-    /// $z = A\, e^{j\psi}$ with random amplitude $A > 0$ and $\psi = f(x, y)$.
+    /// $z = A\\, e^{j\psi}$ with random amplitude $A > 0$ and $\psi = f(x, y)$.
     fn image(rows: usize, cols: usize, seed: u64, f: impl Fn(f64, f64) -> f64) -> Vec<Complex<f32>> {
         let mut s = seed;
         (0..rows * cols)
@@ -442,12 +442,12 @@ mod tests {
             .collect()
     }
 
-    /// Tolerance of $f_{32}$ vs $f_{64}$ on $h$ and $h^2$ (sums of $\le 61$ unit phasors).
+    /// Tolerance of $f\_{32}$ vs $f\_{64}$ on $h$ and $h^2$ (sums of $\le 61$ unit phasors).
     const TOL: f64 = 1e-5;
 
     /// Pass 1 alone: $\vert e^{j\psi} \vert = 1$, equal to $\cos\psi + j\sin\psi$, robust for
     /// tiny / huge $\vert z \vert$, and $z = 0 \mapsto 1$. Checked through $\Omega$ on a single
-    /// centre: with all 25 samples equal to $v$, $h_\Omega = 1$ iff $\vert v \vert = 1$.
+    /// centre: with all 25 samples equal to $v$, $h\_\Omega = 1$ iff $\vert v \vert = 1$.
     #[test]
     fn phasor_is_unit_and_robust() {
         let Some(g) = gpu() else { return };
@@ -463,7 +463,7 @@ mod tests {
 
     /// $e^{j\psi}$ ignores the amplitude: scaling every pixel by its own $A > 0$ only changes
     /// rounding, so values agree to $10^{-6}$ and a decision may flip only at a near-tie
-    /// (equal premask magnitudes, or $h_\Omega \approx h_{q_0}$).
+    /// (equal premask magnitudes, or $h\_\Omega \approx h\_{q\_0}$).
     #[test]
     fn amplitude_invariant() {
         let Some(g) = gpu() else { return };
@@ -486,17 +486,17 @@ mod tests {
         }
     }
 
-    /// Theory: with fringes along $\theta_0$, $\psi = k(x \sin\theta_0 - y \cos\theta_0)$, the
-    /// phase is constant along lines of direction $\theta_0$ and changes by $k d$ at distance
+    /// Theory: with fringes along $\theta\_0$, $\psi = k(x \sin\theta\_0 - y \cos\theta\_0)$, the
+    /// phase is constant along lines of direction $\theta\_0$ and changes by $k d$ at distance
     /// $d$ across them. With a low fringe rate ($k = 0.25$ rad/px, so a premask wedge stays within
     /// one fringe):
-    /// * the sector containing $\theta_0$ (sector $s$ covers $[\frac{s\pi}{4}, \frac{(s+1)\pi}{4}]$)
+    /// * the sector containing $\theta\_0$ (sector $s$ covers $[\frac{s\pi}{4}, \frac{(s+1)\pi}{4}]$)
     ///   is the most homogeneous, so it wins;
-    /// * its centre strip $q_0$ (angle $\theta_0$, $\vert d \vert \le \frac{w}{2}$) has
-    ///   $h_{q_0} \approx 1 - \frac{k^2 \langle d^2 \rangle}{2} > 0.95$, while $\Omega$ reaches
+    /// * its centre strip $q\_0$ (angle $\theta\_0$, $\vert d \vert \le \frac{w}{2}$) has
+    ///   $h\_{q\_0} \approx 1 - \frac{k^2 \langle d^2 \rangle}{2} > 0.95$, while $\Omega$ reaches
     ///   $\vert d \vert$ up to $2\sqrt{2}$ and is less homogeneous, so the strip is kept.
     ///
-    /// The $f_{64}$ CPU backend must reach the same decisions.
+    /// The $f\_{64}$ CPU backend must reach the same decisions.
     #[test]
     fn picks_the_fringe_direction() {
         let Some(g) = gpu() else { return };
@@ -530,9 +530,9 @@ mod tests {
         }
     }
 
-    /// Matches the $f_{64}$ CPU backend (and hence `cpu` / `single`, which are bit-identical)
-    /// on noisy fringes, 11×11 and 9×9, $f_{32}$ and $f_{64}$ input: values within rounding,
-    /// and every differing decision (sector, IDW $q^*$, $\Omega$) justified by a near-tie on the
+    /// Matches the $f\_{64}$ CPU backend (and hence `cpu` / `single`, which are bit-identical)
+    /// on noisy fringes, 11×11 and 9×9, $f\_{32}$ and $f\_{64}$ input: values within rounding,
+    /// and every differing decision (sector, IDW $q^\*$, $\Omega$) justified by a near-tie on the
     /// CPU, at most 2 % of the centres (`testutil::assert_matches_cpu`).
     #[test]
     fn matches_cpu_backends() {
@@ -547,7 +547,7 @@ mod tests {
         }
     }
 
-    /// Also agrees with the Burn backend (both $f_{32}$, different summation order).
+    /// Also agrees with the Burn backend (both $f\_{32}$, different summation order).
     #[test]
     fn matches_burn_backend() {
         let Some(g) = gpu() else { return };

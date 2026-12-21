@@ -1,5 +1,5 @@
-//! Test helpers shared by the backends: comparison of an $f_{32}$ backend (Burn, native GPU)
-//! with the $f_{64}$ CPU pipeline, where a differing **decision** is only accepted when the CPU
+//! Test helpers shared by the backends: comparison of an $f\_{32}$ backend (Burn, native GPU)
+//! with the $f\_{64}$ CPU pipeline, where a differing **decision** is only accepted when the CPU
 //! shows the near-tie that explains it.
 
 use ndarray::Array2;
@@ -28,20 +28,20 @@ pub(crate) fn noisy_fringes(rows: usize, cols: usize, seed: u64) -> Vec<Complex<
         .collect()
 }
 
-/// Asserts that `got` (an $f_{32}$ backend) matches the $f_{64}$ CPU [`crate::sar_filter`] on
+/// Asserts that `got` (an $f\_{32}$ backend) matches the $f\_{64}$ CPU [`crate::sar_filter`] on
 /// `z`:
 ///
-/// * $h$ and $h_\Omega^2$ of the coarse step always within `tol`;
+/// * $h$ and $h\_\Omega^2$ of the coarse step always within `tol`;
 /// * a different **sector** only where the CPU's winning and the other sector's $h^2$ are within
 ///   `tol` (a tie);
-/// * a different **$q^*$** only where the CPU's IDW is a near-tie: a neighbour's sector already
-///   differs, a neighbour's $h$ is within `tol` of the threshold $0.3\,\mathrm{Max}$, or
+/// * a different **$q^\*$** only where the CPU's IDW is a near-tie: a neighbour's sector already
+///   differs, a neighbour's $h$ is within `tol` of the threshold $0.3\\,\mathrm{Max}$, or
 ///   $\hat\gamma m / \pi$ is within $10^{-3}$ of a rounding boundary;
-/// * a different **window** ($\Omega$ vs. strip) only where $h_\Omega^2 \approx h_{q^*}^2$;
+/// * a different **window** ($\Omega$ vs. strip) only where $h\_\Omega^2 \approx h\_{q^\*}^2$;
 /// * otherwise the selected magnitude within `tol`;
 ///
 /// and that at most 2 % of the centres differ at all. Returns the number of differing
-/// (sector, $q^*$, window) decisions.
+/// (sector, $q^\*$, window) decisions.
 pub(crate) fn assert_matches_cpu<const N: usize, const PP: usize>(
     m: &MaskList<N, PP>,
     z: &[Complex<f32>],

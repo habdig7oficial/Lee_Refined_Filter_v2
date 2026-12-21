@@ -37,6 +37,8 @@ end-to-end numbers are in [Current timings](#current-timings).
 | 14 | Centre excluded by $T_{idw}(0) = 0$ | `cck::idw_table` | no centre test in the IDW loop | exact |
 | 15 | Burn IDW by shifted slices (not `unfold4d`) | `parallel::sar_filter_burn_core` | Burn 3.74 s → 0.885 s (−76 %) | same arithmetic |
 | 16 | Coarse map kept on the device | `gpu/select.wgsl`, Burn pipeline | no readback between coarse step, IDW and selection | identical |
+| 17 | Noise tables instead of per-pixel integration | `noise::NoiseTable` | $(\psi_\xi, \sigma_v^2)$ per pixel: 159 µs → 27 ns (≈ 5900×); one-off build 3–23 ms | $\le 10^{-6}$ rad / $10^{-5}$ rel. interpolation error |
+| 18 | Lee pdf via the connection formula | `noise::lee` | $O(L)$ terms in every regime, no overflow for any $L$, no tail cancellation | more accurate than the direct formula |
 
 Tried and dropped or neutral: see [Tried, not kept](#tried-not-kept).
 
@@ -222,6 +224,30 @@ $h + 4e$ input rows, clipped at the map, so every band sees exactly the neighbou
 whole-image run (`bands_are_seamless`).
 
 ---
+
+## 17. Noise tables instead of per-pixel integration
+
+The R reference filter finds $\psi_\xi$ by a linear search and computes $\bar\psi_v$, $\sigma_v^2$ with
+two numerical integrals **for every pixel**; the "Fast noise reduction" paper names numerical
+integration as its main bottleneck. These quantities depend only on $\vert\rho\vert$ (for a given
+model, $L$, $\xi$), so `NoiseTable` solves them once on a 256-interval grid uniform in the
+coherence angle ($\vert\rho\vert = \sin\varphi$) and interpolates with a monotone cubic: an $O(1)$
+lookup, 27 ns per pixel instead of 159 µs (root + integrals with the same Gauss–Kronrod
+quadrature). Details and the model comparison: [`noise_models.md`](noise_models.md).
+
+Two things that did not work in the first versions of the grid: $\vert\rho\vert = \rho_{max}\sin(\frac{\pi}{2}\frac{i}{n})$
+is flat at its last node, so $\psi_\xi$ bent sharply there ($4\cdot10^{-6}$ rad error); and the
+classic PCHIP harmonic-mean slopes are only first order. Uniform-angle grid + central slopes
+with the Fritsch–Carlson limiter + 2 extra nodes beyond each end fixed both.
+
+## 18. Lee pdf via the connection formula
+
+For $\beta^2 \ge \frac12$ and in the tail the ${}_2F_1$ is evaluated after Gauss's connection formula,
+which for this pdf turns the two large terms of the direct form into one exact term
+(`noise_models.md`): no overflow for any $L$ (the paper's R version failed above $L = 171$), no
+cancellation in the tail, $O(L)$ series terms. With the $L$-only constants precomputed and the
+series summed multiplicatively (instead of in log scale), the Lee pdf costs 105–355 µs per 1000
+points; the same precomputation made Gierull's 2–8× faster than its first version.
 
 ## Current timings
 

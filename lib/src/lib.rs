@@ -1,5 +1,6 @@
 #![allow(incomplete_features)]
 #![feature(generic_const_exprs)] // needs rust nightly features
+#![feature(float_gamma)] // f64::ln_gamma for the phase-noise pdfs (`noise`)
 
 use num_complex::{Complex, Complex64};
 use num_traits::float::*;
@@ -22,6 +23,7 @@ impl std::error::Error for Cancelled {}
 
 pub mod interferogram;
 pub mod model;
+pub mod noise;
 pub mod pad;
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -36,7 +38,7 @@ mod util;
 
 // Implements ${e^\psi z}$
 ///
-/// Calculates $e^{\psi z}$, necessary for $e^{j \gamma \(kx, ky\)}$
+/// Calculates $e^{\psi z}$, necessary for $e^{j \gamma(k\_x, k\_y)}$
 ///
 /// Sequential; see `parallel::e_pow_phase` (feature `burn`) for the Burn version.
 pub fn e_pow_phase<T: Float, S>(arr: &ArrayBase<S, Ix2>) -> Array2<Complex<T>> where S: Data<Elem = T> {
@@ -44,7 +46,7 @@ pub fn e_pow_phase<T: Float, S>(arr: &ArrayBase<S, Ix2>) -> Array2<Complex<T>> w
 }
 
 /// $e^{j\psi}$ with $\psi = \arg z$, computed in `T` (as [`interferogram::gen_phase`] then
-/// [`e_pow_phase`]) and widened to $\mathbb{C}_{64}$, the input of
+/// [`e_pow_phase`]) and widened to $\mathbb{C}\_{64}$, the input of
 /// [`PreMask::narrow_down`](model::vieira::PreMask::narrow_down).
 #[inline]
 fn phasor<T: Float>(z: &Complex<T>) -> Complex64 {
@@ -67,12 +69,12 @@ fn report_header<const N: usize, const PP: usize>(window: &MaskList<N, PP>, rows
 ///
 /// Three stages run on the same $e^{j\psi}$ image, computed once:
 /// 1. coarse direction: [`PreMask::narrow_down`](model::vieira::PreMask::narrow_down), the best
-///    of the 4 premask sectors, which gives the initial window $q_0$ (and $h_\Omega$);
+///    of the 4 premask sectors, which gives the initial window $q\_0$ (and $h\_\Omega$);
 /// 2. IDW refinement (eqs. 8–11): [`MaskList::refine_all`] interpolates the direction of every
-///    centre from its neighbours on the coarse map and gives $q^* \in [0, m)$ (see
+///    centre from its neighbours on the coarse map and gives $q^\* \in [0, m)$ (see
 ///    [`refine`](model::vieira::refine));
-/// 3. directional vs. omnidirectional: [`MaskList::select`] keeps $q^*$ or switches to the
-///    $5 \times 5$ window $\Omega$ when $h_\Omega > h_{q^*}$ (see [`select`](model::vieira::select)).
+/// 3. directional vs. omnidirectional: [`MaskList::select`] keeps $q^\*$ or switches to the
+///    $5 \times 5$ window $\Omega$ when $h\_\Omega > h\_{q^\*}$ (see [`select`](model::vieira::select)).
 ///
 /// `arr` is the row-major complex image $z$ of shape $(\text{rows}, \text{cols})$, and
 /// `window` the $N \times N$ mask set (e.g. `&WINDOW11X11` or `&WINDOW9X9`). With
@@ -85,7 +87,7 @@ fn report_header<const N: usize, const PP: usize>(window: &MaskList<N, PP>, rows
 ///
 /// Returns an array of shape $(\text{rows} - 2e,\ \text{cols} - 2e)$ (empty when the image is
 /// smaller than the window), whose element $[r, c]$ belongs to pixel $(j, i) = (r + e,\ c + e)$:
-/// a [`Selected`] holding the coarse result, $q^*$ and the chosen window with its homogeneity.
+/// a [`Selected`] holding the coarse result, $q^\*$ and the chosen window with its homogeneity.
 /// [`sar_filter_same`] pads the input first and returns one result per input pixel.
 ///
 /// Sequential; [`sar_filter_par`] gives the same result in parallel.
@@ -120,7 +122,7 @@ pub fn sar_filter_cancellable<T: Float, const N: usize, const PP: usize>(
     Ok(out)
 }
 
-/// Default tile $b_h \times b_w$ of [`sar_filter_par`]: $32 \times 64$ centres, an input patch
+/// Default tile $b\_h \times b\_w$ of [`sar_filter_par`]: $32 \times 64$ centres, an input patch
 /// of $\approx 50$ KiB for $N = 11$.
 pub const DEFAULT_BLOCK: (usize, usize) = (32, 64);
 
@@ -128,7 +130,7 @@ pub const DEFAULT_BLOCK: (usize, usize) = (32, 64);
 ///
 /// $e^{j\psi}$ is computed in parallel per pixel, then
 /// [`PreMask::narrow_down_par`](model::vieira::PreMask::narrow_down_par) processes tiles of
-/// `block` $= (b_h, b_w)$ centres (see [`DEFAULT_BLOCK`]) on the rayon pool, then
+/// `block` $= (b\_h, b\_w)$ centres (see [`DEFAULT_BLOCK`]) on the rayon pool, then
 /// [`MaskList::refine_par`] and [`MaskList::select_par`] run one row per task.
 pub fn sar_filter_par<T: Float + Send + Sync, const N: usize, const PP: usize>(
     window: &MaskList<N, PP>,
@@ -219,7 +221,7 @@ pub fn sar_filter_gpu_same<T: Float + Send + Sync + 'static, const N: usize, con
 
 /// [`sar_filter`] on a Burn `device` (GPU with feature `gpu`) via
 /// [`parallel::sar_filter_burn_core`]: one upload of $z$, then $e^{j\psi}$, the coarse map, the
-/// IDW refinement and the selection all on the device, and one readback, in $f_{32}$. Same output
+/// IDW refinement and the selection all on the device, and one readback, in $f\_{32}$. Same output
 /// layout; see that function for the precision.
 ///
 /// [`gpu::sar_filter_gpu`] (feature `gpu`) is the faster native kernel.

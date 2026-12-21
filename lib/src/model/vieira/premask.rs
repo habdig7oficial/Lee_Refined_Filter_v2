@@ -15,15 +15,15 @@
 //! edge normals, mitre corners and a square root, i.e. up to 7 point-in-triangle tests per
 //! point. But a convex polygon united with its mitred outward edge strips is exactly the
 //! polygon with every edge moved outward by $t$, so $W$ is the intersection of 3 half-planes
-//! $n_i \cdot p \le n_i \cdot v_i + t$ (outward unit normals $n_i$):
+//! $n\_i \cdot p \le n\_i \cdot v\_i + t$ (outward unit normals $n\_i$):
 //!
-//! $$W = \{ (x, y) : -y \le t \} \cap \{ (x, y) : x \le L + t \} \cap
-//!       \Big\{ (x, y) : \tfrac{y - x}{\sqrt{2}} \le t \Big\}.$$
+//! $$W = \\{ (x, y) : -y \le t \\} \cap \\{ (x, y) : x \le L + t \\} \cap
+//!       \Big\\{ (x, y) : \tfrac{y - x}{\sqrt{2}} \le t \Big\\}.$$
 //!
-//! Inside the window $x \le e = \lfloor N/2 \rfloor < L$, so the middle constraint always holds
+//! Inside the window $x \le e = \lfloor N/2 \rfloor \lt  L$, so the middle constraint always holds
 //! and membership reduces to two comparisons:
 //!
-//! $$(x, y) \in W \iff y \ge -t \ \land\ y - x \le \sqrt{2}\,t.$$
+//! $$(x, y) \in W \iff y \ge -t \ \land\ y - x \le \sqrt{2}\\,t.$$
 //!
 //! Same point sets for every $N$ and $t \ge 0$ (checked against the old triangle + stroke
 //! construction in the tests), and the closed form makes the shape explicit: a band of
@@ -32,7 +32,7 @@
 //! # Storage
 //!
 //! As for the fine windows only the origin and the half-plane
-//! $H = \{x > 0 \lor (x = 0 \land y > 0)\}$ of $W \cup -W$ are stored, once for all
+//! $H = \\{x > 0 \lor (x = 0 \land y > 0)\\}$ of $W \cup -W$ are stored, once for all
 //! 4 sectors: [`total_pre_count`] gives the exact size $PP$, [`build_pre_points`] fills it.
 
 use num_complex::Complex64;
@@ -51,7 +51,7 @@ const SQRT_2: f64 = core::f64::consts::SQRT_2;
 /// Tolerance so lattice points on the boundary are kept consistently.
 const EPS: f64 = 1e-9;
 
-/// $(x, y) \in W \iff y \ge -t \land y - x \le \sqrt{2}\,t$ (the base wedge, see the module docs).
+/// $(x, y) \in W \iff y \ge -t \land y - x \le \sqrt{2}\\,t$ (the base wedge, see the module docs).
 const fn in_wedge(x: i32, y: i32, t: f64) -> bool {
     let (x, y) = (x as f64, y as f64);
     y >= -t - EPS && y - x <= SQRT_2 * t + EPS
@@ -118,10 +118,10 @@ pub const ATOM_MASKS: usize = 2 * OMNI_BIT;
 pub const ATOM_STARTS: usize = ATOM_MASKS + 1;
 const _: () = assert!(ATOM_STARTS == 33, "build_atoms hard-codes 33 starts");
 
-/// $(x, y) \in g_s(W \cup -W)$, tested as $g_s^{-1}(x, y) \in W \cup -W$ with
-/// $g_0 = \mathrm{id}$, $g_1 = \sigma$, $g_2 = \rho$, $g_3 = \rho\sigma$ (see [`PreMask`]):
+/// $(x, y) \in g\_s(W \cup -W)$, tested as $g\_s^{-1}(x, y) \in W \cup -W$ with
+/// $g\_0 = \mathrm{id}$, $g\_1 = \sigma$, $g\_2 = \rho$, $g\_3 = \rho\sigma$ (see [`PreMask`]):
 /// $\sigma^{-1}(x, y) = (y, x)$, $\rho^{-1}(x, y) = (y, -x)$, $(\rho\sigma)^{-1}(x, y) = (-x, y)$.
-/// Checked against the $D_4$ walk of [`PreMask::iter_win`] in the tests.
+/// Checked against the $D\_4$ walk of [`PreMask::iter_win`] in the tests.
 const fn in_sector(s: usize, x: i32, y: i32, t: f64) -> bool {
     let (u, v) = match s {
         0 => (x, y),
@@ -211,16 +211,16 @@ pub struct Narrowed {
     pub sector: usize,
     /// Representative fine window (centre of the sector): the initial window angle.
     pub window: usize,
-    /// $\vert \langle e^{j\psi_z} \rangle \vert_{max}$, 0 if no sample was valid.
+    /// $\vert \langle e^{j\psi\_z} \rangle \vert\_{max}$, 0 if no sample was valid.
     pub magnitude: f64,
-    /// $h_\Omega^2 = \vert \langle e^{j\psi_z} \rangle_\Omega \vert^2$ over the $5 \times 5$
+    /// $h\_\Omega^2 = \vert \langle e^{j\psi\_z} \rangle\_\Omega \vert^2$ over the $5 \times 5$
     /// omnidirectional window, computed here while the neighbourhood is in cache and consumed by
     /// [`MaskList::select`](super::MaskList::select). Kept squared: the selection compares
     /// $h^2$ and only the winner pays a square root. 0 if no sample was valid.
     pub omni_h2: f64,
 }
 
-/// 4 coarse directional windows, compressed with the same $D_4$ logic as
+/// 4 coarse directional windows, compressed with the same $D\_4$ logic as
 /// [`MaskList`](super::MaskList).
 ///
 /// Window $s$ covers fringe directions $\theta \in [\frac{s\pi}{4}, \frac{(s+1)\pi}{4}]$ (mod $\pi$):
@@ -271,7 +271,7 @@ impl<const N: usize, const PP: usize> PreMask<N, PP> {
         }
     }
 
-    /// Distinct points read per centre, $U$ (vs. $4 \vert K_s \vert + \vert \Omega \vert$ without atoms).
+    /// Distinct points read per centre, $U$ (vs. $4 \vert K\_s \vert + \vert \Omega \vert$ without atoms).
     pub fn union_len(&self) -> usize {
         self.atoms.len()
     }
@@ -360,7 +360,7 @@ impl<const N: usize, const PP: usize> PreMask<N, PP> {
     /// For each premask window, averages the samples returned by
     /// `get(dx, dy)` (relative to the centre pixel, `None` = outside the
     /// image) and keeps the window with the largest
-    /// $\vert \langle e^{j\psi_z} \rangle \vert$.
+    /// $\vert \langle e^{j\psi\_z} \rangle \vert$.
     /// On ties the lowest window wins.
     pub fn narrow_down_with(&self, mut get: impl FnMut(i32, i32) -> Option<Complex64>) -> Narrowed {
         // Shared points: each atom $A_m$ (points in exactly the windows of mask $m$) is read and
@@ -415,7 +415,7 @@ impl<const N: usize, const PP: usize> PreMask<N, PP> {
     }
 
     /// [`narrow_down_with`](Self::narrow_down_with) on an image of
-    /// $e^{j\psi_z}$ centred at column `i`, row `j`. Pixels outside the image
+    /// $e^{j\psi\_z}$ centred at column `i`, row `j`. Pixels outside the image
     /// are skipped and each mean uses its number of valid samples.
     pub fn narrow_down<S: Data<Elem = Complex64>>(
         &self,
@@ -441,9 +441,9 @@ mod tests {
 
     /// The atoms partition the union: every point is in exactly one atom, atom $m$ is exactly
     /// the points whose membership is $m$, and gathering the atoms with bit $s$ rebuilds sector
-    /// $s$ as the $D_4$ walk [`PreMask::iter_win`] defines it (and bit 4 rebuilds $\Omega$).
+    /// $s$ as the $D\_4$ walk [`PreMask::iter_win`] defines it (and bit 4 rebuilds $\Omega$).
     /// For the default thickness the union is the whole window: $U = N^2$ reads instead of
-    /// $4 \vert K_s \vert + 25$.
+    /// $4 \vert K\_s \vert + 25$.
     fn check_atoms<const N: usize, const PP: usize>(pre: &PreMask<N, PP>) {
         let set = |f: &dyn Fn(&mut dyn FnMut(i32, i32))| {
             let mut v = Vec::new();
@@ -496,13 +496,13 @@ mod tests {
     /// rounding, within the rigorous bound for **any** order of the $n - 1$ additions
     /// (Higham, *Accuracy and Stability of Numerical Algorithms*, §4.2):
     ///
-    /// $$\vert \hat\Sigma - \Sigma \vert \le \sqrt{2}\, \gamma_{n-1} \sum_k \vert u_k \vert
-    ///   = \sqrt{2}\, \gamma_{n-1}\, n, \qquad \gamma_k = \frac{k \varepsilon}{1 - k \varepsilon},$$
+    /// $$\vert \hat\Sigma - \Sigma \vert \le \sqrt{2}\\, \gamma\_{n-1} \sum\_k \vert u\_k \vert
+    ///   {}= \sqrt{2}\\, \gamma\_{n-1}\\, n, \qquad \gamma\_k = \frac{k \varepsilon}{1 - k \varepsilon},$$
     ///
-    /// ($\vert u_k \vert = 1$; $\sqrt 2$ for the two components), hence for $h^2 = \vert \Sigma \vert^2 / n^2$
+    /// ($\vert u\_k \vert = 1$; $\sqrt 2$ for the two components), hence for $h^2 = \vert \Sigma \vert^2 / n^2$
     ///
-    /// $$\vert \hat h^2 - h^2 \vert \le \frac{(2 \vert \Sigma \vert + \delta)\,\delta}{n^2} + 4 \varepsilon,
-    ///   \qquad \delta = \sqrt 2\, \gamma_{n-1}\, n.$$
+    /// $$\vert \hat h^2 - h^2 \vert \le \frac{(2 \vert \Sigma \vert + \delta)\\,\delta}{n^2} + 4 \varepsilon,
+    ///   \qquad \delta = \sqrt 2\\, \gamma\_{n-1}\\, n.$$
     ///
     /// Checked against the compensated sum on random-phase images (the hardest case: terms
     /// cancel), for $\Omega$ and for the winning sector. The observed error is also reported to
@@ -586,7 +586,7 @@ mod tests {
         core::array::from_fn(|i| [v[i], v[(i + 1) % 3], corners[(i + 1) % 3], corners[i]])
     }
 
-    /// Brute force: build the triangle of sector $s$ explicitly (no $D_4$ tricks),
+    /// Brute force: build the triangle of sector $s$ explicitly (no $D\_4$ tricks),
     /// stroke it, and symmetrise by $180°$.
     fn direct_pre<const N: usize>(s: usize, t: f64) -> Vec<(i32, i32)> {
         let l = N as f64 / 2.0;

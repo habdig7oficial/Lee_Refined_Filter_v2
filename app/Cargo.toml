@@ -16,3 +16,7 @@ criterion = "0.8.2"
 [[bench]]
 name = "sar_filter"
 harness = false
+
+[[bench]]
+name = "noise"
+harness = false

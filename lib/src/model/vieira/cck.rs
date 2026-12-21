@@ -1,14 +1,14 @@
-//! Distance weights $C_{ck}$ of [(Lee et al., 2020)](https://ieeexplore.ieee.org/document/8906002),
+//! Distance weights $C\_{ck}$ of [(Lee et al., 2020)](https://ieeexplore.ieee.org/document/8906002),
 //! stored as a radial table.
 //!
-//! $$C_{ck} = \frac{1}{\sqrt{(c_x - k_x)^2 + (c_y - k_y)^2}}$$
+//! $$C\_{ck} = \frac{1}{\sqrt{(c\_x - k\_x)^2 + (c\_y - k\_y)^2}}$$
 //!
-//! $C_{ck}$ depends only on $r^2 = \Delta x^2 + \Delta y^2$ (it is invariant under the whole
-//! $D_4$ group and more), so instead of the $N \times N$ matrix the table
+//! $C\_{ck}$ depends only on $r^2 = \Delta x^2 + \Delta y^2$ (it is invariant under the whole
+//! $D\_4$ group and more), so instead of the $N \times N$ matrix the table
 //! $T[r^2] = 1/\sqrt{r^2}$, $r^2 \in [0, 2e^2]$, $e = \lfloor N/2 \rfloor$, is stored and read as
 //! $T[\Delta x^2 + \Delta y^2]$: no centre offset, no $\vert \cdot \vert$, no branches.
 //! For $N = 11$ that is $2 \cdot 25 + 1 = 51$ entries instead of $121$;
-//! $T_{0} = +\infty$ (centre pixel), as in the original matrix.
+//! $T\_{0} = +\infty$ (centre pixel), as in the original matrix.
 //!
 //! Further described in: Enhanced Interferometric Phase Noise Filtering of the Refined InSAR Filter.
 
@@ -32,11 +32,11 @@ pub const fn cck_table<const R: usize>() -> [f64; R] {
 /// IDW weight table of the refinement (eq. 10): [`cck_table`] with the centre entry set to
 /// zero,
 ///
-/// $$T_{idw}(0) = 0, \qquad T_{idw}(r^2) = \frac{1}{\sqrt{r^2}} \quad (r^2 > 0).$$
+/// $$T\_{idw}(0) = 0, \qquad T\_{idw}(r^2) = \frac{1}{\sqrt{r^2}} \quad (r^2 > 0).$$
 ///
-/// eq. 10 is undefined at the centre ($c_{cc} = 1/0$), and the centre is the pixel being
+/// eq. 10 is undefined at the centre ($c\_{cc} = 1/0$), and the centre is the pixel being
 /// estimated, so it must not vote. Zeroing $T(0)$ removes it from
-/// $\sum_k c_{ck} d_{ck} e^{j2\gamma_k}$ without a test on the centre position in the hot loop.
+/// $\sum\_k c\_{ck} d\_{ck} e^{j2\gamma\_k}$ without a test on the centre position in the hot loop.
 pub const fn idw_table<const R: usize>() -> [f64; R] {
     let mut t = cck_table::<R>();
     t[0] = 0.0;

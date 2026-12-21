@@ -1,11 +1,11 @@
 //! Implements the algorithm improvement of [(Vieira et al., 2026)](https://doi.org/10.5281/zenodo.22985225):
 //! directional masks for the refined Lee filter, built at compile time and stored using
-//! $D_4$ symmetry.
+//! $D\_4$ symmetry.
 //!
 //! For an odd $N$ (window centred on the origin, $e = \lfloor N/2 \rfloor$) the fine windows
 //! are the strips
 //!
-//! $$S_1(\theta) = \{ (x, y) \in [-e, e]^2 \cap \mathbb{Z}^2 : \vert x \sin\theta - y \cos\theta \vert \le \tfrac{w}{2} \}$$
+//! $$S\_1(\theta) = \\{ (x, y) \in [-e, e]^2 \cap \mathbb{Z}^2 : \vert x \sin\theta - y \cos\theta \vert \le \tfrac{w}{2} \\}$$
 //!
 //! Symmetries used:
 //!   * $180°$ rotation $(x, y) \mapsto (-x, -y)$: every window is point-symmetric, so only one
@@ -20,9 +20,9 @@
 //! | module | contents |
 //! |---|---|
 //! | [`geometry`] | strip membership, window counts and angles |
-//! | [`symmetry`] | the $D_4$ walk rebuilding a window from its stored half-plane |
-//! | [`cck`] | radial $C_{ck}$ distance-weight table |
-//! | [`mask_list`] | fine windows $S_1(\theta_q)$: const passes, [`MaskList`], [`mask_list!`](crate::mask_list) |
+//! | [`symmetry`] | the $D\_4$ walk rebuilding a window from its stored half-plane |
+//! | [`cck`] | radial $C\_{ck}$ distance-weight table |
+//! | [`mask_list`] | fine windows $S\_1(\theta\_q)$: const passes, [`MaskList`], [`mask_list!`](crate::mask_list) |
 //! | [`premask`] | 4 coarse sector windows, closed-form geometry, per-pixel [`PreMask::narrow_down`] |
 //! | [`image`] | whole-image `narrow_down` (sequential / tiled parallel, cancellable) |
 //! | [`refine`] | IDW refinement of the window angle (eqs. 8–11), [`max_map`] |

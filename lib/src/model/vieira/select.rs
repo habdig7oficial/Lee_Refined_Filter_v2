@@ -5,27 +5,27 @@
 //! evenly. For each centre $c = (i, j)$, with the directional window $q$ already chosen, both
 //! candidates are scored by their homogeneity
 //!
-//! $$h_q(c) = \big\vert \langle e^{j\psi_z} \rangle_{S_1(\theta_q)} \big\vert, \qquad
-//!   h_\Omega(c) = \big\vert \langle e^{j\psi_z} \rangle_{\Omega} \big\vert,$$
+//! $$h\_q(c) = \big\vert \langle e^{j\psi\_z} \rangle\_{S\_1(\theta\_q)} \big\vert, \qquad
+//!   h\_\Omega(c) = \big\vert \langle e^{j\psi\_z} \rangle\_{\Omega} \big\vert,$$
 //!
 //! ($h = 1$ when every phase in the window is equal, $h \to 0$ when they are uniformly
 //! distributed). The window used for the MMSE is then
 //!
-//! $$\hat q(c) = \begin{cases} q_\Omega & h_\Omega(c) > h_q(c) \\ q & \text{otherwise} \end{cases}$$
+//! $$\hat q(c) = \begin{cases} q\_\Omega & h\_\Omega(c) > h\_q(c) \\\\ q & \text{otherwise} \end{cases}$$
 //!
-//! (the "$\vert \langle e^{j\psi_z} \rangle \vert < \vert \langle e^{j\psi_z} \rangle \vert_{max}$"
+//! (the "$\vert \langle e^{j\psi\_z} \rangle \vert \lt  \vert \langle e^{j\psi\_z} \rangle \vert\_{max}$"
 //! diamond of Fig. 4; exact ties keep the directional window. In flat areas
-//! $h_q \approx h_\Omega \approx 1$ and the winner is decided by rounding, which is harmless
+//! $h\_q \approx h\_\Omega \approx 1$ and the winner is decided by rounding, which is harmless
 //! because both windows are equally homogeneous there). The comparison is made on
 //! $h^2 = \vert \Sigma \vert^2 / \vert W \vert^2$, so only one square root is taken, for the winner.
 //!
-//! $h_{\hat q}$ is kept in [`Selected::magnitude`]: it is the local coherence estimate
+//! $h\_{\hat q}$ is kept in [`Selected::magnitude`]: it is the local coherence estimate
 //! $\vert \hat\rho \vert$ used by the sigma / MMSE steps when no coherence raster is given.
 //!
-//! # Where $h_\Omega$ comes from
+//! # Where $h\_\Omega$ comes from
 //!
-//! $\Sigma_\Omega$ does not depend on $q$, so [`PreMask::narrow_down`] accumulates it while the
-//! $N \times N$ neighbourhood is already in cache and stores $h_\Omega^2$ in
+//! $\Sigma\_\Omega$ does not depend on $q$, so [`PreMask::narrow_down`] accumulates it while the
+//! $N \times N$ neighbourhood is already in cache and stores $h\_\Omega^2$ in
 //! [`Narrowed::omni_h2`]. The selection itself only sums the directional strip.
 //!
 //! # Input reuse
@@ -36,9 +36,9 @@
 //!
 //! # Directional window
 //!
-//! $q$ is the refined window $q^*$ of the IDW step ([`refine`](super::refine)), passed in
+//! $q$ is the refined window $q^\*$ of the IDW step ([`refine`](super::refine)), passed in
 //! explicitly as a map. Passing `coarse.mapv(|n| n.window)` instead selects on the initial
-//! window $q_0$ (the coarse-only variant).
+//! window $q\_0$ (the coarse-only variant).
 
 use ndarray::{Array2, ArrayBase, ArrayView2, Data, Ix2};
 use num_complex::Complex64;
@@ -52,21 +52,21 @@ use crate::Cancelled;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Selected {
     /// Coarse result ([`PreMask::narrow_down`]): sector, initial window angle and
-    /// $\vert \langle e^{j\psi_z} \rangle \vert_{max}$. The IDW weights $d_{ck}$ (eq. 11) need it.
+    /// $\vert \langle e^{j\psi\_z} \rangle \vert\_{max}$. The IDW weights $d\_{ck}$ (eq. 11) need it.
     pub coarse: Narrowed,
     /// Window used for filtering: a directional $q \in [0, m)$, or
-    /// $q_\Omega = m$ ([`MaskList::omni`]).
+    /// $q\_\Omega = m$ ([`MaskList::omni`]).
     pub window: usize,
-    /// $h_{\hat q} = \vert \langle e^{j\psi_z} \rangle \vert$ over [`window`](Self::window).
+    /// $h\_{\hat q} = \vert \langle e^{j\psi\_z} \rangle \vert$ over [`window`](Self::window).
     pub magnitude: f64,
-    /// Refined directional window $q^*$ (IDW, eqs. 8–11), the candidate compared with $\Omega$.
+    /// Refined directional window $q^\*$ (IDW, eqs. 8–11), the candidate compared with $\Omega$.
     /// Equal to [`window`](Self::window) unless $\Omega$ won.
     pub refined: usize,
 }
 
 impl<const N: usize, const PP: usize> MaskList<N, PP> {
     /// Selection kernel for the centre at column `i`, row `j`, given its coarse result `n` and
-    /// its directional window `q` (the refined $q^*$).
+    /// its directional window `q` (the refined $q^\*$).
     ///
     /// # Safety
     ///

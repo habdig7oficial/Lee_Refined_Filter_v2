@@ -2,6 +2,8 @@
 name = "docs"
 version = "0.1.0"
 edition = "2024"
+# two binaries: `docs` (window images, the default) and `noise` (phase-noise model figures)
+default-run = "docs"
 
 [dependencies]
 plotters = "0.3.7"

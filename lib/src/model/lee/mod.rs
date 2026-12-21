@@ -3,7 +3,7 @@
 pub const DIM : usize = 11;
 
 
-/// Calculates the number of windows $2 \cdot \left\(N - 2\right\)$
+/// Calculates the number of windows $2 (N - 1)$
 pub const fn win_len<const SIZE : usize>() -> usize {
     (SIZE - 1) * 2
 }

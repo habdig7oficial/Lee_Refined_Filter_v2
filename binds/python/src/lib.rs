@@ -544,6 +544,154 @@ mod filter {
         Ok(numpy::PyArray1::from_vec(py, v).reshape([r, c])?)
     }
 
+    // ---- phase-noise models (lib::noise) ----------------------------------------------------
+
+    /// Builds a phase-noise model: `"lee"` (Lee 1994, any real $L > 0$) or `"gierull"` (Gierull
+    /// 2021, integer $L \ge 2$; a non-integer $L$ is rounded, as the "Fast noise reduction"
+    /// paper does).
+    fn noise_model(model: &str, looks: f64) -> PyResult<Box<dyn lib::noise::PhaseModel>> {
+        match model {
+            "lee" if looks > 0.0 && looks.is_finite() => Ok(Box::new(lib::noise::Lee::new(looks))),
+            "gierull" if looks.round() >= 2.0 && looks.is_finite() => Ok(Box::new(lib::noise::Gierull::nearest(looks))),
+            "lee" | "gierull" => Err(PyValueError::new_err(format!("invalid number of looks {looks} for model {model:?}"))),
+            _ => Err(PyValueError::new_err(format!("model must be \"lee\" or \"gierull\", got {model:?}"))),
+        }
+    }
+
+    /// Multilook phase pdf $f(\psi; \vert\rho\vert, L)$, $\theta = 0$, evaluated element-wise on `psi`
+    /// (any shape). `model` is `"lee"` or `"gierull"`.
+    #[pyfunction]
+    #[pyo3(signature = (psi, rho, looks, model = "lee"))]
+    fn noise_pdf<'py>(py: Python<'py>, psi: numpy::PyReadonlyArrayDyn<f64>, rho: f64, looks: f64, model: &str) -> PyResult<Bound<'py, numpy::PyArrayDyn<f64>>> {
+        if !(0.0..1.0).contains(&rho.abs()) {
+            return Err(PyValueError::new_err(format!("|rho| must be < 1, got {rho}")));
+        }
+        let m = noise_model(model, looks)?;
+        Ok(psi.as_array().mapv(|x| m.pdf(x, rho)).into_pyarray(py))
+    }
+
+    /// Symmetrised Kullback–Leibler distance $\frac12\int(f - g)\ln\frac{f}{g}$ between two models
+    /// at coherence `rho` (the "Fast noise reduction" paper's Table 2 measure).
+    #[pyfunction]
+    fn noise_kl(model_a: &str, looks_a: f64, model_b: &str, looks_b: f64, rho: f64) -> PyResult<f64> {
+        let (a, b) = (noise_model(model_a, looks_a)?, noise_model(model_b, looks_b)?);
+        Ok(lib::noise::table::kl_distance(&*a, &*b, rho))
+    }
+
+    /// $\psi_\xi(\vert\rho\vert)$ and $\sigma_v^2(\vert\rho\vert)$ tables for one model, $L$ and $\xi$
+    /// (`lib::noise::NoiseTable`). `normalized=True` divides $\sigma_v^2$ by $\xi$ (variance of
+    /// the truncated distribution); the default is the papers' printed formula.
+    #[pyclass(name = "NoiseTable", frozen)]
+    struct PyNoiseTable {
+        inner: lib::noise::NoiseTable,
+    }
+
+    #[pymethods]
+    impl PyNoiseTable {
+        #[new]
+        #[pyo3(signature = (model = "lee", looks = 8.0, xi = 0.9, normalized = false))]
+        fn new(py: Python<'_>, model: &str, looks: f64, xi: f64, normalized: bool) -> PyResult<Self> {
+            if !(xi > 0.0 && xi <= 1.0) {
+                return Err(PyValueError::new_err(format!("xi must be in (0, 1], got {xi}")));
+            }
+            let m = noise_model(model, looks)?;
+            let inner = py.detach(|| lib::noise::NoiseTable::build(&*m, xi, normalized));
+            Ok(Self { inner })
+        }
+
+        /// $\psi_\xi$ at each coherence of `rho` (any shape).
+        fn psi_xi<'py>(&self, py: Python<'py>, rho: numpy::PyReadonlyArrayDyn<f64>) -> Bound<'py, numpy::PyArrayDyn<f64>> {
+            rho.as_array().mapv(|r| self.inner.psi_xi(r)).into_pyarray(py)
+        }
+
+        /// $\sigma_v^2$ at each coherence of `rho` (any shape).
+        fn sigma_v2<'py>(&self, py: Python<'py>, rho: numpy::PyReadonlyArrayDyn<f64>) -> Bound<'py, numpy::PyArrayDyn<f64>> {
+            rho.as_array().mapv(|r| self.inner.sigma_v2(r)).into_pyarray(py)
+        }
+
+        /// The tabulated coherences.
+        #[getter]
+        fn rho_grid(&self) -> Vec<f64> { self.inner.rho_grid() }
+
+        fn __repr__(&self) -> String {
+            format!("NoiseTable({}, xi={}, normalized={})", self.inner.name(), self.inner.xi(), self.inner.normalized())
+        }
+    }
+
+    /// Noise statistics $\psi\_\xi(\vert\rho\vert)$ and $\sigma\_v^2(\vert\rho\vert)$ for the sigma range and the MMSE
+    /// (`lib::noise::NoiseConfig`).
+    ///
+    /// * `distribution`: `"lee"` (default, recommended; any real $L$) or `"gierull"` (integer
+    ///   $L \ge 2$, non-integer $L$ rounded; **not recommended**, emits a `UserWarning`);
+    /// * `lookup`: `True` (default) precomputes a table once (a few ms, then about 27 ns per query,
+    ///   error $\le 10^{-6}$ rad); `False` computes every query directly (root search + integrals,
+    ///   about 160 µs each) as an exact reference;
+    /// * `xi`: sigma-range proportion (0.9); `normalized`: divide $\sigma\_v^2$ by $\xi$.
+    #[pyclass(name = "NoiseStats", frozen)]
+    struct PyNoiseStats {
+        inner: lib::noise::NoiseStats,
+    }
+
+    #[pymethods]
+    impl PyNoiseStats {
+        #[new]
+        #[pyo3(signature = (looks, distribution = "lee", lookup = true, xi = 0.9, normalized = false))]
+        fn new(py: Python<'_>, looks: f64, distribution: &str, lookup: bool, xi: f64, normalized: bool) -> PyResult<Self> {
+            use lib::noise::{Distribution, NoiseConfig};
+            let d = match distribution {
+                "lee" => Distribution::Lee,
+                "gierull" => Distribution::Gierull,
+                _ => return Err(PyValueError::new_err(format!("distribution must be \"lee\" or \"gierull\", got {distribution:?}"))),
+            };
+            if !(looks > 0.0 && looks.is_finite()) {
+                return Err(PyValueError::new_err(format!("looks must be > 0, got {looks}")));
+            }
+            if !(xi > 0.0 && xi <= 1.0) {
+                return Err(PyValueError::new_err(format!("xi must be in (0, 1], got {xi}")));
+            }
+            let cfg = NoiseConfig::new(looks).distribution(d).lookup(lookup).xi(xi).normalized(normalized);
+            for w in cfg.warnings() {
+                let msg = std::ffi::CString::new(w).unwrap();
+                PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyUserWarning>(), &msg, 1)?;
+            }
+            Ok(Self { inner: py.detach(|| cfg.build()) })
+        }
+
+        /// $\psi\_\xi$ at each coherence of `rho` (any shape).
+        fn psi_xi<'py>(&self, py: Python<'py>, rho: numpy::PyReadonlyArrayDyn<f64>) -> Bound<'py, numpy::PyArrayDyn<f64>> {
+            let r = rho.as_array().to_owned();
+            py.detach(|| r.mapv(|x| self.inner.psi_xi(x))).into_pyarray(py)
+        }
+
+        /// $\sigma\_v^2$ at each coherence of `rho` (any shape).
+        fn sigma_v2<'py>(&self, py: Python<'py>, rho: numpy::PyReadonlyArrayDyn<f64>) -> Bound<'py, numpy::PyArrayDyn<f64>> {
+            let r = rho.as_array().to_owned();
+            py.detach(|| r.mapv(|x| self.inner.sigma_v2(x))).into_pyarray(py)
+        }
+
+        #[getter]
+        fn distribution(&self) -> &'static str {
+            match self.inner.config().distribution { lib::noise::Distribution::Lee => "lee", lib::noise::Distribution::Gierull => "gierull" }
+        }
+        #[getter]
+        fn lookup(&self) -> bool { self.inner.config().lookup }
+        #[getter]
+        fn looks(&self) -> f64 { self.inner.config().looks }
+        /// The $L$ the model uses ($\operatorname{round}(L)$ for Gierull).
+        #[getter]
+        fn effective_looks(&self) -> f64 { self.inner.config().effective_looks() }
+        #[getter]
+        fn xi(&self) -> f64 { self.inner.config().xi }
+        #[getter]
+        fn normalized(&self) -> bool { self.inner.config().normalized }
+
+        fn __repr__(&self) -> String {
+            let c = self.inner.config();
+            format!("NoiseStats(looks={}, distribution={:?}, lookup={}, xi={}, normalized={})",
+                c.looks, self.distribution(), c.lookup, c.xi, c.normalized)
+        }
+    }
+
     /// Devices `sar_filter` can use right now, in fallback order.
     #[pyfunction]
     fn available_devices() -> Vec<&'static str> {

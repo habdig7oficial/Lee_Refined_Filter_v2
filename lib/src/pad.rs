@@ -8,7 +8,7 @@
 //! The padding mirrors the image **including** the edge sample, like NumPy's
 //! `numpy.pad(z, p, mode="symmetric")`: index $i$ of a padded axis of length $n$ reads
 //!
-//! $$\mathrm{src}(i) = \begin{cases} k & k < n \\ 2n - 1 - k & k \ge n \end{cases},
+//! $$\mathrm{src}(i) = \begin{cases} k & k \lt  n \\\\ 2n - 1 - k & k \ge n \end{cases},
 //!   \qquad k = i \bmod 2n,$$
 //!
 //! so $-1 \mapsto 0$, $-2 \mapsto 1$, $n \mapsto n - 1$, and pads wider than the image keep

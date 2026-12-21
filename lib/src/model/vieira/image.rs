@@ -4,7 +4,7 @@
 //! $R \times C$ image: column $i \in [e, C - e)$, row $j \in [e, R - e)$, $e = \lfloor N/2 \rfloor$.
 //! Output element $[r, c]$ belongs to $(j, i) = (r + e, c + e)$.
 //!
-//! The parallel version splits the output into $b_h \times b_w$ tiles processed by the rayon
+//! The parallel version splits the output into $b\_h \times b\_w$ tiles processed by the rayon
 //! pool; every centre runs the same kernel as the sequential one, so the floating point
 //! summation order, and therefore the result, is identical.
 
@@ -76,10 +76,10 @@ impl<const N: usize, const PP: usize> PreMask<N, PP> {
 
     /// Parallel [`narrow_down_all`](Self::narrow_down_all), bit-identical results.
     ///
-    /// The output is split into tiles of $b_h \times b_w$ = `block` centres, processed
+    /// The output is split into tiles of $b\_h \times b\_w$ = `block` centres, processed
     /// independently by the rayon pool. A tile only reads the
-    /// $(b_h + 2e) \times (b_w + 2e)$ input patch around it
-    /// ($16 (b_h + 2e)(b_w + 2e)$ bytes of `Complex64`, $\approx 50$ KiB for $32 \times 64$
+    /// $(b\_h + 2e) \times (b\_w + 2e)$ input patch around it
+    /// ($16 (b\_h + 2e)(b\_w + 2e)$ bytes of `Complex64`, $\approx 50$ KiB for $32 \times 64$
     /// and $N = 11$), which stays in L1/L2 while its $4 (2 PP - 1)$ samples per centre are
     /// gathered, instead of streaming whole rows through the cache.
     /// Every centre runs the same kernel as the sequential version, so the floating point

@@ -1,9 +1,9 @@
 //! Debug-only progress reporting (feature `progress`), printed to stderr.
 //!
 //! For a set $P$ of processed centres it reports the sector histogram
-//! $h_s = \vert \{ p \in P : s(p) = s \} \vert$, $s \in \{0, 1, 2, 3\}$, and the magnitude
-//! statistics of $\vert \langle e^{j\psi_z} \rangle \vert_{max}$: $\min$, $\max$ and the mean
-//! $\frac{1}{\vert P \vert} \sum_{p \in P} \vert \langle e^{j\psi_z} \rangle \vert_{max}(p)$.
+//! $h\_s = \vert \\{ p \in P : s(p) = s \\} \vert$, $s \in \\{0, 1, 2, 3\\}$, and the magnitude
+//! statistics of $\vert \langle e^{j\psi\_z} \rangle \vert\_{max}$: $\min$, $\max$ and the mean
+//! $\frac{1}{\vert P \vert} \sum\_{p \in P} \vert \langle e^{j\psi\_z} \rangle \vert\_{max}(p)$.
 
 use crate::model::vieira::{Narrowed, PRE_WINDOWS};
 use std::fmt;
@@ -11,9 +11,9 @@ use std::fmt;
 /// Sector histogram and magnitude statistics of a set of [`Narrowed`] results.
 #[derive(Clone, Copy, Debug)]
 pub struct Stats {
-    /// $h_s$, number of centres whose winning sector is $s$.
+    /// $h\_s$, number of centres whose winning sector is $s$.
     pub sectors: [usize; PRE_WINDOWS],
-    /// $\sum \vert \langle e^{j\psi_z} \rangle \vert_{max}$.
+    /// $\sum \vert \langle e^{j\psi\_z} \rangle \vert\_{max}$.
     pub sum: f64,
     pub min: f64,
     pub max: f64,
@@ -26,7 +26,7 @@ impl Default for Stats {
 }
 
 impl Stats {
-    /// Number of centres $\vert P \vert = \sum_s h_s$.
+    /// Number of centres $\vert P \vert = \sum\_s h\_s$.
     pub fn count(&self) -> usize {
         self.sectors.iter().sum()
     }
@@ -38,7 +38,7 @@ impl Stats {
         self.max = self.max.max(n.magnitude);
     }
 
-    /// $P = P_1 \cup P_2$ (disjoint).
+    /// $P = P\_1 \cup P\_2$ (disjoint).
     pub fn merge(&mut self, o: &Stats) {
         for s in 0..PRE_WINDOWS {
             self.sectors[s] += o.sectors[s];

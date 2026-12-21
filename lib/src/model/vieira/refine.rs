@@ -1,58 +1,58 @@
 //! IDW refinement of the window angle, (Lee et al., 2020), Sec. III, eqs. 8–11.
 //!
 //! The coarse step ([`PreMask::narrow_down`](super::PreMask::narrow_down)) gives every centre $k$ one of only 4 initial
-//! directions $\gamma_k$ (the sector-centre windows) and its homogeneity
-//! $h_k = \vert \langle e^{j\psi_z} \rangle \vert_{max}$. The refinement looks at the
+//! directions $\gamma\_k$ (the sector-centre windows) and its homogeneity
+//! $h\_k = \vert \langle e^{j\psi\_z} \rangle \vert\_{max}$. The refinement looks at the
 //! $N \times N$ neighbourhood of the coarse map around each centre $c$ and interpolates a direction
 //! that can be any of the $m = 2(N - 1)$ strips:
 //!
-//! $$w_{ck} = \frac{c_{ck}\, d_{ck}}{\sum_k c_{ck}\, d_{ck}}, \qquad
-//!   c_{ck} = \frac{1}{\sqrt{(c_x - k_x)^2 + (c_y - k_y)^2}}, \qquad
-//!   d_{ck} = \begin{cases} h_k & h_k > 0.3\,\mathrm{Max}_c \\ 0 & \text{otherwise} \end{cases}$$
+//! $$w\_{ck} = \frac{c\_{ck}\\, d\_{ck}}{\sum\_k c\_{ck}\\, d\_{ck}}, \qquad
+//!   c\_{ck} = \frac{1}{\sqrt{(c\_x - k\_x)^2 + (c\_y - k\_y)^2}}, \qquad
+//!   d\_{ck} = \begin{cases} h\_k & h\_k > 0.3\\,\mathrm{Max}\_c \\\\ 0 & \text{otherwise} \end{cases}$$
 //!
-//! (eqs. 8, 10, 11), with $\mathrm{Max}_c = \max_k h_k$ over the neighbourhood, centre included.
-//! Strongly noisy neighbours ($h_k \le 0.3\,\mathrm{Max}_c$) do not vote, and close, homogeneous
+//! (eqs. 8, 10, 11), with $\mathrm{Max}\_c = \max\_k h\_k$ over the neighbourhood, centre included.
+//! Strongly noisy neighbours ($h\_k \le 0.3\\,\mathrm{Max}\_c$) do not vote, and close, homogeneous
 //! ones weigh most.
 //!
 //! # Doubled angle (deviation from the literal eq. 9)
 //!
-//! Eq. 9 averages $e^{j\gamma_k}$. A window direction is only defined modulo $\pi$, so two nearly
+//! Eq. 9 averages $e^{j\gamma\_k}$. A window direction is only defined modulo $\pi$, so two nearly
 //! identical directions $\gamma \approx 0$ and $\gamma \approx \pi$ would cancel and give the
 //! perpendicular $\approx \frac{\pi}{2}$. The average is taken on the doubled angle, where
 //! $\gamma$ and $\gamma + \pi$ coincide (the standard mean of axial data):
 //!
-//! $$E_c = \sum_k c_{ck}\, d_{ck}\, e^{j 2\gamma_k}, \qquad
-//!   \hat\gamma_c = \tfrac12 \arg E_c \in [0, \pi), \qquad
-//!   q^* = \operatorname{round}\!\Big(\hat\gamma_c \frac{m}{\pi}\Big) \bmod m.$$
+//! $$E\_c = \sum\_k c\_{ck}\\, d\_{ck}\\, e^{j 2\gamma\_k}, \qquad
+//!   \hat\gamma\_c = \tfrac12 \arg E\_c \in [0, \pi), \qquad
+//!   q^\* = \operatorname{round}\\!\Big(\hat\gamma\_c \frac{m}{\pi}\Big) \bmod m.$$
 //!
-//! The normalisation of eq. 8 is dropped: a positive factor does not change $\arg E_c$.
+//! The normalisation of eq. 8 is dropped: a positive factor does not change $\arg E\_c$.
 //!
 //! # Four accumulators
 //!
-//! $\gamma_k$ takes only the 4 values $\gamma_s$ of the sector-centre windows, so
+//! $\gamma\_k$ takes only the 4 values $\gamma\_s$ of the sector-centre windows, so
 //!
-//! $$E_c = \sum_{s=0}^{3} W_s\, e^{j2\gamma_s}, \qquad W_s = \sum_{k:\ s_k = s} c_{ck}\, d_{ck}:$$
+//! $$E\_c = \sum\_{s=0}^{3} W\_s\\, e^{j2\gamma\_s}, \qquad W\_s = \sum\_{k:\ s\_k = s} c\_{ck}\\, d\_{ck}:$$
 //!
 //! the neighbourhood loop only adds real weights into 4 accumulators, with no trigonometry or
-//! complex arithmetic per neighbour; $e^{j2\gamma_s}$ is computed 4 times per call. With
-//! $\gamma_s = \theta_{q_0(s)}$ (the window angle itself), a neighbourhood that votes for one
-//! sector only reproduces its window $q_0$ exactly.
+//! complex arithmetic per neighbour; $e^{j2\gamma\_s}$ is computed 4 times per call. With
+//! $\gamma\_s = \theta\_{q\_0(s)}$ (the window angle itself), a neighbourhood that votes for one
+//! sector only reproduces its window $q\_0$ exactly.
 //!
 //! # Centre, border and degenerate cases
 //!
-//! * **Centre:** $c_{cc} = 1/0$ is undefined and the centre is the pixel being estimated, so it
-//!   gets weight $0$ through [`idw_table`](super::cck::idw_table) ($T_{r^2 = 0} = 0$), not through a
-//!   test in the loop. It does count in $\mathrm{Max}_c$, as in the paper.
+//! * **Centre:** $c\_{cc} = 1/0$ is undefined and the centre is the pixel being estimated, so it
+//!   gets weight $0$ through [`idw_table`](super::cck::idw_table) ($T\_{r^2 = 0} = 0$), not through a
+//!   test in the loop. It does count in $\mathrm{Max}\_c$, as in the paper.
 //! * **Border:** at the border of the coarse map only the neighbours that exist are used (the
 //!   loop bounds are clipped once per centre). The output keeps the shape of the coarse map;
 //!   pad the input image beforehand to filter every pixel (see `pad_symmetric`).
-//! * **No vote:** if $E_c = 0$ (every weight is $0$, e.g. a map of zero magnitudes) the centre
-//!   keeps its initial window $q_0$. Weights that cancel exactly (opposite doubled angles with
+//! * **No vote:** if $E\_c = 0$ (every weight is $0$, e.g. a map of zero magnitudes) the centre
+//!   keeps its initial window $q\_0$. Weights that cancel exactly (opposite doubled angles with
 //!   equal weight) leave the direction undefined; rounding then picks one.
 //!
-//! # $\mathrm{Max}_c$ for the whole map
+//! # $\mathrm{Max}\_c$ for the whole map
 //!
-//! [`max_map`] computes $\mathrm{Max}_c$ for every centre as a separable sliding maximum (a row
+//! [`max_map`] computes $\mathrm{Max}\_c$ for every centre as a separable sliding maximum (a row
 //! pass, then a column pass, each over $2e + 1$ values clipped to the map). A maximum does not
 //! round, so this is exact, and it costs $2(2e + 1)$ comparisons per centre instead of $N^2$.
 
@@ -80,7 +80,7 @@ fn sliding_max(src: impl Fn(usize) -> f64, len: usize, e: usize, dst: &mut [f64]
     }
 }
 
-/// $\mathrm{Max}_c = \max_k h_k$ over the $(2e + 1)^2$ neighbourhood of every centre of the coarse
+/// $\mathrm{Max}\_c = \max\_k h\_k$ over the $(2e + 1)^2$ neighbourhood of every centre of the coarse
 /// map (valid neighbours only), as a separable sliding maximum. Exact.
 pub fn max_map(coarse: ArrayView2<Narrowed>, e: usize) -> Array2<f64> {
     let (rows, cols) = coarse.dim();
@@ -124,15 +124,15 @@ pub fn max_map_par(coarse: ArrayView2<Narrowed>, e: usize) -> Array2<f64> {
 }
 
 impl<const N: usize, const PP: usize> MaskList<N, PP> {
-    /// $e^{j2\gamma_s}$ for the 4 sector-centre windows ($\gamma_s = \theta_{q_0(s)}$).
+    /// $e^{j2\gamma\_s}$ for the 4 sector-centre windows ($\gamma\_s = \theta\_{q\_0(s)}$).
     pub fn doubled_sector_phasors(&self) -> [Complex64; PRE_WINDOWS] {
         std::array::from_fn(|s| Complex64::from_polar(1.0, 2.0 * self.angle(self.pre.sector_center_window(s))))
     }
 
     /// Interpolated direction of the centre at row `r`, column `c` of the coarse map, as a
-    /// fractional window index $\hat\gamma_c\, m / \pi \in [0, m)$, given $\mathrm{Max}_c$ = `max_c` and
+    /// fractional window index $\hat\gamma\_c\\, m / \pi \in [0, m)$, given $\mathrm{Max}\_c$ = `max_c` and
     /// the doubled sector phasors `e2` ([`doubled_sector_phasors`](Self::doubled_sector_phasors)).
-    /// `None` when no neighbour votes ($E_c = 0$). See the [module docs](self).
+    /// `None` when no neighbour votes ($E\_c = 0$). See the [module docs](self).
     ///
     /// # Panics
     ///
@@ -157,7 +157,7 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         self.direction_from(&w, e2)
     }
 
-    /// $E = \sum_s W_s e^{j2\gamma_s}$ and $\hat\gamma\, m / \pi$ (`None` if $E = 0$).
+    /// $E = \sum\_s W\_s e^{j2\gamma\_s}$ and $\hat\gamma\\, m / \pi$ (`None` if $E = 0$).
     #[inline(always)]
     fn direction_from(&self, w: &[f64; PRE_WINDOWS], e2: &[Complex64; PRE_WINDOWS]) -> Option<f64> {
         let mut sum = Complex64::new(0.0, 0.0);
@@ -175,7 +175,7 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         Some(g * self.num_windows() as f64 / core::f64::consts::PI)
     }
 
-    /// $c_{ck}$ for every offset of the $N \times N$ neighbourhood, row-major
+    /// $c\_{ck}$ for every offset of the $N \times N$ neighbourhood, row-major
     /// ($[(\Delta y + e) N + \Delta x + e]$), read from [`idw_table`](super::cck::idw_table).
     fn idw_kernel(&self) -> Vec<f64> {
         let e = (N / 2) as i32;
@@ -214,8 +214,8 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         }
     }
 
-    /// Refined window $q^* = \operatorname{round}(\hat\gamma_c\, m / \pi) \bmod m$ of the centre at
-    /// row `r`, column `c` ([`idw_direction`](Self::idw_direction)); the initial window $q_0$
+    /// Refined window $q^\* = \operatorname{round}(\hat\gamma\_c\\, m / \pi) \bmod m$ of the centre at
+    /// row `r`, column `c` ([`idw_direction`](Self::idw_direction)); the initial window $q\_0$
     /// when no neighbour votes.
     #[inline]
     pub fn refine_at(&self, coarse: ArrayView2<Narrowed>, max_c: f64, e2: &[Complex64; PRE_WINDOWS], r: usize, c: usize) -> usize {
@@ -226,7 +226,7 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
     }
 
     /// [`refine_at`](Self::refine_at) for every centre of the coarse map, sequential. Output
-    /// $[r, c]$ is $q^*$ of coarse element $[r, c]$.
+    /// $[r, c]$ is $q^\*$ of coarse element $[r, c]$.
     pub fn refine_all(&self, coarse: &Array2<Narrowed>) -> Array2<usize> {
         self.refine_all_cancellable(coarse, &AtomicBool::new(false)).unwrap()
     }
@@ -341,7 +341,7 @@ mod tests {
         }
     }
 
-    /// The $0/\pi$ wrap: half the map votes $\gamma_0 = 3\pi/20$, half $\gamma_3 = 18\pi/20$, which
+    /// The $0/\pi$ wrap: half the map votes $\gamma\_0 = 3\pi/20$, half $\gamma\_3 = 18\pi/20$, which
     /// is $-2\pi/20$ mod $\pi$. The doubled-angle mean is $\approx \pi/40$, i.e. window 0 or 1
     /// (near the horizontal), never $\approx m/2 = 10$ (the perpendicular) as eq. 9 taken
     /// literally would give.
@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(q, mean_window(m().angle(8), wa, m().angle(13), wb));
     }
 
-    /// A neighbour with $h \le 0.3\,\mathrm{Max}$ does not vote, whatever its direction; one just
+    /// A neighbour with $h \le 0.3\\,\mathrm{Max}$ does not vote, whatever its direction; one just
     /// above the threshold does.
     #[test]
     fn threshold_excludes_noisy_pixels() {
@@ -387,7 +387,7 @@ mod tests {
     }
 
     /// The centre does not vote: changing its own sector (with $h$ below the max) does not change
-    /// $q^*$.
+    /// $q^\*$.
     #[test]
     fn centre_does_not_vote() {
         let with = |s| map(11, 11, move |r, c| if (r, c) == (5, 5) { (s, 0.7) } else if c < 5 { (1, 0.8) } else { (2, 0.6) });

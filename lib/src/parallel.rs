@@ -1,11 +1,11 @@
 //! Data-parallel versions of [`crate::interferogram::gen_phase`] and [`crate::e_pow_phase`]
 //! built on [Burn](https://burn.dev) (feature `burn`, GPU with feature `gpu`).
 //!
-//! Both maps are purely element-wise, so every pixel $(k_x, k_y)$ is independent:
+//! Both maps are purely element-wise, so every pixel $(k\_x, k\_y)$ is independent:
 //!
-//! $$\psi(k_x, k_y) = \operatorname{atan2}\big(\Im z(k_x, k_y),\ \Re z(k_x, k_y)\big) \in (-\pi, \pi]$$
+//! $$\psi(k\_x, k\_y) = \operatorname{atan2}\big(\Im z(k\_x, k\_y),\ \Re z(k\_x, k\_y)\big) \in (-\pi, \pi]$$
 //!
-//! $$e^{j\psi(k_x, k_y)} = \cos\psi(k_x, k_y) + j \sin\psi(k_x, k_y)$$
+//! $$e^{j\psi(k\_x, k\_y)} = \cos\psi(k\_x, k\_y) + j \sin\psi(k\_x, k\_y)$$
 //!
 //! which is an embarrassingly parallel workload of $\mathcal{O}(1)$ work per pixel and
 //! $\mathcal{O}(\text{rows} \cdot \text{cols})$ total work, evaluated here as one Burn kernel per
@@ -25,10 +25,10 @@
 //!
 //! # Precision
 //!
-//! The computation runs in the dtype of `T` ($f_{32}$ or $f_{64}$). Most GPUs (Metal included)
-//! have no $f_{64}$ support, so use `T = f32` there. GPU transcendental functions are
+//! The computation runs in the dtype of `T` ($f\_{32}$ or $f\_{64}$). Most GPUs (Metal included)
+//! have no $f\_{64}$ support, so use `T = f32` there. GPU transcendental functions are
 //! approximations: expect an absolute error of order $10^{-6}$ against the sequential
-//! version for $f_{32}$, not bit-exact results.
+//! version for $f\_{32}$, not bit-exact results.
 
 use burn::tensor::{module::{conv2d, max_pool2d}, ops::{ConvOptions, MaxPoolOptions, PadMode}, DType, Element, Int, Tensor, TensorData};
 use ndarray::{Array2, ArrayBase, Data, Ix2};
@@ -117,7 +117,7 @@ where
 /// Output channels of every Burn `conv2d` are padded to a multiple of this (see [`kernels`]).
 const CHANNEL_ALIGN: usize = 4;
 
-/// Normalised 0/1 kernel $K_w / \vert K_w \vert$ of every window visited by `iter`, stacked as
+/// Normalised 0/1 kernel $K\_w / \vert K\_w \vert$ of every window visited by `iter`, stacked as
 /// `[windows, 1, N, N]` (row $= \Delta y + e$, column $= \Delta x + e$). Accumulated, so a
 /// repeated offset counts twice, as in the sequential sum.
 ///
@@ -142,7 +142,7 @@ fn kernels<const N: usize>(windows: usize, mut iter: impl FnMut(usize, &mut dyn 
 /// One upload of $z$ as the batch $(\Re z, \Im z)$, `[2, 1, R, C]`, then one `conv2d` with the
 /// normalised kernels `k` (`[W, 1, N, N]`) and $\Re^2 + \Im^2$:
 ///
-/// $$h_w^2(j, i) = \Big\vert \frac{1}{\vert K_w \vert} \sum K_w\, e^{j\psi} \Big\vert^2, \qquad
+/// $$h\_w^2(j, i) = \Big\vert \frac{1}{\vert K\_w \vert} \sum K\_w\\, e^{j\psi} \Big\vert^2, \qquad
 ///   [2, 1, R, C] \star [W, 1, N, N] \to [2, W, R', C'] \to [W, R', C'].$$
 fn homogeneity2<const N: usize>(x: Tensor<4>, k: Vec<f32>, device: &Device) -> Tensor<3> {
     let [_, _, rows, cols] = x.dims();
@@ -154,7 +154,7 @@ fn homogeneity2<const N: usize>(x: Tensor<4>, k: Vec<f32>, device: &Device) -> T
 }
 
 /// Uploads an $e^{j\psi}$ image already computed on the host as the batch
-/// $(\Re, \Im)$, `[2, 1, R, C]`, in $f_{32}$.
+/// $(\Re, \Im)$, `[2, 1, R, C]`, in $f\_{32}$.
 fn upload_phasor<S: Data<Elem = Complex64>>(z: &ArrayBase<S, Ix2>, device: &Device) -> Tensor<4> {
     let (rows, cols) = z.dim();
     let mut x: Vec<f32> = z.iter().map(|v| v.re as f32).collect();
@@ -170,7 +170,7 @@ fn upload_phasor<S: Data<Elem = Complex64>>(z: &ArrayBase<S, Ix2>, device: &Devi
 ///
 /// the same formula as the native kernel ([`crate::gpu`]): equal to $\cos\psi + j\sin\psi$,
 /// $\psi = \arg z$, with no trigonometry, and no overflow / underflow for finite $z$ thanks to
-/// the scaling by $a$. The host only converts $z$ to interleaved $f_{32}$ pairs.
+/// the scaling by $a$. The host only converts $z$ to interleaved $f\_{32}$ pairs.
 pub fn phasor_on_device<T: Float + Send + Sync>(arr: &[Complex<T>], rows: usize, cols: usize, device: &Device) -> Tensor<4> {
     use rayon::prelude::*;
     assert_eq!(arr.len(), rows * cols, "Array dimensions do not match input lenght");
@@ -188,7 +188,7 @@ pub fn phasor_on_device<T: Float + Send + Sync>(arr: &[Complex<T>], rows: usize,
     Tensor::cat(vec![ur, ui], 1).swap_dims(0, 1).reshape([2, 1, rows, cols])
 }
 
-/// Reads a `[1, R', C']` (or `[P, R', C']`) float tensor back as $f_{32}$.
+/// Reads a `[1, R', C']` (or `[P, R', C']`) float tensor back as $f\_{32}$.
 fn read_f32(t: Tensor<3>) -> Vec<f32> {
     t.into_data().try_into_vec::<f32>().expect("f32 readback")
 }
@@ -198,19 +198,19 @@ fn read_sector(t: Tensor<3, Int>) -> Vec<i64> {
     t.into_data().convert::<i64>().try_into_vec::<i64>().expect("sector readback")
 }
 
-/// [`PreMask::narrow_down_all`] on `device` (GPU with feature `gpu`), computed in $f_{32}$.
+/// [`PreMask::narrow_down_all`] on `device` (GPU with feature `gpu`), computed in $f\_{32}$.
 ///
 /// At an interior centre every sample is inside the image, so each premask mean is a 2-D
-/// cross-correlation with the 0/1 kernel $K_s$ of sector $s$:
+/// cross-correlation with the 0/1 kernel $K\_s$ of sector $s$:
 ///
-/// $$\langle e^{j\psi} \rangle_s(j, i) = \frac{1}{\vert K_s \vert}
-///   \sum_{\Delta y, \Delta x} K_s(\Delta y + e, \Delta x + e)\, e^{j\psi(j + \Delta y,\ i + \Delta x)}$$
+/// $$\langle e^{j\psi} \rangle\_s(j, i) = \frac{1}{\vert K\_s \vert}
+///   \sum\_{\Delta y, \Delta x} K\_s(\Delta y + e, \Delta x + e)\\, e^{j\psi(j + \Delta y,\ i + \Delta x)}$$
 ///
 /// The 4 sector kernels and $\Omega$ (for [`Narrowed::omni_h2`]) are evaluated as a single
 /// `conv2d` ($[2, 1, R, C] \star [5, 1, N, N]$), followed by $\Re^2 + \Im^2$ and an `argmax`
 /// over the 4 sectors.
 ///
-/// Results agree with the $f_{64}$ CPU versions up to $f_{32}$ rounding: magnitudes to
+/// Results agree with the $f\_{64}$ CPU versions up to $f\_{32}$ rounding: magnitudes to
 /// $\approx 10^{-6}$, and the sector may differ only where two sectors are (numerically) tied.
 pub fn narrow_down_burn<const N: usize, const PP: usize, S>(
     pre: &PreMask<N, PP>,
@@ -251,31 +251,31 @@ where
 }
 
 /// The whole [`crate::sar_filter`] on a Burn `device`, every stage on the device, with **one**
-/// upload of $z$ and **one** final readback ($f_{32}$):
+/// upload of $z$ and **one** final readback ($f\_{32}$):
 ///
 /// 1. **Phasor:** [`phasor_on_device`], the `[2, 1, R, C]` batch shared by every stage.
 /// 2. **Coarse:** one `conv2d` with the 4 sector kernels and $\Omega$ (padded to 8 channels, see
-///    [`kernels`]), then $h_s^2 = \Re^2 + \Im^2$, $\hat s = \arg\max_s h_s^2$,
-///    $h = \sqrt{\max_s h_s^2}$ and $h_\Omega^2$, all kept as tensors.
+///    [`kernels`]), then $h\_s^2 = \Re^2 + \Im^2$, $\hat s = \arg\max\_s h\_s^2$,
+///    $h = \sqrt{\max\_s h\_s^2}$ and $h\_\Omega^2$, all kept as tensors.
 /// 3. **IDW** ([`refine`](crate::model::vieira::refine), doubled angle), on whole-map tensors:
-///    * $\mathrm{Max}_c$ by `max_pool2d` ($N \times N$, stride 1, padding $e$);
-///    * the $h$ and $\hat s$ maps are zero-padded by $e$, and the 4 maps $h_k [\hat s_k = s]$ are
-///      made once. For each of the $N^2 - 1$ offsets (the centre has $c_{cc} = 0$) a shifted
+///    * $\mathrm{Max}\_c$ by `max_pool2d` ($N \times N$, stride 1, padding $e$);
+///    * the $h$ and $\hat s$ maps are zero-padded by $e$, and the 4 maps $h\_k [\hat s\_k = s]$ are
+///      made once. For each of the $N^2 - 1$ offsets (the centre has $c\_{cc} = 0$) a shifted
 ///      slice gives every centre's neighbour at once, and
-///      $W_s \mathrel{+}= c_{ck}\,[h_k > 0.3\,\mathrm{Max}_c]\, h_k [\hat s_k = s]$;
+///      $W\_s \mathrel{+}= c\_{ck}\\,[h\_k > 0.3\\,\mathrm{Max}\_c]\\, h\_k [\hat s\_k = s]$;
 ///    * zero padding implements the valid-neighbours rule: magnitudes are $\ge 0$, so a padded
-///      $0$ neither raises $\mathrm{Max}_c$ nor votes ($0 > 0.3\,\mathrm{Max}_c$ is false);
+///      $0$ neither raises $\mathrm{Max}\_c$ nor votes ($0 > 0.3\\,\mathrm{Max}\_c$ is false);
 ///    * (an earlier version gathered the neighbourhoods with `unfold4d`, which Burn implements as
 ///      a dense convolution with $N^2$ one-hot output channels: 3.74 s instead of the shifted
 ///      slices' time at 2048², see `optimizations.md`);
-///    * $E = \sum_s W_s e^{j2\gamma_s}$, $\hat\gamma = \frac12 \operatorname{atan2}$, $q^* =
-///      \lfloor \hat\gamma m / \pi + \frac12 \rfloor \bmod m$, or $q_0$ where $E = 0$.
-/// 4. **Selection:** one `conv2d` with the $m$ strips (padded to a multiple of 4), $h_{q^*}^2$ by
-///    `gather`, then $\Omega$ where $h_\Omega^2 > h_{q^*}^2$.
+///    * $E = \sum\_s W\_s e^{j2\gamma\_s}$, $\hat\gamma = \frac12 \operatorname{atan2}$, $q^\* =
+///      \lfloor \hat\gamma m / \pi + \frac12 \rfloor \bmod m$, or $q\_0$ where $E = 0$.
+/// 4. **Selection:** one `conv2d` with the $m$ strips (padded to a multiple of 4), $h\_{q^\*}^2$ by
+///    `gather`, then $\Omega$ where $h\_\Omega^2 > h\_{q^\*}^2$.
 /// 5. **Readback:** the 7 output planes in one tensor.
 ///
-/// Values agree with the $f_{64}$ CPU path to $\approx 10^{-6}$; a decision (sector, $q^*$,
-/// $\Omega$) can differ only at a numerical near-tie. Burn's `atan2` is approximate in $f_{32}$.
+/// Values agree with the $f\_{64}$ CPU path to $\approx 10^{-6}$; a decision (sector, $q^\*$,
+/// $\Omega$) can differ only at a numerical near-tie. Burn's `atan2` is approximate in $f\_{32}$.
 pub fn sar_filter_burn_core<T: Float + Send + Sync, const N: usize, const PP: usize>(
     mask: &MaskList<N, PP>,
     arr: &[Complex<T>],
@@ -380,7 +380,7 @@ mod tests {
     use core::f64::consts::PI;
     use ndarray::s;
 
-    /// $x \mapsto f_{64}$ (`to_f64` is ambiguous between num-traits and Burn's `ToElement`).
+    /// $x \mapsto f\_{64}$ (`to_f64` is ambiguous between num-traits and Burn's `ToElement`).
     fn f<T: Float>(x: T) -> f64 {
         num_traits::ToPrimitive::to_f64(&x).unwrap()
     }
@@ -493,7 +493,7 @@ mod tests {
         gen_phase(&image::<f32>(2, 2), 3, 3, &Device::flex());
     }
 
-    /// `narrow_down_burn` vs the sequential `narrow_down_all`: magnitudes within $f_{32}$
+    /// `narrow_down_burn` vs the sequential `narrow_down_all`: magnitudes within $f\_{32}$
     /// rounding, sectors equal except on numerical ties.
     fn check_narrow_down(device: &Device) {
         use crate::model::vieira::WINDOW11X11;
@@ -520,7 +520,7 @@ mod tests {
     #[test]
     fn narrow_down_burn_cpu() { check_narrow_down(&Device::flex()); }
 
-    /// `sar_filter_burn_core` vs the $f_{64}$ CPU pipeline: values within rounding, decisions
+    /// `sar_filter_burn_core` vs the $f\_{64}$ CPU pipeline: values within rounding, decisions
     /// equal except at justified near-ties (see `testutil::assert_matches_cpu`).
     fn check_pipeline(device: &Device) {
         use crate::model::vieira::{WINDOW11X11, WINDOW9X9};
@@ -536,10 +536,10 @@ mod tests {
     #[test]
     fn sar_filter_burn_cpu() { check_pipeline(&Device::flex()); }
 
-    /// `phasor_on_device` equals the CPU's $\cos\psi + j\sin\psi$, $\psi = \arg z$, to $f_{32}$
+    /// `phasor_on_device` equals the CPU's $\cos\psi + j\sin\psi$, $\psi = \arg z$, to $f\_{32}$
     /// rounding, has $\vert e^{j\psi} \vert = 1$, maps $z = 0 \mapsto 1$ and survives
-    /// $\vert z \vert \in \{10^{-30}, 10^{30}\}$ (where an unscaled $\vert z \vert^2$ would
-    /// underflow / overflow in $f_{32}$).
+    /// $\vert z \vert \in \\{10^{-30}, 10^{30}\\}$ (where an unscaled $\vert z \vert^2$ would
+    /// underflow / overflow in $f\_{32}$).
     fn check_phasor(device: &Device) {
         let (rows, cols) = (9, 13);
         let mut z = image::<f32>(rows, cols);

@@ -41,6 +41,11 @@ jobs:
           ASSETS_PREFIX: "target/doc"
         run: cargo run -p docs
 
+      - name: Build phase-noise figures
+        env:
+          ASSETS_PREFIX: "target/doc"
+        run: cargo run --release -p docs --bin noise
+
       - name: Build documentation
         env: 
           RUSTDOCFLAGS: "--html-in-header lib/docs/header.html"

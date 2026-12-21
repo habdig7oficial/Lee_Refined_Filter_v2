@@ -1,20 +1,20 @@
-//! Fine directional windows $S_1(\theta_q)$: compile-time construction and runtime access.
+//! Fine directional windows $S\_1(\theta\_q)$: compile-time construction and runtime access.
 //!
 //! For an odd $N$ and strip width $w$, window $q \in [0, m)$, $m = 2(N - 1)$, is the strip
 //!
-//! $$S_1(\theta_q) = \Big\{ (x, y) \in [-e, e]^2 \cap \mathbb{Z}^2 :
-//!   \vert x \sin\theta_q - y \cos\theta_q \vert \le \tfrac{w}{2} \Big\},
-//!   \qquad \theta_q = \frac{q\pi}{m},\ e = \lfloor N/2 \rfloor.$$
+//! $$S\_1(\theta\_q) = \Big\\{ (x, y) \in [-e, e]^2 \cap \mathbb{Z}^2 :
+//!   \vert x \sin\theta\_q - y \cos\theta\_q \vert \le \tfrac{w}{2} \Big\\},
+//!   \qquad \theta\_q = \frac{q\pi}{m},\ e = \lfloor N/2 \rfloor.$$
 //!
 //! Only $q \in [0, \frac{N-1}{2}]$ ($\theta \in [0, \frac{\pi}{4}]$) is stored, as half-plane
 //! lists; the others are rebuilt with [`symmetry`](super::symmetry):
 //! $\sigma$ maps $\theta \mapsto \frac{\pi}{2} - \theta$ and $\rho$ maps $q \mapsto q + (N - 1)$.
 //!
 //! Construction is three `const` passes, so the tables have exact sizes:
-//! 1. [`total_points`]: $P = \sum_{idx} (1 + \vert H \cap S_1(\theta_{idx}) \vert)$;
+//! 1. [`total_points`]: $P = \sum\_{idx} (1 + \vert H \cap S\_1(\theta\_{idx}) \vert)$;
 //! 2. [`build_points`]: the flat `[Point<i8>; P]`, per stored mask the origin then the half-plane
 //!    row-major;
-//! 3. [`build_plans`]: one [`Plan`] (slice + $D_4$ element) per window $q$.
+//! 3. [`build_plans`]: one [`Plan`] (slice + $D\_4$ element) per window $q$.
 //!
 //! [`mask_list!`](crate::mask_list) runs them and bundles the result with the
 //! [`PreMask`] and the [`cck`](super::cck) table.
@@ -100,7 +100,7 @@ pub const fn build_points<const N: usize, const P: usize>(w: f64) -> [Point<i8>;
 }
 
 /// Everything `iter_win` needs for one window, resolved at compile time: the slice
-/// `points[start..end]` of its stored mask and the $D_4$ element rebuilding it.
+/// `points[start..end]` of its stored mask and the $D\_4$ element rebuilding it.
 #[derive(Clone, Copy)]
 pub struct Plan {
     start: u16,
@@ -139,16 +139,16 @@ pub const fn build_plans<const N: usize, const M: usize>(w: f64) -> [Plan; M] {
 // Runtime side: tiny, cache-friendly window list + D4 reconstruction
 // ---------------------------------------------------------------------------
 
-/// The $m = 2(N - 1)$ fine windows, the $C_{ck}$ table and the [`PreMask`] of an
+/// The $m = 2(N - 1)$ fine windows, the $C\_{ck}$ table and the [`PreMask`] of an
 /// $N \times N$ window. Built at compile time with [`mask_list!`](crate::mask_list).
 #[derive(Clone, Copy)]
 pub struct MaskList<const N: usize, const PP: usize> {
     points: &'static [Point<i8>],
     plans: &'static [Plan],
-    /// Radial $C_{ck}$ table, see [`cck_table`](super::cck::cck_table); read it with [`MaskList::cck`].
+    /// Radial $C\_{ck}$ table, see [`cck_table`](super::cck::cck_table); read it with [`MaskList::cck`].
     cck: &'static [f64],
-    /// IDW weights of the refinement, [`idw_table`](super::cck::idw_table): $C_{ck}$ with
-    /// $T_{r^2 = 0} = 0$. Read it with [`MaskList::idw`].
+    /// IDW weights of the refinement, [`idw_table`](super::cck::idw_table): $C\_{ck}$ with
+    /// $T\_{r^2 = 0} = 0$. Read it with [`MaskList::idw`].
     idw: &'static [f64],
     /// 4 coarse windows that pick the sector; see `PreMask`.
     pub pre: PreMask<N, PP>,
@@ -168,21 +168,21 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         Self { points, plans, cck, idw, pre }
     }
 
-    /// $C_{ck}(\Delta x, \Delta y) = \frac{1}{\sqrt{\Delta x^2 + \Delta y^2}}$ for an offset
+    /// $C\_{ck}(\Delta x, \Delta y) = \frac{1}{\sqrt{\Delta x^2 + \Delta y^2}}$ for an offset
     /// inside the $N \times N$ window (e.g. the ones given by `iter_win`).
     #[inline(always)]
     pub fn cck(&self, dx: i32, dy: i32) -> f64 {
         self.cck[(dx * dx + dy * dy) as usize]
     }
 
-    /// IDW weight $c_{ck}$ of the refinement (eq. 10): $\frac{1}{\sqrt{\Delta x^2 + \Delta y^2}}$,
+    /// IDW weight $c\_{ck}$ of the refinement (eq. 10): $\frac{1}{\sqrt{\Delta x^2 + \Delta y^2}}$,
     /// and $0$ at the centre (see [`idw_table`](super::cck::idw_table)).
     #[inline(always)]
     pub fn idw(&self, dx: i32, dy: i32) -> f64 {
         self.idw[(dx * dx + dy * dy) as usize]
     }
 
-    /// The IDW table $T_{idw}[r^2]$ itself.
+    /// The IDW table $T\_{idw}[r^2]$ itself.
     pub const fn idw_table(&self) -> &'static [f64] {
         self.idw
     }
@@ -198,7 +198,7 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
     }
 
     /// Index of the $5 \times 5$ omnidirectional window $\Omega$ (Lee et al., 2020, Fig. 3):
-    /// $q_\Omega = m$, right after the $m$ directional ones, so $q \in [0, m]$ covers all
+    /// $q\_\Omega = m$, right after the $m$ directional ones, so $q \in [0, m]$ covers all
     /// $m + 1$ candidate windows (21 for $N = 11$). [`iter_win`](Self::iter_win),
     /// [`len`](Self::len), [`sum_at_unchecked`](Self::sum_at_unchecked) and
     /// [`mean_at`](Self::mean_at) accept it; [`angle`](Self::angle) does not ($\Omega$ has
@@ -207,7 +207,7 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         total_windows(N)
     }
 
-    /// Angle of window $q$: $\theta_q = \frac{q\pi}{m}$.
+    /// Angle of window $q$: $\theta\_q = \frac{q\pi}{m}$.
     pub const fn angle(&self, q: usize) -> f64 {
         stored_angle(N, q)
     }
@@ -223,7 +223,7 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         self.pre.sector_of(q)
     }
 
-    /// $\vert S_1(\theta_q) \vert$ for window $q$ (origin + both halves), or
+    /// $\vert S\_1(\theta\_q) \vert$ for window $q$ (origin + both halves), or
     /// $\vert \Omega \vert = 25$ for $q = $ [`omni`](Self::omni).
     pub const fn len(&self, q: usize) -> usize {
         if q == self.omni() {
@@ -233,7 +233,7 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
         2 * (p.end - p.start) as usize - 1
     }
 
-    /// Visit every relative coordinate $(\Delta x, \Delta y)$ of $S_1(\theta_q)$, or of
+    /// Visit every relative coordinate $(\Delta x, \Delta y)$ of $S\_1(\theta\_q)$, or of
     /// $\Omega$ for $q = $ [`omni`](Self::omni). The window is resolved once per call (one
     /// branch per window, none per point).
     #[inline]
@@ -270,16 +270,16 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
 
     /// Sum of `img` over window $q$ centred at column `i`, row `j`:
     ///
-    /// $$\Sigma_q(i, j) = \sum_{(\Delta x, \Delta y) \in S_1(\theta_q)} \mathrm{img}(j + \Delta y,\ i + \Delta x)$$
+    /// $$\Sigma\_q(i, j) = \sum\_{(\Delta x, \Delta y) \in S\_1(\theta\_q)} \mathrm{img}(j + \Delta y,\ i + \Delta x)$$
     ///
     /// with the same [`iter_win`](Self::iter_win) walk as every other window loop, and **no
     /// bounds check per point**: each sample is read with `uget`. `A` is the pixel type,
-    /// e.g. $e^{j\psi} \in \mathbb{C}_{64}$ or $\psi \in \mathbb{R}$.
+    /// e.g. $e^{j\psi} \in \mathbb{C}\_{64}$ or $\psi \in \mathbb{R}$.
     ///
     /// # Safety
     ///
     /// The whole $N \times N$ window must lie inside `img` (rows $\times$ cols):
-    /// $e \le i < \text{cols} - e$ and $e \le j < \text{rows} - e$, $e = \lfloor N/2 \rfloor$.
+    /// $e \le i \lt  \text{cols} - e$ and $e \le j \lt  \text{rows} - e$, $e = \lfloor N/2 \rfloor$.
     /// This holds for every interior centre visited by `sar_filter`.
     #[inline(always)]
     pub unsafe fn sum_at_unchecked<A, S>(&self, q: usize, img: &ArrayBase<S, Ix2>, i: usize, j: usize) -> A
@@ -307,7 +307,7 @@ impl<const N: usize, const PP: usize> MaskList<N, PP> {
 
     /// Mean of `img` over window $q$ centred at column `i`, row `j` (eq. 3 of the paper):
     ///
-    /// $$\overline{\psi_z} = \frac{1}{\vert S_1 \vert} \sum_{(x, y) \in S_1} \psi_z(i + x,\ j + y)$$
+    /// $$\overline{\psi\_z} = \frac{1}{\vert S\_1 \vert} \sum\_{(x, y) \in S\_1} \psi\_z(i + x,\ j + y)$$
     ///
     /// The window is checked **once** to fit the image, then summed with
     /// [`sum_at_unchecked`](Self::sum_at_unchecked).
@@ -371,7 +371,7 @@ mod tests {
     use super::*;
     use core::f64::consts::PI;
 
-    /// Brute force $S_1(\theta_q)$ straight from the definition.
+    /// Brute force $S\_1(\theta\_q)$ straight from the definition.
     fn direct<const N: usize>(q: usize, w: f64) -> Vec<(i32, i32)> {
         let t = (q as f64) * PI / (total_windows(N) as f64);
         let (s, c) = (crate::util::sin(t), crate::util::cos(t));
