@@ -37,7 +37,7 @@ pub enum Distribution {
 /// papers; the builder methods change one setting each:
 ///
 /// ```
-/// use lib::noise::{NoiseConfig, Distribution};
+/// use insar_phase_filter::noise::{NoiseConfig, Distribution};
 /// let recommended = NoiseConfig::new(8.0).build();
 /// let reference = NoiseConfig::new(8.0).lookup(false).build(); // exact, slow
 /// let linsarrfe = NoiseConfig::new(16.0).distribution(Distribution::Gierull);

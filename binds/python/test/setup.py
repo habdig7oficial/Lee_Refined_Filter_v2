@@ -1,5 +1,5 @@
 import h5py
-import filter
+import insar_phase_filter as filter
 import cv2
 import numpy
 import matplotlib.pyplot as plt

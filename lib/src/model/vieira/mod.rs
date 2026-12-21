@@ -30,7 +30,7 @@
 //! | [`window`] | [`Window`], [`make_window!`](crate::make_window), predefined $9 \times 9$ / $11 \times 11$ |
 //! | [`adaptive`] | strips of several widths and [`Adaptive`]: the MMSE strip width per centre |
 //!
-//! Everything is re-exported here, so `use lib::model::vieira::*` keeps working. The stages
+//! Everything is re-exported here, so `use insar_phase_filter::model::vieira::*` keeps working. The stages
 //! ([`coarse`], [`refine`], [`select`]) are generic over
 //! [`WindowSet`](crate::model::windows::WindowSet) and live in [`crate::model`]; [`MaskList`]
 //! and [`PreMask`] keep their methods as wrappers.

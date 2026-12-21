@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from scipy.special import gammaln, hyp2f1
 
-import filter
+import insar_phase_filter as filter
 
 PI = np.pi
 

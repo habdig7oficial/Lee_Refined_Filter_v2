@@ -2,7 +2,7 @@
 // main thread may not block (Atomics.wait is not allowed there), and the caller of a rayon job
 // waits for it; wasm-bindgen-rayon requires calls from a worker for that reason.
 // Messages: {z, rows, cols, options} -> {rows, cols, device, phase} | {error}.
-const mod = await import("../pkg-threads/lee_filter.js");
+const mod = await import("../pkg-threads/insar_phase_filter.js");
 await mod.default();
 const threads = navigator.hardwareConcurrency || 4;
 await mod.initThreadPool(threads);

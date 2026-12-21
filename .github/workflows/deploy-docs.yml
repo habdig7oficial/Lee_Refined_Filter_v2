@@ -48,17 +48,13 @@ jobs:
 
       - name: Build documentation
         env: 
-          RUSTDOCFLAGS: "--html-in-header lib/docs/header.html"
+          RUSTDOCFLAGS: "--html-in-header lib/katex-header.html"
         run: cargo doc --no-deps
-
-      - name: Add root redirect to crate docs
-        run: |
-          echo '<meta http-equiv="refresh" content="0; url=lee_filter/index.html">' > target/doc/index.html
 
       - name: Create root index.html redirect
         run: |
           mkdir -p target/doc
-          printf '<!DOCTYPE html><meta http-equiv="refresh" content="0; url=lib/index.html"><a href="lee_filter/index.html">Docs</a>' > target/doc/index.html
+          printf '<!DOCTYPE html><meta http-equiv="refresh" content="0; url=insar_phase_filter/index.html"><a href="insar_phase_filter/index.html">Docs</a>' > target/doc/index.html
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3

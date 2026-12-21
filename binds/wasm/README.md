@@ -1,17 +1,27 @@
-# `lee_filter` for WebAssembly
+# insar-phase-filter-wasm
 
-The refined Lee InSAR phase filter (Lee et al., 2020, with this project's defaults) compiled to
-WebAssembly. It is a separate crate: `lib` is unchanged and target-agnostic, and this crate only
-adds the JavaScript bindings. It is a workspace member but not a default member, so
-`cargo build` at the root does not build it.
+The refined Lee InSAR phase filter (Lee et al., 2020) for JavaScript, compiled from the Rust crate
+[`insar-phase-filter`](https://crates.io/crates/insar-phase-filter) to WebAssembly. It runs in
+browsers, in Web Workers and in Deno.
 
 | Device | What runs | Precision |
 |---|---|---|
-| `"gpu"` | the native WGSL kernels on **WebGPU** (the same shaders as Metal / Vulkan / DX12) | $f_{32}$ |
-| `"cpu"` | the CPU filter: 1 thread in `pkg/`, rayon on Web Workers in `pkg-threads/` | $f_{64}$; equal to native up to the last-bit rounding of `sin` / `cos` / `atan2` (wasm uses Rust's `libm`, not the system one) |
+| `"gpu"` | the native WGSL kernels on **WebGPU** (the same shaders as Metal / Vulkan / DX12) | 32-bit floats |
+| `"cpu"` | the CPU filter: one thread in `insar-phase-filter-wasm`; rayon on Web Workers in `insar-phase-filter-wasm-threads` | 64-bit floats; equal to native up to the last-bit rounding of `sin` / `cos` / `atan2` |
 
 If `"gpu"` is requested but WebGPU is unavailable, the filter runs on the CPU and logs a console
 warning, as the Python binding does.
+
+## Install
+
+```sh
+npm install insar-phase-filter-wasm            # any page, main thread or worker
+npm install insar-phase-filter-wasm-threads    # multi-threaded CPU (needs cross-origin isolation, see below)
+```
+
+The packages are ES modules (`--target web`): `import init, { ... } from "insar-phase-filter-wasm"`,
+then `await init()`. From Rust, the crate `insar-phase-filter-wasm` on crates.io is the source of
+both packages.
 
 ## Build
 
@@ -22,8 +32,8 @@ rustup component add rust-src           # once, only for pkg-threads (std rebuil
 python3 serve.py                        # http://localhost:8000/www/
 ```
 
-- **`pkg/`** runs on any page, on the main thread or in a worker.
-- **`pkg-threads/`** has three requirements:
+- **`pkg/`** (npm `insar-phase-filter-wasm`) runs on any page, on the main thread or in a worker.
+- **`pkg-threads/`** (npm `insar-phase-filter-wasm-threads`) has three requirements:
   - **Shared memory.** It needs `SharedArrayBuffer`, so the page must be *cross-origin isolated*:
     serve it with `Cross-Origin-Opener-Policy: same-origin` and
     `Cross-Origin-Embedder-Policy: require-corp` (`serve.py` does).
@@ -35,7 +45,7 @@ python3 serve.py                        # http://localhost:8000/www/
       `--import-memory`, `--max-memory`, the TLS exports). `+atomics` alone left the memory
       unshared, and the workers failed with "WebAssembly.Memory object could not be cloned".
     - **Import patch:** wasm-bindgen-rayon's worker helper imports the package as `'../../..'`,
-      which only a bundler resolves. The script points it at `lee_filter.js`, so `pkg-threads/`
+      which only a bundler resolves. The script points it at `insar_phase_filter.js`, so `pkg-threads/`
       also works from a static server.
 
 WebGPU is available in Chrome / Edge 113+, Safari 26+ and Firefox 141+ (Windows, macOS).
@@ -43,7 +53,7 @@ WebGPU is available in Chrome / Edge 113+, Safari 26+ and Firefox 141+ (Windows,
 ## API
 
 ```js
-import init, { initGpu, lee2020Filter, FilterOptions } from "./pkg/lee_filter.js";
+import init, { initGpu, lee2020Filter, FilterOptions } from "./pkg/insar_phase_filter.js";
 
 await init();
 const gpu = await initGpu();            // true if WebGPU works
@@ -68,13 +78,13 @@ r.device;                               // "gpu" or "cpu": what actually ran
   once into a variable. `r.phase[i]` inside a loop copies the whole plane for every element.
 - **`lee2020FilterSync(z, rows, cols, o)`:** the same as `lee2020Filter` without a promise, for
   `device = "cpu"` only (WebGPU must be awaited). It is meant for workers.
-- **Noise statistics:** the $(\psi_\xi, \sigma_v^2)$ tables are built once per number of looks
+- **Noise statistics:** the noise tables (sigma range and noise variance) are built once per number of looks
   and then cached. Building one takes about 70 ms, which every call used to pay.
 
 Multi-threaded CPU, inside a worker:
 
 ```js
-import init, { initThreadPool, lee2020FilterSync, FilterOptions } from "./pkg-threads/lee_filter.js";
+import init, { initThreadPool, lee2020FilterSync, FilterOptions } from "./pkg-threads/insar_phase_filter.js";
 await init();
 await initThreadPool(navigator.hardwareConcurrency);
 const o = new FilterOptions(); o.device = "cpu"; o.looks = 4;
@@ -86,13 +96,13 @@ const r = lee2020FilterSync(z, rows, cols, o);
 | field | default | values |
 |---|---|---|
 | `device` | `"gpu"` | `"gpu"`, `"cpu"` |
-| `looks` | 1 | $L > 0$ |
+| `looks` | 1 | number of looks L > 0 |
 | `model` / `size` | `"vieira"` / 9 | vieira 9 or 11, lee 11 |
 | `width` | `undefined` (adaptive) | one of `supportedWidths()` (vieira only) |
-| `revise` | 3 | 0 (none), 3, 5, 7, 9, 11 ($\le$ size) |
+| `revise` | 3 | 0 (none), 3, 5, 7, 9, 11 (at most `size`) |
 | `variant` | `"complex"` | `"complex"`, `"anchor"`, `"literal"`, `"centre"` |
 | `centre` | `"revised"` | `"revised"`, `"observed"` |
-| `coherence` | none | `Float32Array` of $R \cdot C$ values |
+| `coherence` | none | `Float32Array` of rows × cols values |
 | `outputs` | `"all"` | `"all"`, `"phase"` (the other arrays are empty) |
 
 ## Tests
@@ -109,21 +119,21 @@ python3 browser_check.py 2048 [threads] [--sync]   # pkg-threads/ in headless Fi
 
 | test | what it checks |
 |---|---|
-| `defaults_are_the_librarys` | `new FilterOptions()` equals `lib`'s defaults |
-| `cpu_equals_the_library` | every field bit-identical to calling `lib` directly: all window sets, every MMSE variant, both centre values, revision 0 / 5, with and without a coherence raster |
+| `defaults_are_the_librarys` | `new FilterOptions()` equals `insar-phase-filter`'s defaults |
+| `cpu_equals_the_library` | every field bit-identical to calling `insar-phase-filter` directly: all window sets, every MMSE variant, both centre values, revision 0 / 5, with and without a coherence raster |
 | `phase_only_output` | `outputs = "phase"` gives the same phase and empty other arrays |
 | `sync_equals_async` | `lee2020FilterSync` equals the promise, bit for bit; refuses `"gpu"` |
 | `results_are_consistent` | shapes and value ranges; images smaller than the window give an empty result |
 | `invalid_arguments_throw` | 14 kinds of bad argument throw instead of running |
 | `gpu_request_without_init_falls_back` | `"gpu"` without `initGpu()` runs on the CPU and reports it |
-| `gpu_matches_cpu` | WebGPU against the CPU in 6 configurations, with the native GPU tests' tolerance (phase within $10^{-3}$ rad except at $\le 0.5\,\%$ near-tie centres); skipped without a WebGPU adapter |
+| `gpu_matches_cpu` | WebGPU against the CPU in 6 configurations, with the native GPU tests' tolerance (phase within 1e-3 rad except at ≤ 0.5 % near-tie centres); skipped without a WebGPU adapter |
 
 **`deno_check.js`:**
 - **Why Deno:** headless browsers usually expose **no** WebGPU adapter (headless Firefox does not),
   so there `gpu_matches_cpu` only logs that it was skipped. Deno implements WebGPU (on Metal /
   Vulkan / DX12) and loads the same `pkg/`.
-- **What it checks:** the share of centres more than $10^{-3}$ rad from the CPU must stay
-  $\le 0.5\,\%$, in 6 configurations. It also checks that one options object can be reused.
+- **What it checks:** the share of centres more than 1e-3 rad from the CPU must stay
+  ≤ 0.5 %, in 6 configurations. It also checks that one options object can be reused.
 - **Output:** the times; exit status 1 on failure.
 
 **`browser_check.py`:**
@@ -149,11 +159,11 @@ The threaded results are bit-identical to the single-threaded ones.
 
 **WebGPU in Deno 2.9.5** (2048², `deno_check.js`; the CPU column is `pkg/` on 1 thread):
 
-| configuration | CPU | WebGPU | centres $> 10^{-3}$ rad off |
+| configuration | CPU | WebGPU | centres > 1e-3 rad off |
 |---|---|---|---|
 | default (vieira 9, adaptive) | 2722 ms | 54.8 ms | 35 of 4.16 M |
 | vieira 11 | 3071 ms | 60.4 ms | 20 of 4.15 M |
-| fixed $w = 3$ | 2292 ms | 54.0 ms | 34 of 4.16 M |
+| fixed w = 3 | 2292 ms | 54.0 ms | 34 of 4.16 M |
 | lee | 2448 ms | 51.3 ms | 22 of 4.15 M |
 | coherence raster | 2760 ms | 61.9 ms | 20 of 4.16 M |
 | phase only | 2685 ms | 38.3 ms | 35 of 4.16 M |
@@ -161,3 +171,12 @@ The threaded results are bit-identical to the single-threaded ones.
 On wasm the GPU processes the image as one band. Deno's latency of about 13 ms per readback
 costs more than overlapping bands would hide (`optimizations.md` §24). Natively the same filter
 takes about 15 ms (phase only, synthetic fringes).
+
+## License
+
+AGPL-3.0-or-later. You may use, modify and distribute it, including as a network service, as
+long as the complete source of your version is made available under the same license.
+
+If the AGPL does not suit your use, you can request a **written permission to use it under the
+MIT (Expat) license** from the copyright holder, Mateus Felipe da Silveira Vieira. Such a
+permission applies only to whoever receives it; see `LICENSING.md` in the repository.

@@ -1,5 +1,5 @@
 #[pyo3::pymodule] 
-mod filter {
+mod insar_phase_filter {
     use pyo3::prelude::*;
     use pyo3::exceptions::{PyIndexError, PyValueError};
     use numpy::{PyReadonlyArray2, PyArray2, IntoPyArray, PyArrayMethods, PyUntypedArrayMethods};

@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-import filter
+import insar_phase_filter as filter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lee2020_validate import TRUTHS, pseudo_coherence, residues, simulate, truth, wrap  # noqa: E402

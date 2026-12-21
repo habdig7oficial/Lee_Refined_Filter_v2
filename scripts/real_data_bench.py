@@ -91,7 +91,7 @@ def prep(args):
 
 def python_bench(args):
     import warnings
-    import filter
+    import insar_phase_filter as filter
     meta = json.loads(Path(args.prefix + ".json").read_text())
     rows, cols = meta["rows"], meta["cols"]
     z = np.fromfile(args.prefix + ".c64", dtype="<c8").reshape(rows, cols)

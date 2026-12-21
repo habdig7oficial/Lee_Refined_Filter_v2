@@ -3,7 +3,7 @@
      run in a module worker (threads_worker.js). Served by serve.py (cross-origin isolated); the
      result is left in window.result. -->
 <meta charset="utf-8">
-<title>lee_filter threads check</title>
+<title>insar_phase_filter threads check</title>
 <script type="module">
 const q = new URLSearchParams(location.search);
 const n = Number(q.get("n") ?? 512), threads = Number(q.get("threads") ?? 0), sync = q.get("sync") === "1";

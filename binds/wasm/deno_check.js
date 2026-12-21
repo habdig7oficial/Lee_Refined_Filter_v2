@@ -4,9 +4,9 @@
 // the tolerance of the native GPU tests: at most 0.5 %) and times both.
 //
 // Usage: deno run --allow-read deno_check.js [size]   (default 512; exits 1 on a failure)
-import init, { initGpu, gpuAdapter, lee2020Filter, FilterOptions } from "./pkg/lee_filter.js";
+import init, { initGpu, gpuAdapter, lee2020Filter, FilterOptions } from "./pkg/insar_phase_filter.js";
 
-await init({ module_or_path: await Deno.readFile(new URL("./pkg/lee_filter_bg.wasm", import.meta.url)) });
+await init({ module_or_path: await Deno.readFile(new URL("./pkg/insar_phase_filter_bg.wasm", import.meta.url)) });
 const n = Number(Deno.args[0] ?? 512);
 const gpu = await initGpu();
 console.log(`WebGPU: ${gpu ? gpuAdapter() : "unavailable"}; image ${n}x${n}`);

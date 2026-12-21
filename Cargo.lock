@@ -59,7 +59,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "hdf5-pure",
- "lib",
+ "insar-phase-filter",
  "ndarray",
  "num-complex",
  "opencv",
@@ -477,7 +477,7 @@ dependencies = [
 name = "docs"
 version = "0.1.0"
 dependencies = [
- "lib",
+ "insar-phase-filter",
  "plotters",
 ]
 
@@ -815,6 +815,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "insar-phase-filter"
+version = "0.1.0"
+dependencies = [
+ "ndarray",
+ "num-complex",
+ "num-traits",
+ "rayon",
+ "wgpu",
+]
+
+[[package]]
+name = "insar-phase-filter-python"
+version = "0.1.0"
+dependencies = [
+ "insar-phase-filter",
+ "num-complex",
+ "numpy",
+ "pyo3",
+ "rayon",
+]
+
+[[package]]
+name = "insar-phase-filter-wasm"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "insar-phase-filter",
+ "js-sys",
+ "ndarray",
+ "num-complex",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-rayon",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -906,17 +943,6 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
-
-[[package]]
-name = "lib"
-version = "0.1.0"
-dependencies = [
- "ndarray",
- "num-complex",
- "num-traits",
- "rayon",
- "wgpu",
-]
 
 [[package]]
 name = "libc"
@@ -1503,17 +1529,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "python"
-version = "0.1.0"
-dependencies = [
- "lib",
- "num-complex",
- "numpy",
- "pyo3",
- "rayon",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1887,21 +1902,6 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
-]
-
-[[package]]
-name = "wasm"
-version = "0.1.0"
-dependencies = [
- "console_error_panic_hook",
- "js-sys",
- "lib",
- "ndarray",
- "num-complex",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-bindgen-rayon",
- "wasm-bindgen-test",
 ]
 
 [[package]]

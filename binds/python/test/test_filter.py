@@ -5,7 +5,7 @@ GPU cases need the module built with `--features gpu` (the default) and a workin
 import numpy as np
 import pytest
 
-import filter
+import insar_phase_filter as filter
 
 
 def image(rows, cols, seed=0):

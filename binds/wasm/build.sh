@@ -6,6 +6,7 @@
 # Needs wasm-pack and, for pkg-threads, the nightly `rust-src` component (std is rebuilt with atomics).
 set -e
 cd "$(dirname "$0")"
+rm -rf pkg pkg-threads   # wasm-pack does not remove files of earlier builds
 wasm-pack build --release --target web --out-dir pkg
 # Shared memory must be requested from the linker explicitly: `+atomics` alone left the memory
 # unshared (a "DataCloneError: WebAssembly.Memory object could not be cloned" when the workers
@@ -19,7 +20,16 @@ RUSTFLAGS="$THREAD_FLAGS" \
 # wasm-bindgen-rayon's workers import the package as `../../..`, the *directory* pkg-threads/,
 # which only a bundler resolves (to the package's entry); a static server returns a listing and
 # the thread pool never starts. Point it at the entry file, so pkg-threads/ works unbundled.
-sed -i.bak "s|import('../../..')|import('../../../lee_filter.js')|" pkg-threads/snippets/wasm-bindgen-rayon-*/src/workerHelpers.js
+sed -i.bak "s|import('../../..')|import('../../../insar_phase_filter.js')|" pkg-threads/snippets/wasm-bindgen-rayon-*/src/workerHelpers.js
 rm -f pkg-threads/snippets/wasm-bindgen-rayon-*/src/workerHelpers.js.bak
-grep -q "import('../../../lee_filter.js')" pkg-threads/snippets/wasm-bindgen-rayon-*/src/workerHelpers.js
+grep -q "import('../../../insar_phase_filter.js')" pkg-threads/snippets/wasm-bindgen-rayon-*/src/workerHelpers.js
+# LICENSING.md (MIT on request) in both npm packages: copied, and listed in package.json "files"
+for p in pkg pkg-threads; do
+  cp LICENSING.md $p/
+  node -e 'const f=process.argv[1], fs=require("fs"), j=JSON.parse(fs.readFileSync(f)); if(!j.files.includes("LICENSING.md")) j.files.push("LICENSING.md"); fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n")' $p/package.json
+done
+# npm: one name per package, so the threaded build is published as <name>-threads
+sed -i.bak 's|"name": "insar-phase-filter-wasm"|"name": "insar-phase-filter-wasm-threads"|' pkg-threads/package.json
+rm -f pkg-threads/package.json.bak
+grep -q '"name": "insar-phase-filter-wasm-threads"' pkg-threads/package.json
 echo "built pkg/ and pkg-threads/; serve with: python3 serve.py"

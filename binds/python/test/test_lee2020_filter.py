@@ -7,7 +7,7 @@ against the formulas, not against itself.
 import numpy as np
 import pytest
 
-import filter
+import insar_phase_filter as filter
 
 NOISE = filter.NoiseStats(4.0)
 

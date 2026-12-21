@@ -39,7 +39,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.colors import ListedColormap
 
-import filter
+import insar_phase_filter as filter
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "inputs" / "swiss_alps.h5"

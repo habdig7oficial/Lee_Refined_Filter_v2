@@ -40,7 +40,7 @@ from matplotlib.colors import ListedColormap
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
-import filter
+import insar_phase_filter as filter
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "model_comparison"

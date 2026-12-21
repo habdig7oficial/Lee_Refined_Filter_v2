@@ -14,7 +14,7 @@
 //! number $n$ of pixels in the sigma range and the MMSE strip width $w$ ($0$ for $\Omega$).
 //!
 //! ```js
-//! import init, { initGpu, lee2020Filter, FilterOptions } from "./pkg/lee_filter.js";
+//! import init, { initGpu, lee2020Filter, FilterOptions } from "./pkg/insar_phase_filter.js";
 //! await init();
 //! const gpu = await initGpu();               // false without WebGPU: use device "cpu"
 //! const o = new FilterOptions(); o.looks = 4; o.device = gpu ? "gpu" : "cpu";
@@ -85,7 +85,7 @@ pub async fn init_gpu() -> bool {
             true
         }
         Err(e) => {
-            web_log(&format!("lee_filter: WebGPU unavailable ({e}); use device \"cpu\""));
+            web_log(&format!("insar_phase_filter: WebGPU unavailable ({e}); use device \"cpu\""));
             false
         }
     }
@@ -361,7 +361,7 @@ impl Job<'_> {
         let gpu = if self.device == "gpu" {
             let g = GPU.with(|g| g.borrow().clone());
             if g.is_none() {
-                web_log("lee_filter: device \"gpu\" requested but initGpu() did not succeed; running on the CPU");
+                web_log("insar_phase_filter: device \"gpu\" requested but initGpu() did not succeed; running on the CPU");
             }
             g
         } else {

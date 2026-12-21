@@ -6,7 +6,7 @@
 //! * WebGPU against the CPU (skipped when the browser has no WebGPU; `deno_check.js` covers it).
 #![cfg(target_arch = "wasm32")]
 
-use lee_filter::{FilterOptions, FilterResult, init_gpu, lee2020_filter_async as lee2020_filter, lee2020_filter_sync, supported_widths};
+use insar_phase_filter::{FilterOptions, FilterResult, init_gpu, lee2020_filter_async as lee2020_filter, lee2020_filter_sync, supported_widths};
 use lib::model::lee::LEE2020;
 use lib::model::mmse::{CentreValue, Filtered, MmseVariant};
 use lib::model::vieira::{ADAPTIVE9, ADAPTIVE11, FIXED9, FIXED11, STRIP_WIDTHS};
@@ -200,7 +200,7 @@ async fn invalid_arguments_throw() {
 /// `device = "gpu"` without a successful `initGpu()` falls back to the CPU (warning on the console).
 #[wasm_bindgen_test]
 async fn gpu_request_without_init_falls_back() {
-    if lee_filter::gpu_adapter().is_some() {
+    if insar_phase_filter::gpu_adapter().is_some() {
         return; // another test initialised the GPU first
     }
     let (rows, cols) = (24, 24);
@@ -217,7 +217,7 @@ async fn gpu_matches_cpu() {
         log("no WebGPU in this browser: gpu_matches_cpu skipped");
         return;
     }
-    log(&format!("gpu_matches_cpu on WebGPU adapter {:?}", lee_filter::gpu_adapter()));
+    log(&format!("gpu_matches_cpu on WebGPU adapter {:?}", insar_phase_filter::gpu_adapter()));
     let (rows, cols) = (64, 80);
     let z = image(rows, cols);
     let configs: Vec<(&str, Box<dyn Fn(&mut FilterOptions)>)> = vec![

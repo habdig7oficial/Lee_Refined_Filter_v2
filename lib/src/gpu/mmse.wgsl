@@ -57,7 +57,7 @@ struct Out {
     sel_mag: f32,
 };
 
-// Filtered (lib::model::mmse::Filtered) in f32; count holds n (low 16 bits) and the candidate
+// Filtered (crate::model::mmse::Filtered) in f32; count holds n (low 16 bits) and the candidate
 // width index (high 16 bits, 0xffff: Omega). Written as planes of `fout` (see the end of `mmse`).
 struct FOut {
     phase: f32,
@@ -119,7 +119,7 @@ fn table_eval(k: u32, t_in: f32) -> f32 {
 }
 
 // Local fringe rate k = |(arg Sx, arg Sy)|, Sx / Sy the sums of u[x+1] conj(u[x]) / u[y+1] conj(u[y])
-// over the neighbour pairs inside the N x N window (lib::model::fringe), separably as on the CPU:
+// over the neighbour pairs inside the N x N window (crate::model::fringe), separably as on the CPU:
 // `fringe_rows` stores per input row r and centre column c the row sums over the window's columns
 // (fr.xy: the 2e horizontal pairs, fr.zw: the 2e + 1 vertical pairs to row r + 1); here the
 // 2e + 1 (Sx) and 2e (Sy) rows of the window are added: 4e + 1 reads instead of 3 (2e + 1)^2.

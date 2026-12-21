@@ -5,8 +5,8 @@
 onmessage = async ({ data: { n, threads: t, sync } }) => {
   const stage = (msg) => { postMessage({ stage: msg }); console.log(`threads_worker: ${msg}`); };
   try {
-    const single = await import("../../pkg/lee_filter.js");
-    const multi = await import("../../pkg-threads/lee_filter.js");
+    const single = await import("../../pkg/insar_phase_filter.js");
+    const multi = await import("../../pkg-threads/insar_phase_filter.js");
     await single.default();
     await multi.default();
     const threads = t || navigator.hardwareConcurrency;

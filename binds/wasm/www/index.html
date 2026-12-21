@@ -69,7 +69,7 @@
 // The main thread uses pkg/ (WebGPU, or the CPU on 1 thread). On a cross-origin-isolated page
 // (serve.py), CPU runs go to a worker holding pkg-threads/ (rayon on Web Workers): the threaded
 // build must not run on the main thread, which may not block.
-const mod = await import("../pkg/lee_filter.js");
+const mod = await import("../pkg/insar_phase_filter.js");
 await mod.default();
 let cpuWorker = null, threads = 1;
 if (self.crossOriginIsolated) {

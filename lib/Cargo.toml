@@ -1,7 +1,13 @@
 [package]
-name = "lib"
+name = "insar-phase-filter"
 version = "0.1.0"
 edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Refined Lee InSAR phase filter (Lee et al., 2020): directional windows, sigma range and MMSE, on the CPU (rayon) and the GPU (wgpu: Metal / Vulkan / DX12 / WebGPU)"
+readme = "README.md"
+keywords = ["insar", "sar", "phase-filter", "interferometry", "lee-filter"]
+categories = ["science::geo", "science", "multimedia::images"]
+include = ["/src/**/*", "/katex-header.html", "/README.md", "/LICENSE", "/LICENSING.md"]
 
 [dependencies]
 num-complex = "0.4.6"
@@ -19,6 +25,9 @@ gpu = ["dep:wgpu"]
 progress = []
 
 [package.metadata.docs.rs]
-rustdoc-args = ["--html-in-header", "lib/src/docs_header.html"]
+features = ["gpu"]
+# KaTeX for the LaTeX in the docs (path relative to this crate)
+rustdoc-args = ["--html-in-header", "katex-header.html"]
 
-#cargo run --package docs && RUSTDOCFLAGS="--html-in-header lib/docs/header.html" cargo doc --no-deps --open
+# local docs with the figures: ASSETS_PREFIX=target/doc cargo run -p docs (and --bin noise), then
+# RUSTDOCFLAGS="--html-in-header lib/katex-header.html" cargo doc --no-deps --open

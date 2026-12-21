@@ -4,7 +4,7 @@ import math
 import numpy as np
 import pytest
 
-import filter
+import insar_phase_filter as filter
 
 LEE = filter.LeeWindows()
 
