@@ -1,0 +1,620 @@
+{
+ "windows": {
+  "per_window": [
+   {
+    "q_lee": 0,
+    "q_vieira": 0,
+    "n_lee": 33,
+    "n_vieira": 33,
+    "jaccard": 1.0
+   },
+   {
+    "q_lee": 1,
+    "q_vieira": 19,
+    "n_lee": 33,
+    "n_vieira": 33,
+    "jaccard": 0.7837837837837838
+   },
+   {
+    "q_lee": 2,
+    "q_vieira": 18,
+    "n_lee": 31,
+    "n_vieira": 33,
+    "jaccard": 0.8285714285714286
+   },
+   {
+    "q_lee": 3,
+    "q_vieira": 17,
+    "n_lee": 31,
+    "n_vieira": 39,
+    "jaccard": 0.7948717948717948
+   },
+   {
+    "q_lee": 4,
+    "q_vieira": 16,
+    "n_lee": 33,
+    "n_vieira": 41,
+    "jaccard": 0.8048780487804879
+   },
+   {
+    "q_lee": 5,
+    "q_vieira": 15,
+    "n_lee": 31,
+    "n_vieira": 49,
+    "jaccard": 0.6326530612244898
+   },
+   {
+    "q_lee": 6,
+    "q_vieira": 14,
+    "n_lee": 37,
+    "n_vieira": 41,
+    "jaccard": 0.7333333333333333
+   },
+   {
+    "q_lee": 7,
+    "q_vieira": 13,
+    "n_lee": 30,
+    "n_vieira": 39,
+    "jaccard": 0.725
+   },
+   {
+    "q_lee": 8,
+    "q_vieira": 12,
+    "n_lee": 29,
+    "n_vieira": 33,
+    "jaccard": 0.5121951219512195
+   },
+   {
+    "q_lee": 9,
+    "q_vieira": 11,
+    "n_lee": 31,
+    "n_vieira": 33,
+    "jaccard": 0.8285714285714286
+   },
+   {
+    "q_lee": 10,
+    "q_vieira": 10,
+    "n_lee": 33,
+    "n_vieira": 33,
+    "jaccard": 1.0
+   },
+   {
+    "q_lee": 11,
+    "q_vieira": 9,
+    "n_lee": 33,
+    "n_vieira": 33,
+    "jaccard": 0.7837837837837838
+   },
+   {
+    "q_lee": 12,
+    "q_vieira": 8,
+    "n_lee": 31,
+    "n_vieira": 33,
+    "jaccard": 0.8285714285714286
+   },
+   {
+    "q_lee": 13,
+    "q_vieira": 7,
+    "n_lee": 31,
+    "n_vieira": 39,
+    "jaccard": 0.7948717948717948
+   },
+   {
+    "q_lee": 14,
+    "q_vieira": 6,
+    "n_lee": 33,
+    "n_vieira": 41,
+    "jaccard": 0.8048780487804879
+   },
+   {
+    "q_lee": 15,
+    "q_vieira": 5,
+    "n_lee": 31,
+    "n_vieira": 49,
+    "jaccard": 0.6326530612244898
+   },
+   {
+    "q_lee": 16,
+    "q_vieira": 4,
+    "n_lee": 37,
+    "n_vieira": 41,
+    "jaccard": 0.7333333333333333
+   },
+   {
+    "q_lee": 17,
+    "q_vieira": 3,
+    "n_lee": 31,
+    "n_vieira": 39,
+    "jaccard": 0.7073170731707317
+   },
+   {
+    "q_lee": 18,
+    "q_vieira": 2,
+    "n_lee": 30,
+    "n_vieira": 33,
+    "jaccard": 0.9090909090909091
+   },
+   {
+    "q_lee": 19,
+    "q_vieira": 1,
+    "n_lee": 31,
+    "n_vieira": 33,
+    "jaccard": 0.8285714285714286
+   }
+  ],
+  "mean_jaccard": 0.7833464431243177,
+  "min_jaccard": 0.5121951219512195,
+  "lee_pre_points": [
+   41,
+   39,
+   41,
+   39
+  ],
+  "vieira_pre_points": [
+   61,
+   61,
+   61,
+   61
+  ],
+  "lee_union": 81
+ },
+ "plane": {
+  "k": 0.6,
+  "sigmas": [
+   0.0,
+   0.4,
+   0.8,
+   1.2
+  ],
+  "directions": 72,
+  "image": 64,
+  "configs": {
+   "vieira, doubled (default)": {
+    "0.0": {
+     "mean_deg": 11.622222222222222,
+     "median_deg": 11.250000000000007,
+     "within_half_step": 0.16666666666666666,
+     "within_one_step": 0.3888888888888889,
+     "worst_direction_mean_deg": 25.425000000000026,
+     "omni_rate": 0.16666666666666666,
+     "mean_h": 0.7911479426268281
+    },
+    "0.4": {
+     "mean_deg": 10.74214510935833,
+     "median_deg": 10.424999999999988,
+     "within_half_step": 0.18209400243865265,
+     "within_one_step": 0.43960048010973934,
+     "worst_direction_mean_deg": 22.925,
+     "omni_rate": 0.13562147538484987,
+     "mean_h": 0.7427852945553267
+    },
+    "0.8": {
+     "mean_deg": 9.860956075674439,
+     "median_deg": 9.57499999999999,
+     "within_half_step": 0.2013269699740893,
+     "within_one_step": 0.486577884468831,
+     "worst_direction_mean_deg": 20.247410836762715,
+     "omni_rate": 0.19556374790428288,
+     "mean_h": 0.6045688226681933
+    },
+    "1.2": {
+     "mean_deg": 9.725817091525679,
+     "median_deg": 7.92499999999999,
+     "within_half_step": 0.2492998399634202,
+     "within_one_step": 0.5412951531778692,
+     "worst_direction_mean_deg": 19.72211934156376,
+     "omni_rate": 0.3140146319158665,
+     "mean_h": 0.43564714223203627
+    }
+   },
+   "vieira, literal": {
+    "0.0": {
+     "mean_deg": 11.622222222222222,
+     "median_deg": 11.250000000000007,
+     "within_half_step": 0.16666666666666666,
+     "within_one_step": 0.3888888888888889,
+     "worst_direction_mean_deg": 25.425000000000026,
+     "omni_rate": 0.16666666666666666,
+     "mean_h": 0.7911479426268281
+    },
+    "0.4": {
+     "mean_deg": 11.350059061118731,
+     "median_deg": 10.424999999999988,
+     "within_half_step": 0.18185108977290046,
+     "within_one_step": 0.43195111263526903,
+     "worst_direction_mean_deg": 42.025051440329214,
+     "omni_rate": 0.15033912513336384,
+     "mean_h": 0.7410506185471377
+    },
+    "0.8": {
+     "mean_deg": 11.566672144109127,
+     "median_deg": 9.57499999999999,
+     "within_half_step": 0.21477290047248895,
+     "within_one_step": 0.4922696616369456,
+     "worst_direction_mean_deg": 59.26956447187929,
+     "omni_rate": 0.2310242341106539,
+     "mean_h": 0.6013761147012538
+    },
+    "1.2": {
+     "mean_deg": 14.819963134430727,
+     "median_deg": 9.574999999999996,
+     "within_half_step": 0.2477518670934309,
+     "within_one_step": 0.4760230909922268,
+     "worst_direction_mean_deg": 70.3405864197531,
+     "omni_rate": 0.39990092973632074,
+     "mean_h": 0.4251277273427944
+    }
+   },
+   "lee, literal (default)": {
+    "0.0": {
+     "mean_deg": 11.365277777777777,
+     "median_deg": 11.250000000000007,
+     "within_half_step": 0.16666666666666666,
+     "within_one_step": 0.3888888888888889,
+     "worst_direction_mean_deg": 24.575000000000028,
+     "omni_rate": 0.20833333333333334,
+     "mean_h": 0.8005279628800474
+    },
+    "0.4": {
+     "mean_deg": 10.871528968526139,
+     "median_deg": 9.575000000000003,
+     "within_half_step": 0.18550906873952142,
+     "within_one_step": 0.44646871665904586,
+     "worst_direction_mean_deg": 56.33112139917697,
+     "omni_rate": 0.1607843697607072,
+     "mean_h": 0.754772034391761
+    },
+    "0.8": {
+     "mean_deg": 10.398753286465476,
+     "median_deg": 8.074999999999994,
+     "within_half_step": 0.23244836915104405,
+     "within_one_step": 0.5308927754915409,
+     "worst_direction_mean_deg": 63.65510973936902,
+     "omni_rate": 0.2016889574759945,
+     "mean_h": 0.6156563467552745
+    },
+    "1.2": {
+     "mean_deg": 10.457804641060813,
+     "median_deg": 6.424999999999982,
+     "within_half_step": 0.3518089849108368,
+     "within_one_step": 0.6702246227709191,
+     "worst_direction_mean_deg": 66.39713648834021,
+     "omni_rate": 0.3203827541533303,
+     "mean_h": 0.44314064131395664
+    }
+   },
+   "lee, doubled": {
+    "0.0": {
+     "mean_deg": 11.365277777777777,
+     "median_deg": 11.250000000000007,
+     "within_half_step": 0.16666666666666666,
+     "within_one_step": 0.3888888888888889,
+     "worst_direction_mean_deg": 24.575000000000028,
+     "omni_rate": 0.20833333333333334,
+     "mean_h": 0.8005279628800474
+    },
+    "0.4": {
+     "mean_deg": 10.020053393156529,
+     "median_deg": 9.575000000000003,
+     "within_half_step": 0.18848117664990094,
+     "within_one_step": 0.44623056698673985,
+     "worst_direction_mean_deg": 19.5533950617284,
+     "omni_rate": 0.14188004877305288,
+     "mean_h": 0.756278440242914
+    },
+    "0.8": {
+     "mean_deg": 8.512258278082607,
+     "median_deg": 8.074999999999994,
+     "within_half_step": 0.23197683279987807,
+     "within_one_step": 0.5394328227404359,
+     "worst_direction_mean_deg": 15.966975308641981,
+     "omni_rate": 0.15843145099832343,
+     "mean_h": 0.620268888668179
+    },
+    "1.2": {
+     "mean_deg": 6.548887364730985,
+     "median_deg": 6.424999999999982,
+     "within_half_step": 0.34505029721079106,
+     "within_one_step": 0.7185642432556013,
+     "worst_direction_mean_deg": 10.346553497942383,
+     "omni_rate": 0.2534388812680993,
+     "mean_h": 0.4515627399287461
+    }
+   }
+  },
+  "same_direction_defaults": {
+   "0.0": 0.8611111111111112,
+   "0.4": 0.7554250495351318,
+   "0.8": 0.6499533226642281,
+   "1.2": 0.4764708123761621
+  }
+ },
+ "circular": {
+  "size": 256,
+  "k": 0.0025,
+  "max_rate": 0.8662058069535208,
+  "results": {
+   "0.0": {
+    "vieira, doubled (default)": {
+     "mean_deg": 10.83748100432558,
+     "median_deg": 10.199812115818299,
+     "within_half_step": 0.20715182761583714,
+     "within_one_step": 0.4481459448740829,
+     "by_rate": {
+      "0-0.3": {
+       "mean_deg": 9.09173307403306,
+       "median_deg": 8.181544538311371,
+       "within_half_step": 0.25902335456475584,
+       "within_one_step": 0.5516631280962491
+      },
+      "0.3-0.6": {
+       "mean_deg": 10.723294247481505,
+       "median_deg": 10.049226573607005,
+       "within_half_step": 0.2121390689451974,
+       "within_one_step": 0.4527990571596936
+      },
+      "0.6-0.9": {
+       "mean_deg": 12.383410360750052,
+       "median_deg": 12.352736844200468,
+       "within_half_step": 0.15767417496071243,
+       "within_one_step": 0.3611838658983761
+      }
+     },
+     "omni_rate": 0.10258444047855113
+    },
+    "vieira, literal": {
+     "mean_deg": 11.598977468882365,
+     "median_deg": 10.191157956748707,
+     "within_half_step": 0.210688082490581,
+     "within_one_step": 0.44880692709366116,
+     "by_rate": {
+      "0-0.3": {
+       "mean_deg": 11.352016069546503,
+       "median_deg": 8.29334759066028,
+       "within_half_step": 0.26150035385704173,
+       "within_one_step": 0.5346779900920028
+      },
+      "0.3-0.6": {
+       "mean_deg": 11.432017606089026,
+       "median_deg": 10.057389234090902,
+       "within_half_step": 0.21355332940483204,
+       "within_one_step": 0.45232763700648204
+      },
+      "0.6-0.9": {
+       "mean_deg": 12.152819100711758,
+       "median_deg": 11.99186432174991,
+       "within_half_step": 0.16671031953902568,
+       "within_one_step": 0.37742273441592455
+      }
+     },
+     "omni_rate": 0.12112499173772226
+    },
+    "lee, literal (default)": {
+     "mean_deg": 11.318356810104369,
+     "median_deg": 10.466280370853736,
+     "within_half_step": 0.20896952871967744,
+     "within_one_step": 0.42335911163989687,
+     "by_rate": {
+      "0-0.3": {
+       "mean_deg": 10.94415136123373,
+       "median_deg": 8.565051177077992,
+       "within_half_step": 0.2629157820240623,
+       "within_one_step": 0.5295470629865534
+      },
+      "0.3-0.6": {
+       "mean_deg": 11.080205459521638,
+       "median_deg": 10.31464824439885,
+       "within_half_step": 0.21343547436652918,
+       "within_one_step": 0.429345904537419
+      },
+      "0.6-0.9": {
+       "mean_deg": 12.124595366469718,
+       "median_deg": 12.610516877487578,
+       "within_half_step": 0.15911471974855945,
+       "within_one_step": 0.3314562598218963
+      }
+     },
+     "omni_rate": 0.12117456540419062
+    },
+    "lee, doubled": {
+     "mean_deg": 10.384111493256595,
+     "median_deg": 10.32758840022046,
+     "within_half_step": 0.21336506047987308,
+     "within_one_step": 0.42897746050631236,
+     "by_rate": {
+      "0-0.3": {
+       "mean_deg": 8.404155093777685,
+       "median_deg": 8.134193056915636,
+       "within_half_step": 0.2827317763623496,
+       "within_one_step": 0.5559094125973106
+      },
+      "0.3-0.6": {
+       "mean_deg": 10.262507410404469,
+       "median_deg": 10.261241441572354,
+       "within_half_step": 0.21555686505598115,
+       "within_one_step": 0.4320565704183854
+      },
+      "0.6-0.9": {
+       "mean_deg": 12.119880856254946,
+       "median_deg": 12.682654758969413,
+       "within_half_step": 0.1571503404924044,
+       "within_one_step": 0.3281822943949712
+      }
+     },
+     "omni_rate": 0.09840372793971842
+    }
+   },
+   "0.8": {
+    "vieira, doubled (default)": {
+     "mean_deg": 9.49967449701232,
+     "median_deg": 8.436794541855699,
+     "within_half_step": 0.2630543988366713,
+     "within_one_step": 0.5326855707581466,
+     "by_rate": {
+      "0-0.3": {
+       "mean_deg": 9.349481857660296,
+       "median_deg": 6.82222491644505,
+       "within_half_step": 0.34341825902335454,
+       "within_one_step": 0.6265038924274593
+      },
+      "0.3-0.6": {
+       "mean_deg": 9.051579650905984,
+       "median_deg": 8.35820810630068,
+       "within_half_step": 0.2652032999410725,
+       "within_one_step": 0.5366234531526223
+      },
+      "0.6-0.9": {
+       "mean_deg": 10.606675326771642,
+       "median_deg": 9.909920857028698,
+       "within_half_step": 0.19879518072289157,
+       "within_one_step": 0.45449188056574125
+      }
+     },
+     "omni_rate": 0.2559653645316941
+    },
+    "vieira, literal": {
+     "mean_deg": 11.68314252021207,
+     "median_deg": 8.776077717894655,
+     "within_half_step": 0.25551920153347873,
+     "within_one_step": 0.5122777447286668,
+     "by_rate": {
+      "0-0.3": {
+       "mean_deg": 14.948500757744943,
+       "median_deg": 7.91311925814889,
+       "within_half_step": 0.30962491153573957,
+       "within_one_step": 0.5506015569709837
+      },
+      "0.3-0.6": {
+       "mean_deg": 10.934955811838169,
+       "median_deg": 8.579347442455367,
+       "within_half_step": 0.2640247495580436,
+       "within_one_step": 0.5223924572775486
+      },
+      "0.6-0.9": {
+       "mean_deg": 10.928941850040426,
+       "median_deg": 9.735740291179914,
+       "within_half_step": 0.1965688842325825,
+       "within_one_step": 0.46143268727082243
+      }
+     },
+     "omni_rate": 0.290286866283297
+    },
+    "lee, literal (default)": {
+     "mean_deg": 11.542958864239447,
+     "median_deg": 7.695153531233977,
+     "within_half_step": 0.29732632692180583,
+     "within_one_step": 0.5755833168087778,
+     "by_rate": {
+      "0-0.3": {
+       "mean_deg": 18.749237672064886,
+       "median_deg": 8.24828159207871,
+       "within_half_step": 0.31519815994338285,
+       "within_one_step": 0.5274239207360226
+      },
+      "0.3-0.6": {
+       "mean_deg": 9.888122056196382,
+       "median_deg": 6.921770522585214,
+       "within_half_step": 0.3304949911608721,
+       "within_one_step": 0.6360931054802593
+      },
+      "0.6-0.9": {
+       "mean_deg": 9.886685004975623,
+       "median_deg": 9.456081089200943,
+       "within_half_step": 0.2103850183342064,
+       "within_one_step": 0.47675484546883184
+      }
+     },
+     "omni_rate": 0.2575847709696609
+    },
+    "lee, doubled": {
+     "mean_deg": 8.09432564808438,
+     "median_deg": 7.277722235552954,
+     "within_half_step": 0.3097858417608566,
+     "within_one_step": 0.6153909709828805,
+     "by_rate": {
+      "0-0.3": {
+       "mean_deg": 8.353847330269314,
+       "median_deg": 5.560437981153444,
+       "within_half_step": 0.4176397735314933,
+       "within_one_step": 0.7192144373673036
+      },
+      "0.3-0.6": {
+       "mean_deg": 7.212403890535952,
+       "median_deg": 6.912650262389792,
+       "within_half_step": 0.3233352975839717,
+       "within_one_step": 0.6532999410724808
+      },
+      "0.6-0.9": {
+       "mean_deg": 9.86218783743582,
+       "median_deg": 9.907917401055359,
+       "within_half_step": 0.1998428496595076,
+       "within_one_step": 0.4542954426401257
+      }
+     },
+     "omni_rate": 0.20949831449534007
+    }
+   }
+  }
+ },
+ "real": {
+  "alps_crop": [
+   4000,
+   5000,
+   1024
+  ],
+  "phi_raster_noisy": {
+   "vieira, doubled (default)": {
+    "omni_rate": 0.44326343004883656,
+    "mean_h": 0.8797987119760791,
+    "idw_changed": 0.8024274633725941
+   },
+   "vieira, literal": {
+    "omni_rate": 0.5422292444699799,
+    "mean_h": 0.8744208579317054,
+    "idw_changed": 0.8852341281241023
+   },
+   "lee, literal (default)": {
+    "omni_rate": 0.5356219477161736,
+    "mean_h": 0.8757966329973158,
+    "idw_changed": 0.9055587474863545
+   },
+   "lee, doubled": {
+    "omni_rate": 0.4101551278368285,
+    "mean_h": 0.8825768170212279,
+    "idw_changed": 0.8287130135018673
+   },
+   "agreement_defaults": {
+    "same": 0.13020683711577133,
+    "within_one_step": 0.37280953748922724,
+    "mean_diff_deg": 25.651680551565644
+   }
+  },
+  "swiss_alps": {
+   "vieira, doubled (default)": {
+    "omni_rate": 0.38247474216978083,
+    "mean_h": 0.849217099724921,
+    "idw_changed": 0.8469756738987508
+   },
+   "vieira, literal": {
+    "omni_rate": 0.4813284626666511,
+    "mean_h": 0.8413452419468619,
+    "idw_changed": 0.9073464592353987
+   },
+   "lee, literal (default)": {
+    "omni_rate": 0.4740876253165739,
+    "mean_h": 0.8428311164978348,
+    "idw_changed": 0.9243782313877899
+   },
+   "lee, doubled": {
+    "omni_rate": 0.3633684628222635,
+    "mean_h": 0.850738649251957,
+    "idw_changed": 0.8741825488525534
+   },
+   "agreement_defaults": {
+    "same": 0.07734323027905185,
+    "within_one_step": 0.2412254083851717,
+    "mean_diff_deg": 32.99306746962642
+   }
+  }
+ }
+}

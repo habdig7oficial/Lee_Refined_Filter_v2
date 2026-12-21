@@ -21,7 +21,7 @@ fn quick_bench() {
         let z = Array2::from_shape_fn((size, size), |(y, x)| Complex64::from_polar(1.0, 0.8 * x as f64 - 0.3 * y as f64));
         let t1 = best_of(3, || pre.narrow_down_all(&z));
         let tc = best_of(3, || pre.narrow_down_par(&z, DEFAULT_BLOCK));
-        let tg = best_of(3, || narrow_down_burn(pre, &z, &gpu));
+        let tg = best_of(3, || narrow_down_burn(&*WINDOW11X11, &z, &gpu));
         println!("{size:>6} | {:>13.3?} | {:>13.3?} | {:>13.3?}", t1, tc, tg);
     }
     println!();

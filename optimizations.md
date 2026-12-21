@@ -300,6 +300,12 @@ The IDW adds about 0.77 s single / 115 ms cpu / 19 ms native GPU.
 
 ## Open
 
+- **$q^\* = q\_0$ in uniform regions (accuracy, both models):** eq. 9 averages the 4
+  preprocessing angles, so a centre whose whole neighbourhood picked one sector keeps that
+  sector's angle; plane fringes reach only 4 directions (median error 11.25°, see
+  `model_comparison.md`). Candidate fix, a deviation from the paper: score only the
+  $m/4 + 1$ strips of the winning sector (6 for $N = 11$) with $h\_q$, as Chao 2012 scored all
+  windows. That adds about $6 \times 33$ reads per centre.
 - **GPU output record:** pack it from 28 to about 12 bytes per centre (sector 2 bits, windows
   `u8`, magnitudes `f16` or `f32`). Transfers dominate the GPU time.
 - **GPU buffers:** keep them alive between calls, and overlap the upload / readback of

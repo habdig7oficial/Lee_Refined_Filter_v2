@@ -5,7 +5,8 @@ mod filter {
     use numpy::{PyReadonlyArray2, PyArray2, IntoPyArray, PyArrayMethods, PyUntypedArrayMethods};
     use num_complex::{Complex32, Complex64, Complex};
     use numpy::ndarray::{Array2, ArrayView2};
-    use lib::{mask_list, Cancelled, model::vieira::{*, geometry::*}};
+    use lib::{mask_list, Cancelled, model::vieira::*};
+    use lib::model::{lee::{LeeWindows, LEE2020}, windows::{IdwAngle, WindowSet, WithIdw}};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -33,15 +34,9 @@ mod filter {
         fn cck(&self) -> Vec<f64>;
         fn stored_bytes(&self) -> usize;
         /// [`lib::sar_filter`] with this mask set as the window.
-        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
-        /// [`lib::sar_filter_par`] with this mask set as the window.
-        fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
-        /// [`lib::sar_filter_burn`] with this mask set as the window.
-        #[cfg(feature = "burn")]
-        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
-        /// [`lib::gpu::sar_filter_gpu`] (native WGSL kernel) with this mask set as the window.
-        #[cfg(feature = "gpu")]
-        fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
+        fn screen_angle(&self, q: usize) -> f64;
+        /// The pipeline of this mask set.
+        fn filter(&self) -> &dyn DynFilter;
     }
 
     impl<const N: usize, const PP: usize> DynMask for MaskList<N, PP> {
@@ -82,19 +77,59 @@ mod filter {
                 .collect()
         }
         fn stored_bytes(&self) -> usize { MaskList::stored_bytes(self) }
-        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
-            lib::sar_filter_cancellable(self, arr, rows, cols, cancel)
+        fn screen_angle(&self, q: usize) -> f64 { WindowSet::screen_angle(self, q) }
+        fn filter(&self) -> &dyn DynFilter { self }
+    }
+
+    /// Object-safe view of the pipeline of any [`WindowSet`] (vieira's `MaskList<N, PP>`, the
+    /// paper's `LeeWindows`), with the IDW averaging chosen at call time: `None` keeps the window
+    /// set's default ([`WindowSet::idw_angle`]), `Some(mode)` runs it through [`WithIdw`]. One
+    /// dynamic call per image; everything inside is monomorphised.
+    trait DynFilter: Sync {
+        fn side(&self) -> usize;
+        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
+        fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
+        #[cfg(feature = "burn")]
+        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
+        #[cfg(feature = "gpu")]
+        fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
+    }
+
+    /// `$call` on the window set itself, or wrapped in [`WithIdw`] when an IDW mode is given.
+    macro_rules! with_idw {
+        ($w:expr, $idw:expr, |$m:ident| $call:expr) => {
+            match $idw {
+                None => { let $m = $w; $call }
+                Some(mode) => { let $m = &WithIdw::new($w, mode); $call }
+            }
+        };
+    }
+
+    impl<W: WindowSet> DynFilter for W {
+        fn side(&self) -> usize { W::SIDE }
+        fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
+            with_idw!(self, idw, |m| lib::sar_filter_cancellable(m, arr, rows, cols, cancel))
         }
-        fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
-            lib::sar_filter_par_cancellable(self, arr, rows, cols, block, cancel)
+        fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
+            with_idw!(self, idw, |m| lib::sar_filter_par_cancellable(m, arr, rows, cols, block, cancel))
         }
         #[cfg(feature = "burn")]
-        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
-            lib::sar_filter_burn_cancellable(self, arr, rows, cols, dev, cancel)
+        fn sar_filter_burn(&self, arr: &[Complex32], rows: usize, cols: usize, dev: &lib::parallel::Device, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
+            with_idw!(self, idw, |m| lib::sar_filter_burn_cancellable(m, arr, rows, cols, dev, cancel))
         }
         #[cfg(feature = "gpu")]
-        fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
-            lib::gpu::sar_filter_gpu_cancellable(self, arr, rows, cols, gpu, cancel)
+        fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
+            with_idw!(self, idw, |m| lib::gpu::sar_filter_gpu_cancellable(m, arr, rows, cols, gpu, cancel))
+        }
+    }
+
+    /// `"literal"` / `"doubled"` / `None` (the model's default).
+    fn parse_idw(idw: Option<&str>) -> PyResult<Option<IdwAngle>> {
+        match idw {
+            None => Ok(None),
+            Some("literal") => Ok(Some(IdwAngle::Literal)),
+            Some("doubled") => Ok(Some(IdwAngle::Doubled)),
+            Some(o) => Err(PyValueError::new_err(format!("idw must be \"literal\", \"doubled\" or None, got {o:?}"))),
         }
     }
 
@@ -133,7 +168,7 @@ mod filter {
                 let d = lib::parallel::Device::wgpu(Default::default());
                 let z = numpy::ndarray::Array2::from_elem((11, 11), Complex64::new(1.0, 0.0));
                 static M: MaskList<11, { total_pre_count::<11>(PRE_THICKNESS) }> = mask_list!(11, STRIP_WIDTH);
-                lib::parallel::narrow_down_burn(&M.pre, &z, &d);
+                lib::parallel::narrow_down_burn(&M, &z, &d);
                 d
             })
             .ok()
@@ -155,13 +190,15 @@ mod filter {
 
     /// Runs `sar_filter` on `device`, falling back along [`DEVICES`] on failure; stops at once
     /// when `cancel` is set. Returns the outcome and the reasons of each fallback.
+    #[allow(clippy::too_many_arguments)]
     fn run_with_fallback(
-        m: &'static dyn DynMask,
+        m: &dyn DynFilter,
         data: &[Complex32],
         rows: usize,
         cols: usize,
         block: (usize, usize),
         device: &str,
+        idw: Option<IdwAngle>,
         cancel: &AtomicBool,
     ) -> (Run, Vec<String>) {
         use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -171,20 +208,20 @@ mod filter {
             let r = match dev {
                 "gpu" => match gpu_kernel() {
                     #[cfg(feature = "gpu")]
-                    Some(g) => catch_unwind(AssertUnwindSafe(|| m.sar_filter_gpu(data, rows, cols, g, cancel))).ok(),
+                    Some(g) => catch_unwind(AssertUnwindSafe(|| m.sar_filter_gpu(data, rows, cols, g, idw, cancel))).ok(),
                     #[cfg(not(feature = "gpu"))]
                     Some(_) => None,
                     None => { why.push("gpu unavailable (module built without `gpu`, or no working adapter)".into()); continue; }
                 },
                 "burn" => match gpu_device() {
                     #[cfg(feature = "gpu")]
-                    Some(g) => catch_unwind(AssertUnwindSafe(|| m.sar_filter_burn(data, rows, cols, g, cancel))).ok(),
+                    Some(g) => catch_unwind(AssertUnwindSafe(|| m.sar_filter_burn(data, rows, cols, g, idw, cancel))).ok(),
                     #[cfg(not(feature = "gpu"))]
                     Some(_) => None,
                     None => { why.push("burn unavailable (module built without `gpu`, or no working adapter)".into()); continue; }
                 },
-                "cpu" => catch_unwind(AssertUnwindSafe(|| m.sar_filter_par(data, rows, cols, block, cancel))).ok(),
-                _ => catch_unwind(AssertUnwindSafe(|| m.sar_filter(data, rows, cols, cancel))).ok(),
+                "cpu" => catch_unwind(AssertUnwindSafe(|| m.sar_filter_par(data, rows, cols, block, idw, cancel))).ok(),
+                _ => catch_unwind(AssertUnwindSafe(|| m.sar_filter(data, rows, cols, idw, cancel))).ok(),
             };
             match r {
                 Some(Ok(r)) => return (Run::Done(r, dev), why),
@@ -236,6 +273,47 @@ mod filter {
     type UsizeArray<'py> = Bound<'py, PyArray2<usize>>;
     type F64Array<'py> = Bound<'py, PyArray2<f64>>;
     type SelectedArrays<'py> = (UsizeArray<'py>, UsizeArray<'py>, F64Array<'py>, UsizeArray<'py>, UsizeArray<'py>, F64Array<'py>);
+
+    /// The body of every `sar_filter`: checks `device`, pads (`same=True`), runs
+    /// [`run_with_fallback`] on a worker thread (Ctrl-C cancels it) and warns on a fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn run_filter<'py>(
+        py: Python<'py>,
+        f: &dyn DynFilter,
+        z: PyReadonlyArray2<Complex32>,
+        device: &str,
+        block: (usize, usize),
+        same: bool,
+        idw: Option<IdwAngle>,
+    ) -> PyResult<SelectedArrays<'py>> {
+        if !DEVICES.contains(&device) {
+            return Err(PyValueError::new_err(format!("device must be one of {DEVICES:?}, got {device:?}")));
+        }
+        let (rows, cols) = { let s = z.shape(); (s[0], s[1]) };
+        let data = contiguous(&z)?;
+        // `same=True`: pad by $e$ first (symmetric), so the output is $(R, C)$.
+        let padded;
+        let (data, rows, cols) = if same {
+            let (v, r, c) = lib::pad_symmetric(data, rows, cols, f.side() / 2);
+            padded = v;
+            (&padded[..], r, c)
+        } else {
+            (data, rows, cols)
+        };
+        // Runs on a worker thread without the GIL; Ctrl-C cancels it.
+        let cancel = AtomicBool::new(false);
+        let (r, why) = interruptible(py, &cancel, || run_with_fallback(f, data, rows, cols, block, device, idw, &cancel))?;
+        if let Run::Done(_, used) = &r && *used != device {
+            let msg = std::ffi::CString::new(format!("sar_filter: {}; fell back to {used:?}", why.join("; "))).unwrap();
+            PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), &msg, 1)?;
+        }
+        match r {
+            Run::Done(r, _) => Ok(selected_to_py(py, r)),
+            // Only reachable if the flag was set without a pending signal exception.
+            Run::Cancelled => Err(pyo3::exceptions::PyKeyboardInterrupt::new_err("sar_filter cancelled")),
+            Run::Failed => Err(pyo3::exceptions::PyRuntimeError::new_err(format!("sar_filter failed: {}", why.join("; ")))),
+        }
+    }
 
     /// Generates `lookup(n)`: one `static` `MaskList<n, PP>` per supported $N$,
     /// all built at compile time.
@@ -316,6 +394,11 @@ mod filter {
         /// $\theta_q = \frac{q\pi}{m}$.
         fn angle(&self, q: usize) -> PyResult<f64> { self.check_q(q)?; Ok(self.inner.angle(q)) }
 
+        /// Direction of window $q$ counter-clockwise on screen ($y$ up), in $[0, \pi)$:
+        /// $(\pi - \theta_q) \bmod \pi$, since `angle` is measured in $(x, \text{row})$
+        /// coordinates. Comparable with `LeeWindows.screen_angle`.
+        fn screen_angle(&self, q: usize) -> PyResult<f64> { self.check_q(q)?; Ok(self.inner.screen_angle(q)) }
+
         /// Index of the $5 \times 5$ omnidirectional window $\Omega$: $q_\Omega = m$.
         #[getter]
         fn omni(&self) -> usize { self.inner.omni() }
@@ -381,8 +464,9 @@ mod filter {
         /// Bytes of point storage kept in memory.
         fn stored_bytes(&self) -> usize { self.inner.stored_bytes() }
 
-        /// [`sar_filter`] with this window; see the module function.
-        #[pyo3(signature = (z, device = "gpu", block = lib::DEFAULT_BLOCK, same = false))]
+        /// [`sar_filter`] with this window; see the module function. `idw`: `None` (doubled, this
+        /// model's default), `"literal"` or `"doubled"`.
+        #[pyo3(signature = (z, device = "gpu", block = lib::DEFAULT_BLOCK, same = false, idw = None))]
         fn sar_filter<'py>(
             &self,
             py: Python<'py>,
@@ -390,35 +474,9 @@ mod filter {
             device: &str,
             block: (usize, usize),
             same: bool,
+            idw: Option<&str>,
         ) -> PyResult<SelectedArrays<'py>> {
-            if !DEVICES.contains(&device) {
-                return Err(PyValueError::new_err(format!("device must be one of {DEVICES:?}, got {device:?}")));
-            }
-            let (rows, cols) = { let s = z.shape(); (s[0], s[1]) };
-            let data = contiguous(&z)?;
-            // `same=True`: pad by $e$ first (symmetric), so the output is $(R, C)$.
-            let padded;
-            let (data, rows, cols) = if same {
-                let (v, r, c) = lib::pad_symmetric(data, rows, cols, self.inner.size() / 2);
-                padded = v;
-                (&padded[..], r, c)
-            } else {
-                (data, rows, cols)
-            };
-            let inner = self.inner;
-            // Runs on a worker thread without the GIL; Ctrl-C cancels it.
-            let cancel = AtomicBool::new(false);
-            let (r, why) = interruptible(py, &cancel, || run_with_fallback(inner, data, rows, cols, block, device, &cancel))?;
-            if let Run::Done(_, used) = &r && *used != device {
-                let msg = std::ffi::CString::new(format!("sar_filter: {}; fell back to {used:?}", why.join("; "))).unwrap();
-                PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), &msg, 1)?;
-            }
-            match r {
-                Run::Done(r, _) => Ok(selected_to_py(py, r)),
-                // Only reachable if the flag was set without a pending signal exception.
-                Run::Cancelled => Err(pyo3::exceptions::PyKeyboardInterrupt::new_err("sar_filter cancelled")),
-                Run::Failed => Err(pyo3::exceptions::PyRuntimeError::new_err(format!("sar_filter failed: {}", why.join("; ")))),
-            }
+            run_filter(py, self.inner.filter(), z, device, block, same, parse_idw(idw)?)
         }
 
         fn __repr__(&self) -> String {
@@ -486,19 +544,28 @@ mod filter {
         PyArray2::from_vec2(py, &res).unwrap()
     }*/
 
-    /// Window selection of the refined Lee filter (Lee et al., 2020) with an $N \times N$ window
-    /// (`size` $= N$, odd, in `MaskList.supported_sizes()`): the coarse premask direction, the
-    /// IDW refinement of that direction (eqs. 8–11, doubled angle), then the refined directional
-    /// window vs. the $5 \times 5$ omnidirectional one.
+    /// Window selection of the refined Lee filter (Lee et al., 2020) with an $N \times N$ window:
+    /// the coarse direction from 4 preprocessing windows, the IDW refinement of that direction
+    /// (eqs. 8–11), then the refined directional window vs. the $5 \times 5$ omnidirectional one.
+    ///
+    /// `model` chooses the windows:
+    ///
+    /// * `"vieira"` (default): geometric strips and bow-tie sectors for any `size` $= N$ in
+    ///   `MaskList.supported_sizes()`; IDW on the doubled angle;
+    /// * `"lee"`: the windows of the paper (Figs. 1–3, see `LeeWindows`), $11 \times 11$ only;
+    ///   IDW as eq. 9 is printed (`"literal"`).
+    ///
+    /// `idw` overrides the IDW averaging: `"literal"` ($\sum w e^{j\gamma}$, closest window, no
+    /// wrap) or `"doubled"` ($\sum w e^{j2\gamma}$, halved); `None` keeps the model's default.
     ///
     /// With $e = \lfloor N/2 \rfloor$, only the centres whose whole window lies inside the image
     /// are visited: column $i \in [e, C - e)$, row $j \in [e, R - e)$. Returns
     /// `(sector, initial_window, premask_magnitude, refined_window, window, magnitude)`:
     ///
     /// * `sector`, `initial_window`, `premask_magnitude`: the coarse step,
-    ///   $\vert \langle e^{j\psi_z} \rangle \vert_{max}$ over the 4 premask windows;
+    ///   $\vert \langle e^{j\psi_z} \rangle \vert_{max}$ over the 4 preprocessing windows;
     /// * `refined_window`: $q^* \in [0, m)$ from the IDW over the coarse map;
-    /// * `window`: the window used for filtering, $q^*$ or $q_\Omega = m$ (`MaskList.omni`);
+    /// * `window`: the window used for filtering, $q^*$ or $q_\Omega = m$ (`omni`);
     /// * `magnitude`: $\vert \langle e^{j\psi_z} \rangle \vert$ over `window`;
     ///
     /// six arrays of shape $(R - 2e, C - 2e)$ where
@@ -522,7 +589,8 @@ mod filter {
     ///   bit-identical to `"single"`.
     /// * `"single"`: one thread, $f_{64}$.
     #[pyfunction]
-    #[pyo3(signature = (ptr, size = 11, device = "gpu", block = lib::DEFAULT_BLOCK, same = false))]
+    #[pyo3(signature = (ptr, size = 11, device = "gpu", block = lib::DEFAULT_BLOCK, same = false, model = "vieira", idw = None))]
+    #[allow(clippy::too_many_arguments)]
     fn sar_filter<'py>(
         py: Python<'py>,
         ptr: PyReadonlyArray2<Complex32>,
@@ -530,8 +598,96 @@ mod filter {
         device: &str,
         block: (usize, usize),
         same: bool,
+        model: &str,
+        idw: Option<&str>,
     ) -> PyResult<SelectedArrays<'py>> {
-        PyMaskList::new(size)?.sar_filter(py, ptr, device, block, same)
+        let idw = parse_idw(idw)?;
+        match model {
+            "vieira" => run_filter(py, PyMaskList::new(size)?.inner.filter(), ptr, device, block, same, idw),
+            "lee" => {
+                if size != LeeWindows::SIDE {
+                    return Err(PyValueError::new_err(format!("model=\"lee\" has 11x11 windows only, got size={size}")));
+                }
+                run_filter(py, &LEE2020, ptr, device, block, same, idw)
+            }
+            o => Err(PyValueError::new_err(format!("model must be \"vieira\" or \"lee\", got {o:?}"))),
+        }
+    }
+
+    /// The windows of Lee et al. (2020) as drawn in the paper (`lib::model::lee`): 4
+    /// preprocessing windows (Fig. 1, $9 \times 9$), 20 directional windows (Fig. 2,
+    /// $11 \times 11$) and the $5 \times 5$ omnidirectional window (Fig. 3), as offset lists
+    /// $(\Delta x, \Delta y)$, $\Delta y$ = row offset (down). Angles are the paper's
+    /// (counter-clockwise on screen).
+    #[pyclass(name = "LeeWindows", frozen)]
+    struct PyLeeWindows;
+
+    impl PyLeeWindows {
+        fn check_q(q: usize, omni: bool) -> PyResult<()> {
+            let m = LeeWindows::NUM_WINDOWS;
+            if q < m || (omni && q == m) { Ok(()) } else { Err(PyIndexError::new_err(format!("window {q} out of range"))) }
+        }
+        fn check_s(s: usize) -> PyResult<()> {
+            if s < PRE_WINDOWS { Ok(()) } else { Err(PyIndexError::new_err(format!("sector {s} out of range 0..{PRE_WINDOWS}"))) }
+        }
+    }
+
+    #[pymethods]
+    impl PyLeeWindows {
+        #[new]
+        fn new() -> Self { Self }
+        /// $N = 11$.
+        #[getter]
+        fn size(&self) -> usize { LeeWindows::SIDE }
+        /// $m = 20$ directional windows.
+        #[getter]
+        fn num_windows(&self) -> usize { LeeWindows::NUM_WINDOWS }
+        fn __len__(&self) -> usize { LeeWindows::NUM_WINDOWS }
+        /// Index of $\Omega$, $m$.
+        #[getter]
+        fn omni(&self) -> usize { LEE2020.omni() }
+        /// $\theta_q = q\pi/20$.
+        fn angle(&self, q: usize) -> PyResult<f64> { Self::check_q(q, false)?; Ok(LEE2020.angle(q)) }
+        /// Direction counter-clockwise on screen, in $[0, \pi)$ (equal to `angle` here).
+        fn screen_angle(&self, q: usize) -> PyResult<f64> { Self::check_q(q, false)?; Ok(LEE2020.screen_angle(q)) }
+        /// Number of points of window $q$ ($q = m$: $\Omega$).
+        fn len(&self, q: usize) -> PyResult<usize> { Self::check_q(q, true)?; Ok(LEE2020.len(q)) }
+        /// Offsets of window $q$ ($q = m$: $\Omega$).
+        fn window(&self, q: usize) -> PyResult<Vec<(i32, i32)>> {
+            Self::check_q(q, true)?;
+            let mut v = Vec::new();
+            LEE2020.iter_win(q, |x, y| v.push((x, y)));
+            Ok(v)
+        }
+        /// Offsets of preprocessing window $s$.
+        fn pre_window(&self, s: usize) -> PyResult<Vec<(i32, i32)>> {
+            Self::check_s(s)?;
+            let mut v = Vec::new();
+            LEE2020.pre_iter(s, |x, y| v.push((x, y)));
+            Ok(v)
+        }
+        /// $\gamma_s = 3\pi/32 + s\pi/4$.
+        fn pre_angle(&self, s: usize) -> PyResult<f64> { Self::check_s(s)?; Ok(LEE2020.pre_angle(s)) }
+        /// Initial window $q_0(s)$, the directional window closest to $\gamma_s$.
+        fn initial_window(&self, s: usize) -> PyResult<usize> { Self::check_s(s)?; Ok(LEE2020.pre_window(s)) }
+        /// Points read per centre by the coarse step (the union of the preprocessing windows and
+        /// $\Omega$).
+        #[getter]
+        fn union_len(&self) -> usize { LEE2020.atoms().len() }
+        /// `sar_filter(z, model="lee", ...)`.
+        #[pyo3(signature = (z, device = "gpu", block = lib::DEFAULT_BLOCK, same = false, idw = None))]
+        fn sar_filter<'py>(
+            &self,
+            py: Python<'py>,
+            z: PyReadonlyArray2<Complex32>,
+            device: &str,
+            block: (usize, usize),
+            same: bool,
+            idw: Option<&str>,
+        ) -> PyResult<SelectedArrays<'py>> {
+            run_filter(py, &LEE2020, z, device, block, same, parse_idw(idw)?)
+        }
+        fn __repr__(&self) -> String { "LeeWindows()".into() }
     }
 
     /// Pads a complex image by `p` on every side, mirroring the edge sample, exactly like

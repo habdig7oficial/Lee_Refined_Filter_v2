@@ -23,27 +23,29 @@
 //! | [`symmetry`] | the $D\_4$ walk rebuilding a window from its stored half-plane |
 //! | [`cck`] | radial $C\_{ck}$ distance-weight table |
 //! | [`mask_list`] | fine windows $S\_1(\theta\_q)$: const passes, [`MaskList`], [`mask_list!`](crate::mask_list) |
-//! | [`premask`] | 4 coarse sector windows, closed-form geometry, per-pixel [`PreMask::narrow_down`] |
-//! | [`image`] | whole-image `narrow_down` (sequential / tiled parallel, cancellable) |
-//! | [`refine`] | IDW refinement of the window angle (eqs. 8–11), [`max_map`] |
-//! | [`select`] | directional vs. $5 \times 5$ omnidirectional window per centre, [`Selected`] |
+//! | [`premask`] | 4 coarse sector windows, closed-form geometry, shared-point atoms |
+//! | [`coarse`] | per-pixel and whole-image [`PreMask::narrow_down`] (re-exported from [`crate::model::coarse`]) |
+//! | [`refine`] | IDW refinement of the window angle (eqs. 8–11), [`max_map`] (re-exported from [`crate::model::refine`]) |
+//! | [`select`] | directional vs. $5 \times 5$ omnidirectional window per centre, [`Selected`] (re-exported from [`crate::model::select`]) |
 //! | [`window`] | [`Window`], [`make_window!`](crate::make_window), predefined $9 \times 9$ / $11 \times 11$ |
 //!
-//! Everything is re-exported here, so `use lib::model::vieira::*` keeps working.
+//! Everything is re-exported here, so `use lib::model::vieira::*` keeps working. The stages
+//! ([`coarse`], [`refine`], [`select`]) are generic over
+//! [`WindowSet`](crate::model::windows::WindowSet) and live in [`crate::model`]; [`MaskList`]
+//! and [`PreMask`] keep their methods as wrappers.
 //!
 //! Needs Rust Nightly (floating point and generics in `const fn`).
 
 pub mod cck;
 pub mod geometry;
-pub mod image;
 pub mod mask_list;
 pub mod premask;
-pub mod refine;
-pub mod select;
 pub mod symmetry;
 pub mod window;
+pub use super::{coarse, refine, select};
 
 pub use cck::*;
+pub use coarse::Narrowed;
 pub use mask_list::*;
 pub use premask::*;
 pub use refine::*;

@@ -1,5 +1,6 @@
 //! Coarse directional windows ("premask") used to pick the sector of the fringe
-//! direction before the fine refinement, and the per-pixel [`PreMask::narrow_down`].
+//! direction before the fine refinement. The per-pixel [`PreMask::narrow_down`] lives in
+//! [`coarse`](crate::model::coarse), shared with every window set.
 //!
 //! # Geometry
 //!
@@ -34,9 +35,6 @@
 //! As for the fine windows only the origin and the half-plane
 //! $H = \\{x > 0 \lor (x = 0 \land y > 0)\\}$ of $W \cup -W$ are stored, once for all
 //! 4 sectors: [`total_pre_count`] gives the exact size $PP$, [`build_pre_points`] fills it.
-
-use num_complex::Complex64;
-use ndarray::{ArrayBase, Data, Ix2};
 
 use super::{Point, geometry::*, symmetry::{dispatch, Kind}};
 
@@ -204,22 +202,6 @@ pub const fn build_atoms<const N: usize, const U: usize>(t: f64) -> ([Point<i8>;
     (out, start)
 }
 
-/// Result of [`PreMask::narrow_down`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Narrowed {
-    /// Winning premask window / sector, 0..4.
-    pub sector: usize,
-    /// Representative fine window (centre of the sector): the initial window angle.
-    pub window: usize,
-    /// $\vert \langle e^{j\psi\_z} \rangle \vert\_{max}$, 0 if no sample was valid.
-    pub magnitude: f64,
-    /// $h\_\Omega^2 = \vert \langle e^{j\psi\_z} \rangle\_\Omega \vert^2$ over the $5 \times 5$
-    /// omnidirectional window, computed here while the neighbourhood is in cache and consumed by
-    /// [`MaskList::select`](super::MaskList::select). Kept squared: the selection compares
-    /// $h^2$ and only the winner pays a square root. 0 if no sample was valid.
-    pub omni_h2: f64,
-}
-
 /// 4 coarse directional windows, compressed with the same $D\_4$ logic as
 /// [`MaskList`](super::MaskList).
 ///
@@ -269,6 +251,13 @@ impl<const N: usize, const PP: usize> PreMask<N, PP> {
         for &(dx, dy) in &self.atoms[a..b] {
             f(dx as i32, dy as i32);
         }
+    }
+
+    /// The union of the 4 sectors and $\Omega$ as [`Atoms`](crate::model::windows::Atoms)
+    /// (see [`coarse`](crate::model::coarse)).
+    #[inline(always)]
+    pub fn atoms(&self) -> crate::model::windows::Atoms<'static> {
+        crate::model::windows::Atoms { points: self.atoms, start: self.atom_start }
     }
 
     /// Distinct points read per centre, $U$ (vs. $4 \vert K\_s \vert + \vert \Omega \vert$ without atoms).
@@ -353,83 +342,6 @@ impl<const N: usize, const PP: usize> PreMask<N, PP> {
             f(self.sector_window(s, i));
         }
     }
-
-    // ---- coarse selection (Lee et al., 2020, Sec. III) ----------------
-    // Whole-image versions (`narrow_down_all`, `narrow_down_par`) live in `super::image`.
-
-    /// For each premask window, averages the samples returned by
-    /// `get(dx, dy)` (relative to the centre pixel, `None` = outside the
-    /// image) and keeps the window with the largest
-    /// $\vert \langle e^{j\psi\_z} \rangle \vert$.
-    /// On ties the lowest window wins.
-    pub fn narrow_down_with(&self, mut get: impl FnMut(i32, i32) -> Option<Complex64>) -> Narrowed {
-        // Shared points: each atom $A_m$ (points in exactly the windows of mask $m$) is read and
-        // summed once, then added to every window it belongs to, in increasing $m$:
-        //   $\Sigma_s = \sum_{m \ni s} \Sigma_{A_m}$, $\Sigma_\Omega = \sum_{m \ni \Omega} \Sigma_{A_m}$.
-        // Same values as summing each window point by point (each point of a window lies in
-        // exactly one of its atoms); only the grouping of the additions changes.
-        let zero = Complex64::new(0.0, 0.0);
-        let (mut sec, mut cnt) = ([zero; PRE_WINDOWS], [0u32; PRE_WINDOWS]);
-        let (mut so, mut co) = (zero, 0u32);
-        for m in 1..ATOM_MASKS {
-            let (a, b) = (self.atom_start[m] as usize, self.atom_start[m + 1] as usize);
-            if a == b {
-                continue;
-            }
-            let (mut acc, mut n) = (zero, 0u32);
-            for &(dx, dy) in &self.atoms[a..b] {
-                if let Some(v) = get(dx as i32, dy as i32) {
-                    acc += v;
-                    n += 1;
-                }
-            }
-            for s in 0..PRE_WINDOWS {
-                if m >> s & 1 == 1 {
-                    sec[s] += acc;
-                    cnt[s] += n;
-                }
-            }
-            if m & OMNI_BIT != 0 {
-                so += acc;
-                co += n;
-            }
-        }
-        // $\hat s = \arg\max_s \vert \Sigma_s / n_s \vert^2$, lowest $s$ on ties.
-        let (mut best_q, mut best) = (0usize, -1.0f64);
-        for s in 0..PRE_WINDOWS {
-            if cnt[s] > 0 {
-                let n = cnt[s] as f64;
-                let m2 = sec[s].norm_sqr() / (n * n);
-                if m2 > best {
-                    best = m2;
-                    best_q = s;
-                }
-            }
-        }
-        Narrowed {
-            sector: best_q,
-            window: self.sector_center_window(best_q),
-            magnitude: if best > 0.0 { best.sqrt() } else { 0.0 },
-            omni_h2: if co > 0 { so.norm_sqr() / (co as f64 * co as f64) } else { 0.0 },
-        }
-    }
-
-    /// [`narrow_down_with`](Self::narrow_down_with) on an image of
-    /// $e^{j\psi\_z}$ centred at column `i`, row `j`. Pixels outside the image
-    /// are skipped and each mean uses its number of valid samples.
-    pub fn narrow_down<S: Data<Elem = Complex64>>(
-        &self,
-        z: &ArrayBase<S, Ix2>,
-        i: usize,
-        j: usize,
-    ) -> Narrowed {
-        self.narrow_down_with(|dx, dy| {
-            let px = i.checked_add_signed(dx as isize)?;
-            let py = j.checked_add_signed(dy as isize)?;
-            z.get((py, px)).copied()
-        })
-    }
-
 }
 
 #[cfg(test)]
@@ -438,6 +350,7 @@ mod tests {
     use crate::mask_list;
     use core::f64::consts::PI;
     use ndarray::Array2;
+    use num_complex::Complex64;
 
     /// The atoms partition the union: every point is in exactly one atom, atom $m$ is exactly
     /// the points whose membership is $m$, and gathering the atoms with bit $s$ rebuilds sector

@@ -1,6 +1,6 @@
 //! IDW refinement of the window angle, (Lee et al., 2020), Sec. III, eqs. 8–11.
 //!
-//! The coarse step ([`PreMask::narrow_down`](super::PreMask::narrow_down)) gives every centre $k$ one of only 4 initial
+//! The coarse step ([`coarse`](super::coarse)) gives every centre $k$ one of only 4 initial
 //! directions $\gamma\_k$ (the sector-centre windows) and its homogeneity
 //! $h\_k = \vert \langle e^{j\psi\_z} \rangle \vert\_{max}$. The refinement looks at the
 //! $N \times N$ neighbourhood of the coarse map around each centre $c$ and interpolates a direction
@@ -27,21 +27,33 @@
 //!
 //! The normalisation of eq. 8 is dropped: a positive factor does not change $\arg E\_c$.
 //!
+//! # Literal eq. 9
+//!
+//! [`IdwAngle::Literal`] (the default of [`lee`](super::lee)) averages $e^{j\gamma\_k}$ as printed,
+//! $\hat\gamma\_c = \arg E\_c$, and takes the window whose angle is closest on $[0, \pi)$ without
+//! wrapping, $q^\* = \min(\operatorname{round}(\hat\gamma\_c m / \pi), m - 1)$ ([`window_of`]). With every
+//! $\gamma\_s \in (0, \pi)$ and non-negative weights, $E\_c$ lies in the upper half-plane, so
+//! $\hat\gamma\_c \in (0, \pi)$. A neighbourhood split between directions near $0$ and near $\pi$
+//! then gives $\approx \frac{\pi}{2}$, the failure the doubled angle avoids. The mode is
+//! [`WindowSet::idw_angle`]; [`WithIdw`](super::windows::WithIdw) overrides it.
+//!
 //! # Four accumulators
 //!
-//! $\gamma\_k$ takes only the 4 values $\gamma\_s$ of the sector-centre windows, so
+//! $\gamma\_k$ takes only the 4 values $\gamma\_s$ of the preprocessing windows
+//! ([`WindowSet::pre_angle`]), so
 //!
 //! $$E\_c = \sum\_{s=0}^{3} W\_s\\, e^{j2\gamma\_s}, \qquad W\_s = \sum\_{k:\ s\_k = s} c\_{ck}\\, d\_{ck}:$$
 //!
 //! the neighbourhood loop only adds real weights into 4 accumulators, with no trigonometry or
-//! complex arithmetic per neighbour; $e^{j2\gamma\_s}$ is computed 4 times per call. With
-//! $\gamma\_s = \theta\_{q\_0(s)}$ (the window angle itself), a neighbourhood that votes for one
-//! sector only reproduces its window $q\_0$ exactly.
+//! complex arithmetic per neighbour; $e^{jk\gamma\_s}$ ($k = 1$ literal, $2$ doubled) is computed
+//! once per map. vieira uses $\gamma\_s = \theta\_{q\_0(s)}$ (the window angle itself), so a
+//! neighbourhood that votes for one sector only reproduces its window $q\_0$ exactly; Lee's
+//! $\gamma\_s = \frac{3\pi}{32} + s\frac{\pi}{4}$ fall between windows and round to the closest.
 //!
 //! # Centre, border and degenerate cases
 //!
 //! * **Centre:** $c\_{cc} = 1/0$ is undefined and the centre is the pixel being estimated, so it
-//!   gets weight $0$ through [`idw_table`](super::cck::idw_table) ($T\_{r^2 = 0} = 0$), not through a
+//!   gets weight $0$ through [`idw_table`](super::vieira::cck::idw_table) ($T\_{r^2 = 0} = 0$), not through a
 //!   test in the loop. It does count in $\mathrm{Max}\_c$, as in the paper.
 //! * **Border:** at the border of the coarse map only the neighbours that exist are used (the
 //!   loop bounds are clipped once per centre). The output keeps the shape of the coarse map;
@@ -61,7 +73,9 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{MaskList, Narrowed, PRE_WINDOWS};
+use super::coarse::Narrowed;
+use super::vieira::{MaskList, PRE_WINDOWS};
+use super::windows::{IdwAngle, WindowSet};
 use crate::Cancelled;
 
 /// Fraction of the local maximum below which a neighbour does not vote (eq. 11).
@@ -123,159 +137,210 @@ pub fn max_map_par(coarse: ArrayView2<Narrowed>, e: usize) -> Array2<f64> {
     Array2::from_shape_vec((rows, cols), out).unwrap()
 }
 
-impl<const N: usize, const PP: usize> MaskList<N, PP> {
-    /// $e^{j2\gamma\_s}$ for the 4 sector-centre windows ($\gamma\_s = \theta\_{q\_0(s)}$).
-    pub fn doubled_sector_phasors(&self) -> [Complex64; PRE_WINDOWS] {
-        std::array::from_fn(|s| Complex64::from_polar(1.0, 2.0 * self.angle(self.pre.sector_center_window(s))))
+/// $\hat\gamma\\, m / \pi \in [0, m)$ from the 4 sector weights: $E = \sum\_s W\_s e^{jk\gamma\_s}$
+/// (`ph` $= e^{jk\gamma\_s}$), $\hat\gamma = \frac1k \arg E$ mapped to $[0, \pi)$; `None` if $E = 0$.
+#[inline(always)]
+fn direction_from(mode: IdwAngle, m: usize, w: &[f64; PRE_WINDOWS], ph: &[Complex64; PRE_WINDOWS]) -> Option<f64> {
+    let mut sum = Complex64::new(0.0, 0.0);
+    for s in 0..PRE_WINDOWS {
+        sum += ph[s] * w[s];
     }
-
-    /// Interpolated direction of the centre at row `r`, column `c` of the coarse map, as a
-    /// fractional window index $\hat\gamma\_c\\, m / \pi \in [0, m)$, given $\mathrm{Max}\_c$ = `max_c` and
-    /// the doubled sector phasors `e2` ([`doubled_sector_phasors`](Self::doubled_sector_phasors)).
-    /// `None` when no neighbour votes ($E\_c = 0$). See the [module docs](self).
-    ///
-    /// # Panics
-    ///
-    /// If `(r, c)` is outside `coarse`.
-    #[inline]
-    pub fn idw_direction(&self, coarse: ArrayView2<Narrowed>, max_c: f64, e2: &[Complex64; PRE_WINDOWS], r: usize, c: usize) -> Option<f64> {
-        let e = N / 2;
-        let (rows, cols) = coarse.dim();
-        let thr = IDW_THRESHOLD * max_c;
-        let mut w = [0.0f64; PRE_WINDOWS];
-        // Loop bounds clipped once: only the neighbours that exist (no per-point check).
-        for y in r.saturating_sub(e)..=(r + e).min(rows - 1) {
-            let dy = y as i32 - r as i32;
-            let row = coarse.row(y);
-            for x in c.saturating_sub(e)..=(c + e).min(cols - 1) {
-                let n = row[x];
-                // $d_{ck} = h_k$ if $h_k > 0.3\,\mathrm{Max}_c$; $c_{ck} = T_{idw}[r^2]$ ($0$ at the centre)
-                let d = if n.magnitude > thr { n.magnitude } else { 0.0 };
-                w[n.sector] += self.idw(x as i32 - c as i32, dy) * d;
-            }
-        }
-        self.direction_from(&w, e2)
+    if sum.norm_sqr() == 0.0 {
+        return None;
     }
-
-    /// $E = \sum\_s W\_s e^{j2\gamma\_s}$ and $\hat\gamma\\, m / \pi$ (`None` if $E = 0$).
-    #[inline(always)]
-    fn direction_from(&self, w: &[f64; PRE_WINDOWS], e2: &[Complex64; PRE_WINDOWS]) -> Option<f64> {
-        let mut sum = Complex64::new(0.0, 0.0);
-        for s in 0..PRE_WINDOWS {
-            sum += e2[s] * w[s];
-        }
-        if sum.norm_sqr() == 0.0 {
-            return None;
-        }
-        // $\hat\gamma = \frac12 \arg E \in (-\frac{\pi}{2}, \frac{\pi}{2}]$, mapped to $[0, \pi)$
-        let mut g = 0.5 * sum.arg();
-        if g < 0.0 {
-            g += core::f64::consts::PI;
-        }
-        Some(g * self.num_windows() as f64 / core::f64::consts::PI)
+    // doubled: $\hat\gamma = \frac12 \arg E \in (-\frac{\pi}{2}, \frac{\pi}{2}]$; literal: $\arg E$
+    // (in $[0, \pi]$ when every $\gamma_s \in [0, \pi)$); then mapped to $[0, \pi)$
+    let mut g = match mode {
+        IdwAngle::Doubled => 0.5 * sum.arg(),
+        IdwAngle::Literal => sum.arg(),
+    };
+    if g < 0.0 {
+        g += core::f64::consts::PI;
     }
+    Some(g * m as f64 / core::f64::consts::PI)
+}
 
-    /// $c\_{ck}$ for every offset of the $N \times N$ neighbourhood, row-major
-    /// ($[(\Delta y + e) N + \Delta x + e]$), read from [`idw_table`](super::cck::idw_table).
-    fn idw_kernel(&self) -> Vec<f64> {
-        let e = (N / 2) as i32;
-        (-e..=e).flat_map(|dy| (-e..=e).map(move |dx| (dx, dy))).map(|(dx, dy)| self.idw(dx, dy)).collect()
+/// Window index of a fractional direction $t = \hat\gamma\\, m / \pi$: doubled
+/// $\operatorname{round}(t) \bmod m$ (the axis wraps); literal $\min(\operatorname{round}(t), m - 1)$
+/// (the closest window angle on $[0, \pi)$, no wrap, as eq. 9 reads).
+#[inline(always)]
+pub fn window_of(mode: IdwAngle, t: f64, m: usize) -> usize {
+    let q = t.round() as usize;
+    match mode {
+        IdwAngle::Doubled => q % m,
+        IdwAngle::Literal => q.min(m - 1),
     }
+}
 
-    /// Fast whole-map kernel, bit-identical to [`refine_at`](Self::refine_at): the same values
-    /// added in the same order, but read from a compact structure-of-arrays copy of the coarse
-    /// map (`h`: magnitudes, `s`: sectors as `u8`, 9 bytes per centre instead of the 32 of
-    /// [`Narrowed`]), with the weights of each neighbourhood row taken as one slice of the
-    /// precomputed kernel, no bounds checks and no data-dependent store in the inner loop.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn refine_soa(&self, h: &[f64], s: &[u8], cols: usize, rows: usize, kern: &[f64], max_c: f64, e2: &[Complex64; PRE_WINDOWS], r: usize, c: usize, q0: usize) -> usize {
-        let e = N / 2;
-        let thr = IDW_THRESHOLD * max_c;
-        let mut w = [0.0f64; PRE_WINDOWS];
-        let (x0, x1) = (c.saturating_sub(e), (c + e).min(cols - 1));
-        for y in r.saturating_sub(e)..=(r + e).min(rows - 1) {
-            let kr = &kern[(y + e - r) * N + (x0 + e - c)..][..=x1 - x0];
-            let (hr, sr) = (&h[y * cols + x0..=y * cols + x1], &s[y * cols + x0..=y * cols + x1]);
-            // Four independent accumulators instead of `w[sk] += v`: a data-dependent index makes
-            // every update wait for the previous store. Adding an exact $0.0$ to the other three
-            // leaves them unchanged, so the sums (and their order) are identical.
-            for ((&hk, &sk), &ck) in hr.iter().zip(sr).zip(kr) {
-                let v = ck * if hk > thr { hk } else { 0.0 };
-                w[0] += if sk == 0 { v } else { 0.0 };
-                w[1] += if sk == 1 { v } else { 0.0 };
-                w[2] += if sk == 2 { v } else { 0.0 };
-                w[3] += if sk == 3 { v } else { 0.0 };
-            }
-        }
-        match self.direction_from(&w, e2) {
-            Some(t) => (t.round() as usize) % self.num_windows(),
-            None => q0,
+/// Interpolated direction of the centre at row `r`, column `c` of the coarse map, as a
+/// fractional window index $\hat\gamma\_c\\, m / \pi \in [0, m)$, given $\mathrm{Max}\_c$ = `max_c` and
+/// the sector phasors `ph` $= e^{jk\gamma\_s}$ ([`WindowSet::sector_phasors`] of
+/// [`WindowSet::idw_angle`]). `None` when no neighbour votes ($E\_c = 0$). The reference
+/// kernel; see the [module docs](self).
+///
+/// # Panics
+///
+/// If `(r, c)` is outside `coarse`.
+#[inline]
+pub fn idw_direction<W: WindowSet>(w: &W, coarse: ArrayView2<Narrowed>, max_c: f64, ph: &[Complex64; PRE_WINDOWS], r: usize, c: usize) -> Option<f64> {
+    let e = W::SIDE / 2;
+    let (rows, cols) = coarse.dim();
+    let thr = IDW_THRESHOLD * max_c;
+    let mut ws = [0.0f64; PRE_WINDOWS];
+    // Loop bounds clipped once: only the neighbours that exist (no per-point check).
+    for y in r.saturating_sub(e)..=(r + e).min(rows - 1) {
+        let dy = y as i32 - r as i32;
+        let row = coarse.row(y);
+        for x in c.saturating_sub(e)..=(c + e).min(cols - 1) {
+            let n = row[x];
+            // $d_{ck} = h_k$ if $h_k > 0.3\,\mathrm{Max}_c$; $c_{ck} = T_{idw}[r^2]$ ($0$ at the centre)
+            let d = if n.magnitude > thr { n.magnitude } else { 0.0 };
+            ws[n.sector] += w.idw(x as i32 - c as i32, dy) * d;
         }
     }
+    direction_from(w.idw_angle(), W::NUM_WINDOWS, &ws, ph)
+}
 
-    /// Refined window $q^\* = \operatorname{round}(\hat\gamma\_c\\, m / \pi) \bmod m$ of the centre at
-    /// row `r`, column `c` ([`idw_direction`](Self::idw_direction)); the initial window $q\_0$
-    /// when no neighbour votes.
-    #[inline]
-    pub fn refine_at(&self, coarse: ArrayView2<Narrowed>, max_c: f64, e2: &[Complex64; PRE_WINDOWS], r: usize, c: usize) -> usize {
-        match self.idw_direction(coarse, max_c, e2, r, c) {
-            Some(t) => (t.round() as usize) % self.num_windows(),
-            None => coarse[(r, c)].window, // no vote: keep $q_0$
+/// Refined window $q^\*$ of the centre at row `r`, column `c` ([`idw_direction`], then
+/// [`window_of`]); the initial window $q\_0$ when no neighbour votes.
+#[inline]
+pub fn refine_at<W: WindowSet>(w: &W, coarse: ArrayView2<Narrowed>, max_c: f64, ph: &[Complex64; PRE_WINDOWS], r: usize, c: usize) -> usize {
+    match idw_direction(w, coarse, max_c, ph, r, c) {
+        Some(t) => window_of(w.idw_angle(), t, W::NUM_WINDOWS),
+        None => coarse[(r, c)].window, // no vote: keep $q_0$
+    }
+}
+
+/// $c\_{ck}$ for every offset of the $N \times N$ neighbourhood, row-major
+/// ($[(\Delta y + e) N + \Delta x + e]$).
+fn idw_kernel<W: WindowSet>(w: &W) -> Vec<f64> {
+    let e = (W::SIDE / 2) as i32;
+    (-e..=e).flat_map(|dy| (-e..=e).map(move |dx| (dx, dy))).map(|(dx, dy)| w.idw(dx, dy)).collect()
+}
+
+/// Fast whole-map kernel, bit-identical to [`refine_at`]: the same values added in the same
+/// order, but read from a compact structure-of-arrays copy of the coarse map (`h`: magnitudes,
+/// `s`: sectors as `u8`, 9 bytes per centre instead of the 32 of [`Narrowed`]), with the weights
+/// of each neighbourhood row taken as one slice of the precomputed kernel, no bounds checks and
+/// no data-dependent store in the inner loop.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn refine_soa<W: WindowSet>(mode: IdwAngle, h: &[f64], s: &[u8], cols: usize, rows: usize, kern: &[f64], max_c: f64, ph: &[Complex64; PRE_WINDOWS], r: usize, c: usize, q0: usize) -> usize {
+    let (n, e) = (W::SIDE, W::SIDE / 2);
+    let thr = IDW_THRESHOLD * max_c;
+    let mut w = [0.0f64; PRE_WINDOWS];
+    let (x0, x1) = (c.saturating_sub(e), (c + e).min(cols - 1));
+    for y in r.saturating_sub(e)..=(r + e).min(rows - 1) {
+        let kr = &kern[(y + e - r) * n + (x0 + e - c)..][..=x1 - x0];
+        let (hr, sr) = (&h[y * cols + x0..=y * cols + x1], &s[y * cols + x0..=y * cols + x1]);
+        // Four independent accumulators instead of `w[sk] += v`: a data-dependent index makes
+        // every update wait for the previous store. Adding an exact $0.0$ to the other three
+        // leaves them unchanged, so the sums (and their order) are identical.
+        for ((&hk, &sk), &ck) in hr.iter().zip(sr).zip(kr) {
+            let v = ck * if hk > thr { hk } else { 0.0 };
+            w[0] += if sk == 0 { v } else { 0.0 };
+            w[1] += if sk == 1 { v } else { 0.0 };
+            w[2] += if sk == 2 { v } else { 0.0 };
+            w[3] += if sk == 3 { v } else { 0.0 };
         }
     }
-
-    /// [`refine_at`](Self::refine_at) for every centre of the coarse map, sequential. Output
-    /// $[r, c]$ is $q^\*$ of coarse element $[r, c]$.
-    pub fn refine_all(&self, coarse: &Array2<Narrowed>) -> Array2<usize> {
-        self.refine_all_cancellable(coarse, &AtomicBool::new(false)).unwrap()
+    match direction_from(mode, W::NUM_WINDOWS, &w, ph) {
+        Some(t) => window_of(mode, t, W::NUM_WINDOWS),
+        None => q0,
     }
+}
 
-    /// [`refine_all`](Self::refine_all) that stops with [`Cancelled`] once `cancel` is set
-    /// (checked once per row).
-    pub fn refine_all_cancellable(&self, coarse: &Array2<Narrowed>, cancel: &AtomicBool) -> Result<Array2<usize>, Cancelled> {
-        let (rows, cols) = coarse.dim();
-        let maxes = max_map(coarse.view(), N / 2);
-        let (e2, kern) = (self.doubled_sector_phasors(), self.idw_kernel());
-        let (h, s): (Vec<f64>, Vec<u8>) = coarse.iter().map(|n| (n.magnitude, n.sector as u8)).unzip();
-        let mut out = Vec::with_capacity(rows * cols);
-        for r in 0..rows {
+/// [`refine_at`] for every centre of the coarse map, sequential. Output $[r, c]$ is $q^\*$ of
+/// coarse element $[r, c]$.
+pub fn refine_all<W: WindowSet>(w: &W, coarse: &Array2<Narrowed>) -> Array2<usize> {
+    refine_all_cancellable(w, coarse, &AtomicBool::new(false)).unwrap()
+}
+
+/// [`refine_all`] that stops with [`Cancelled`] once `cancel` is set (checked once per row).
+pub fn refine_all_cancellable<W: WindowSet>(w: &W, coarse: &Array2<Narrowed>, cancel: &AtomicBool) -> Result<Array2<usize>, Cancelled> {
+    let (rows, cols) = coarse.dim();
+    let mode = w.idw_angle();
+    let maxes = max_map(coarse.view(), W::SIDE / 2);
+    let (ph, kern) = (w.sector_phasors(mode), idw_kernel(w));
+    let (h, s): (Vec<f64>, Vec<u8>) = coarse.iter().map(|n| (n.magnitude, n.sector as u8)).unzip();
+    let mut out = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled);
+        }
+        for c in 0..cols {
+            out.push(refine_soa::<W>(mode, &h, &s, cols, rows, &kern, maxes[(r, c)], &ph, r, c, coarse[(r, c)].window));
+        }
+    }
+    Ok(Array2::from_shape_vec((rows, cols), out).unwrap())
+}
+
+/// Parallel [`refine_all`] (rayon, one row per task), bit-identical: every centre runs the same
+/// kernel with the same summation order.
+pub fn refine_par<W: WindowSet>(w: &W, coarse: &Array2<Narrowed>) -> Array2<usize> {
+    refine_par_cancellable(w, coarse, &AtomicBool::new(false)).unwrap()
+}
+
+/// [`refine_par`] that stops with [`Cancelled`] once `cancel` is set (checked before every row;
+/// rows already running finish).
+pub fn refine_par_cancellable<W: WindowSet>(w: &W, coarse: &Array2<Narrowed>, cancel: &AtomicBool) -> Result<Array2<usize>, Cancelled> {
+    let (rows, cols) = coarse.dim();
+    let mode = w.idw_angle();
+    let maxes = max_map_par(coarse.view(), W::SIDE / 2);
+    let (ph, kern) = (w.sector_phasors(mode), idw_kernel(w));
+    let (h, s): (Vec<f64>, Vec<u8>) = coarse.iter().map(|n| (n.magnitude, n.sector as u8)).unzip();
+    let mut out = vec![0usize; rows * cols];
+    if cols > 0 {
+        out.par_chunks_mut(cols).enumerate().try_for_each(|(r, dst)| {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled);
             }
-            for c in 0..cols {
-                out.push(self.refine_soa(&h, &s, cols, rows, &kern, maxes[(r, c)], &e2, r, c, coarse[(r, c)].window));
+            for (c, d) in dst.iter_mut().enumerate() {
+                *d = refine_soa::<W>(mode, &h, &s, cols, rows, &kern, maxes[(r, c)], &ph, r, c, coarse[(r, c)].window);
             }
-        }
-        Ok(Array2::from_shape_vec((rows, cols), out).unwrap())
+            Ok(())
+        })?;
+    }
+    Ok(Array2::from_shape_vec((rows, cols), out).unwrap())
+}
+
+/// vieira's methods (kept API), all with the doubled angle.
+impl<const N: usize, const PP: usize> MaskList<N, PP> {
+    /// $e^{j2\gamma\_s}$ for the 4 sector-centre windows ($\gamma\_s = \theta\_{q\_0(s)}$).
+    pub fn doubled_sector_phasors(&self) -> [Complex64; PRE_WINDOWS] {
+        WindowSet::sector_phasors(self, IdwAngle::Doubled)
     }
 
-    /// Parallel [`refine_all`](Self::refine_all) (rayon, one row per task), bit-identical: every
-    /// centre runs the same kernel with the same summation order.
+    /// [`idw_direction`](super::refine::idw_direction) with the doubled sector phasors `e2`.
+    #[inline]
+    pub fn idw_direction(&self, coarse: ArrayView2<Narrowed>, max_c: f64, e2: &[Complex64; PRE_WINDOWS], r: usize, c: usize) -> Option<f64> {
+        idw_direction(self, coarse, max_c, e2, r, c)
+    }
+
+    /// [`refine_at`](super::refine::refine_at) with the doubled sector phasors `e2`.
+    #[inline]
+    pub fn refine_at(&self, coarse: ArrayView2<Narrowed>, max_c: f64, e2: &[Complex64; PRE_WINDOWS], r: usize, c: usize) -> usize {
+        refine_at(self, coarse, max_c, e2, r, c)
+    }
+
+    /// [`refine_all`](super::refine::refine_all).
+    pub fn refine_all(&self, coarse: &Array2<Narrowed>) -> Array2<usize> {
+        refine_all(self, coarse)
+    }
+
+    /// [`refine_all_cancellable`](super::refine::refine_all_cancellable).
+    pub fn refine_all_cancellable(&self, coarse: &Array2<Narrowed>, cancel: &AtomicBool) -> Result<Array2<usize>, Cancelled> {
+        refine_all_cancellable(self, coarse, cancel)
+    }
+
+    /// [`refine_par`](super::refine::refine_par).
     pub fn refine_par(&self, coarse: &Array2<Narrowed>) -> Array2<usize> {
-        self.refine_par_cancellable(coarse, &AtomicBool::new(false)).unwrap()
+        refine_par(self, coarse)
     }
 
-    /// [`refine_par`](Self::refine_par) that stops with [`Cancelled`] once `cancel` is set
-    /// (checked before every row; rows already running finish).
+    /// [`refine_par_cancellable`](super::refine::refine_par_cancellable).
     pub fn refine_par_cancellable(&self, coarse: &Array2<Narrowed>, cancel: &AtomicBool) -> Result<Array2<usize>, Cancelled> {
-        let (rows, cols) = coarse.dim();
-        let maxes = max_map_par(coarse.view(), N / 2);
-        let (e2, kern) = (self.doubled_sector_phasors(), self.idw_kernel());
-        let (h, s): (Vec<f64>, Vec<u8>) = coarse.iter().map(|n| (n.magnitude, n.sector as u8)).unzip();
-        let mut out = vec![0usize; rows * cols];
-        if cols > 0 {
-            out.par_chunks_mut(cols).enumerate().try_for_each(|(r, dst)| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Cancelled);
-                }
-                for (c, d) in dst.iter_mut().enumerate() {
-                    *d = self.refine_soa(&h, &s, cols, rows, &kern, maxes[(r, c)], &e2, r, c, coarse[(r, c)].window);
-                }
-                Ok(())
-            })?;
-        }
-        Ok(Array2::from_shape_vec((rows, cols), out).unwrap())
+        refine_par_cancellable(self, coarse, cancel)
     }
 }
 

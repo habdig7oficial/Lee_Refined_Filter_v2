@@ -5,8 +5,9 @@
 //   1. `phasor`: e^{j psi} = z / |z| for every pixel of the band (z = 0 -> 1, as arg 0 = 0);
 //   2. `coarse`: per coarse-map centre, PreMask::narrow_down_with (shared-point atoms ->
 //      4 sectors + Omega, argmax), written to the `coarse` buffer, which stays on the device;
-//   3. `refine_select`: per output centre, MaskList::refine_at (IDW over the coarse map,
-//      doubled angle) then MaskList::select_unchecked (strip of q* vs. Omega).
+//   3. `refine_select`: per output centre, refine::refine_at (IDW over the coarse map, doubled
+//      angle or literal eq. 9) then select::select_unchecked (strip of q* vs. Omega).
+// Any WindowSet: the window lists, q0(s), e^{j k gamma_s} and the IDW mode come from the host.
 // Same point lists and summation order as the CPU, accumulated in f32.
 
 struct Params {
@@ -18,9 +19,13 @@ struct Params {
     n_in: u32,        // rows * cols
     coarse_rows: u32, // coarse-map rows held for this band (output rows + clipped halo)
     off: u32,         // first output row's index inside the coarse buffer
-    centre: vec4<u32>, // sector_center_window(s), s = 0..4
-    e2a: vec4<f32>,   // e^{j 2 gamma_0}, e^{j 2 gamma_1} as (re, im, re, im)
-    e2b: vec4<f32>,   // e^{j 2 gamma_2}, e^{j 2 gamma_3}
+    centre: vec4<u32>, // q0(s) = WindowSet::pre_window(s), s = 0..4
+    e2a: vec4<f32>,   // e^{j k gamma_0}, e^{j k gamma_1} as (re, im, re, im); k = 2 doubled, 1 literal
+    e2b: vec4<f32>,   // e^{j k gamma_2}, e^{j k gamma_3}
+    literal: u32,     // 1: literal eq. 9 (k = 1, closest window, no wrap); 0: doubled angle
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 // Coarse result of one centre (Narrowed).
@@ -139,7 +144,7 @@ fn strip_sum(base: i32, w: i32, start: u32, end: u32) -> vec2<f32> {
     return acc;
 }
 
-// IDW refinement (doubled angle) then the strip-vs-Omega decision, at output row `r`, column `c`.
+// IDW refinement (doubled angle or literal) then the strip-vs-Omega decision, at output row `r`, column `c`.
 @compute @workgroup_size(16, 16)
 fn refine_select(@builtin(global_invocation_id) g: vec3<u32>) {
     let c = g.x;
@@ -179,12 +184,21 @@ fn refine_select(@builtin(global_invocation_id) g: vec3<u32>) {
     let m = arrayLength(&fine_start) - 1u;
     var q = cn.window; // no vote: keep q0
     if (dot(ev, ev) != 0.0) {
-        var gam = 0.5 * atan2(ev.y, ev.x);
+        var gam = atan2(ev.y, ev.x);
+        if (P.literal == 0u) {
+            gam = 0.5 * gam;
+        }
         if (gam < 0.0) {
             gam = gam + PI;
         }
-        // round half away from zero (Rust f64::round) for a non-negative value
-        q = u32(floor(gam * f32(m) / PI + 0.5)) % m;
+        // round half away from zero (Rust f64::round) for a non-negative value; doubled wraps
+        // mod m, literal takes the closest window on [0, pi) (refine::window_of)
+        let t = u32(floor(gam * f32(m) / PI + 0.5));
+        if (P.literal == 0u) {
+            q = t % m;
+        } else {
+            q = min(t, m - 1u);
+        }
     }
 
     // Strip of q* vs. Omega (MaskList::select_unchecked); centre input row = rc + e.

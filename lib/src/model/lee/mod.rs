@@ -1,10 +1,16 @@
-//! Lee et al. (2020) steps that are not window geometry.
+//! Lee et al. (2020) as published.
 //!
+//! * [`windows`]: [`LeeWindows`] / [`LEE2020`], the paper's windows (Figs. 1–3) as a
+//!   [`WindowSet`](crate::model::windows::WindowSet), so every stage and backend runs them;
+//! * [`masks`]: the point lists, generated from the figures by `scripts/lee2020_masks.py`;
 //! * [`revise`]: the revised centre estimate (Sec. II-B), $K \times K$ with pluggable sorting.
 //!
 //! The remaining items of this module are earlier experiments, kept for `app`.
 
+pub mod masks;
 pub mod revise;
+pub mod windows;
+pub use windows::{LeeWindows, LEE2020};
 
 pub const DIM : usize = 11;
 

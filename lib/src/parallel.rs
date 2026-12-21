@@ -34,7 +34,11 @@ use burn::tensor::{module::{conv2d, max_pool2d}, ops::{ConvOptions, MaxPoolOptio
 use ndarray::{Array2, ArrayBase, Data, Ix2};
 use num_complex::{Complex, Complex64};
 
-use crate::model::vieira::{MaskList, Narrowed, PreMask, Selected, IDW_THRESHOLD, PRE_WINDOWS, geometry::OMNI_LEN, mask_list::iter_omni};
+use crate::model::coarse::Narrowed;
+use crate::model::refine::IDW_THRESHOLD;
+use crate::model::select::Selected;
+use crate::model::vieira::PRE_WINDOWS;
+use crate::model::windows::{IdwAngle, WindowSet};
 use num_traits::float::Float;
 
 pub use burn::tensor::Device;
@@ -125,7 +129,9 @@ const CHANNEL_ALIGN: usize = 4;
 /// wgpu's `conv2d` takes a much slower path otherwise (2048², $N = 11$: 25 channels 464 ms vs.
 /// 28 channels 194 ms; 5 vs. 8: 85 ms vs. 54 ms). The padding channels give $h^2 = 0$ and are
 /// never read.
-fn kernels<const N: usize>(windows: usize, mut iter: impl FnMut(usize, &mut dyn FnMut(i32, i32)) -> usize) -> Vec<f32> {
+fn kernels(n: usize, windows: usize, mut iter: impl FnMut(usize, &mut dyn FnMut(i32, i32)) -> usize) -> Vec<f32> {
+    #[allow(non_snake_case)]
+    let N = n;
     let e = (N / 2) as i32;
     let mut k = vec![0f32; windows.next_multiple_of(CHANNEL_ALIGN) * N * N];
     for w in 0..windows {
@@ -144,7 +150,9 @@ fn kernels<const N: usize>(windows: usize, mut iter: impl FnMut(usize, &mut dyn 
 ///
 /// $$h\_w^2(j, i) = \Big\vert \frac{1}{\vert K\_w \vert} \sum K\_w\\, e^{j\psi} \Big\vert^2, \qquad
 ///   [2, 1, R, C] \star [W, 1, N, N] \to [2, W, R', C'] \to [W, R', C'].$$
-fn homogeneity2<const N: usize>(x: Tensor<4>, k: Vec<f32>, device: &Device) -> Tensor<3> {
+fn homogeneity2(n: usize, x: Tensor<4>, k: Vec<f32>, device: &Device) -> Tensor<3> {
+    #[allow(non_snake_case)]
+    let N = n;
     let [_, _, rows, cols] = x.dims();
     let windows = k.len() / (N * N);
     let (out_r, out_c) = (rows - 2 * (N / 2), cols - 2 * (N / 2));
@@ -198,7 +206,14 @@ fn read_sector(t: Tensor<3, Int>) -> Vec<i64> {
     t.into_data().convert::<i64>().try_into_vec::<i64>().expect("sector readback")
 }
 
-/// [`PreMask::narrow_down_all`] on `device` (GPU with feature `gpu`), computed in $f\_{32}$.
+/// Normalised kernels of the coarse step: the 4 preprocessing windows, then $\Omega$.
+fn coarse_kernels<W: WindowSet>(w: &W) -> Vec<f32> {
+    kernels(W::SIDE, PRE_WINDOWS + 1, |k, f| {
+        if k < PRE_WINDOWS { w.pre_iter(k, f); w.pre_len(k) } else { w.iter_win(w.omni(), f); w.len(w.omni()) }
+    })
+}
+
+/// [`coarse::narrow_down_all`](crate::model::coarse::narrow_down_all) on `device` (GPU with feature `gpu`), computed in $f\_{32}$.
 ///
 /// At an interior centre every sample is inside the image, so each premask mean is a 2-D
 /// cross-correlation with the 0/1 kernel $K\_s$ of sector $s$:
@@ -212,8 +227,8 @@ fn read_sector(t: Tensor<3, Int>) -> Vec<i64> {
 ///
 /// Results agree with the $f\_{64}$ CPU versions up to $f\_{32}$ rounding: magnitudes to
 /// $\approx 10^{-6}$, and the sector may differ only where two sectors are (numerically) tied.
-pub fn narrow_down_burn<const N: usize, const PP: usize, S>(
-    pre: &PreMask<N, PP>,
+pub fn narrow_down_burn<W: WindowSet, S>(
+    pre: &W,
     z: &ArrayBase<S, Ix2>,
     device: &Device,
 ) -> Array2<Narrowed>
@@ -221,15 +236,13 @@ where
     S: Data<Elem = Complex64>,
 {
     let (rows, cols) = z.dim();
-    let (out_r, out_c) = PreMask::<N, PP>::interior(rows, cols);
+    let (out_r, out_c) = W::interior(rows, cols);
     if out_r * out_c == 0 {
         return Array2::default((out_r, out_c));
     }
     // channels: sectors $0..4$, then $\Omega$.
-    let k = kernels::<N>(PRE_WINDOWS + 1, |w, f| {
-        if w < PRE_WINDOWS { pre.iter_win(w, f); pre.len(w) } else { iter_omni(&mut |x, y| f(x, y)); OMNI_LEN }
-    });
-    let h2 = homogeneity2::<N>(upload_phasor(z, device), k, device);
+    let k = coarse_kernels(pre);
+    let h2 = homogeneity2(W::SIDE, upload_phasor(z, device), k, device);
 
     let pre_h2 = h2.clone().narrow(0, 0, PRE_WINDOWS);
     let sector = read_sector(pre_h2.clone().argmax(0));
@@ -241,7 +254,7 @@ where
             let s = sector[p] as usize;
             Narrowed {
                 sector: s,
-                window: pre.sector_center_window(s),
+                window: pre.pre_window(s),
                 magnitude: (best[p] as f64).sqrt(),
                 omni_h2: omni[p] as f64,
             }
@@ -257,7 +270,8 @@ where
 /// 2. **Coarse:** one `conv2d` with the 4 sector kernels and $\Omega$ (padded to 8 channels, see
 ///    [`kernels`]), then $h\_s^2 = \Re^2 + \Im^2$, $\hat s = \arg\max\_s h\_s^2$,
 ///    $h = \sqrt{\max\_s h\_s^2}$ and $h\_\Omega^2$, all kept as tensors.
-/// 3. **IDW** ([`refine`](crate::model::vieira::refine), doubled angle), on whole-map tensors:
+/// 3. **IDW** ([`refine`](crate::model::refine), doubled angle or literal eq. 9 as
+///    [`WindowSet::idw_angle`] says), on whole-map tensors:
 ///    * $\mathrm{Max}\_c$ by `max_pool2d` ($N \times N$, stride 1, padding $e$);
 ///    * the $h$ and $\hat s$ maps are zero-padded by $e$, and the 4 maps $h\_k [\hat s\_k = s]$ are
 ///      made once. For each of the $N^2 - 1$ offsets (the centre has $c\_{cc} = 0$) a shifted
@@ -268,44 +282,48 @@ where
 ///    * (an earlier version gathered the neighbourhoods with `unfold4d`, which Burn implements as
 ///      a dense convolution with $N^2$ one-hot output channels: 3.74 s instead of the shifted
 ///      slices' time at 2048², see `optimizations.md`);
-///    * $E = \sum\_s W\_s e^{j2\gamma\_s}$, $\hat\gamma = \frac12 \operatorname{atan2}$, $q^\* =
-///      \lfloor \hat\gamma m / \pi + \frac12 \rfloor \bmod m$, or $q\_0$ where $E = 0$.
+///    * $E = \sum\_s W\_s e^{jk\gamma\_s}$, $\hat\gamma = \frac1k \operatorname{atan2}$, $q^\* =
+///      \lfloor \hat\gamma m / \pi + \frac12 \rfloor \bmod m$ (doubled, $k = 2$) or clamped to
+///      $m - 1$ (literal, $k = 1$), or $q\_0$ where $E = 0$; $q\_0$ comes from a 4-entry table of
+///      [`WindowSet::pre_window`].
 /// 4. **Selection:** one `conv2d` with the $m$ strips (padded to a multiple of 4), $h\_{q^\*}^2$ by
 ///    `gather`, then $\Omega$ where $h\_\Omega^2 > h\_{q^\*}^2$.
 /// 5. **Readback:** the 7 output planes in one tensor.
 ///
 /// Values agree with the $f\_{64}$ CPU path to $\approx 10^{-6}$; a decision (sector, $q^\*$,
 /// $\Omega$) can differ only at a numerical near-tie. Burn's `atan2` is approximate in $f\_{32}$.
-pub fn sar_filter_burn_core<T: Float + Send + Sync, const N: usize, const PP: usize>(
-    mask: &MaskList<N, PP>,
+pub fn sar_filter_burn_core<T: Float + Send + Sync, W: WindowSet>(
+    mask: &W,
     arr: &[Complex<T>],
     rows: usize,
     cols: usize,
     device: &Device,
 ) -> Array2<Selected> {
     assert_eq!(arr.len(), rows * cols, "Array dimensions do not match input lenght");
-    let (out_r, out_c) = PreMask::<N, PP>::interior(rows, cols);
+    let (out_r, out_c) = W::interior(rows, cols);
     if out_r * out_c == 0 {
         return Array2::default((out_r, out_c));
     }
-    let (pre, m, e, np) = (&mask.pre, mask.num_windows(), N / 2, out_r * out_c);
-    let (wps, c0) = (pre.windows_per_sector(), pre.sector_center_window(0));
-    assert!(3 * wps + c0 < m, "sector centre window must not wrap (N >= 5)");
-    let e2 = mask.doubled_sector_phasors();
+    #[allow(non_snake_case)]
+    let N = W::SIDE;
+    let (m, e, np) = (mask.num_windows(), N / 2, out_r * out_c);
+    let mode = mask.idw_angle();
+    let e2 = mask.sector_phasors(mode);
 
     // 1. phasor, once
     let x = phasor_on_device(arr, rows, cols, device);
 
     // 2. coarse: channels 0..4 sectors, 4 = Omega
-    let k = kernels::<N>(PRE_WINDOWS + 1, |w, f| {
-        if w < PRE_WINDOWS { pre.iter_win(w, f); pre.len(w) } else { iter_omni(&mut |a, b| f(a, b)); OMNI_LEN }
-    });
-    let h2 = homogeneity2::<N>(x.clone(), k, device);
+    let h2 = homogeneity2(N, x.clone(), coarse_kernels(mask), device);
     let pre_h2 = h2.clone().narrow(0, 0, PRE_WINDOWS);
     let sector = pre_h2.clone().argmax(0).reshape([out_r, out_c]); // Int
     let mag = pre_h2.max_dim(0).sqrt().reshape([out_r, out_c]);
     let omni_h2 = h2.narrow(0, PRE_WINDOWS, 1).reshape([out_r, out_c]);
-    let q0 = sector.clone().mul_scalar(wps as i64).add_scalar(c0 as i64);
+    // $q_0 = $ `pre_window(sector)`, a 4-entry table
+    let mut q0 = sector.zeros_like();
+    for s in 0..PRE_WINDOWS {
+        q0 = q0.mask_fill(sector.clone().equal_elem(s as i64), mask.pre_window(s) as i64);
+    }
 
     // 3. IDW over shifted slices of the zero-padded maps (valid-neighbours rule, see below)
     let hp = mag.clone().pad([(e, e), (e, e)], PadMode::Constant(0.0));
@@ -342,14 +360,19 @@ pub fn sar_filter_burn_core<T: Float + Send + Sync, const N: usize, const PP: us
         im = im + w.mul_scalar(p.im as f32);
     }
     let none = re.clone().equal_elem(0.0).bool_and(im.clone().equal_elem(0.0));
-    let g = im.atan2(re).mul_scalar(0.5);
+    let g = im.atan2(re).mul_scalar((1.0 / mode.factor()) as f32);
     let g = g.clone().mask_where(g.clone().lower_elem(0.0), g.add_scalar(core::f64::consts::PI as f32));
-    let q = g.mul_scalar(m as f32 / core::f64::consts::PI as f32).add_scalar(0.5).floor().int().remainder_scalar(m as i64);
+    let t = g.mul_scalar(m as f32 / core::f64::consts::PI as f32).add_scalar(0.5).floor().int();
+    // `refine::window_of`: doubled wraps mod m, literal takes the closest window without wrap
+    let q = match mode {
+        IdwAngle::Doubled => t.remainder_scalar(m as i64),
+        IdwAngle::Literal => t.clamp_max(m as i64 - 1),
+    };
     let q = q.mask_where(none, q0.clone()); // [R', C'] Int; no vote keeps $q_0$
 
     // 4. selection on the same phasor batch
-    let k = kernels::<N>(m, |w, f| { mask.iter_win(w, f); mask.len(w) });
-    let hq2 = homogeneity2::<N>(x, k, device).gather(0, q.clone().reshape([1, out_r, out_c])).reshape([out_r, out_c]);
+    let k = kernels(N, m, |w, f| { mask.iter_win(w, f); mask.len(w) });
+    let hq2 = homogeneity2(N, x, k, device).gather(0, q.clone().reshape([1, out_r, out_c])).reshape([out_r, out_c]);
     let use_omni = omni_h2.clone().greater(hq2.clone());
     let sel = q.clone().mask_fill(use_omni.clone(), m as i64);
     let sel_mag = hq2.mask_where(use_omni, omni_h2.clone()).sqrt();
@@ -497,15 +520,15 @@ mod tests {
     /// rounding, sectors equal except on numerical ties.
     fn check_narrow_down(device: &Device) {
         use crate::model::vieira::WINDOW11X11;
-        let pre = &WINDOW11X11.pre;
+        let w = &*WINDOW11X11;
         for (rows, cols) in [(11, 11), (40, 57), (5, 30)] {
             let mut seed = 3;
             let z = Array2::from_shape_fn((rows, cols), |(y, x)| {
                 let (x, y) = (x as f64, y as f64);
                 Complex64::from_polar(1.0, 0.8 * x - 0.3 * y + 0.4 * lcg(&mut seed))
             });
-            let seq = pre.narrow_down_all(&z);
-            let gpu = narrow_down_burn(pre, &z, device);
+            let seq = w.pre.narrow_down_all(&z);
+            let gpu = narrow_down_burn(w, &z, device);
             assert_eq!(seq.dim(), gpu.dim());
             let mut differ = 0;
             for ((idx, a), b) in seq.indexed_iter().zip(gpu.iter()) {
@@ -530,6 +553,13 @@ mod tests {
             crate::testutil::assert_matches_cpu(&*WINDOW11X11, &z, rows, cols, &got, 1e-5);
             let got = sar_filter_burn_core(&*WINDOW9X9, &z, rows, cols, device);
             crate::testutil::assert_matches_cpu(&*WINDOW9X9, &z, rows, cols, &got, 1e-5);
+            // the paper's windows, literal IDW and doubled
+            use crate::model::{lee::LEE2020, windows::{IdwAngle, WithIdw}};
+            let got = sar_filter_burn_core(&LEE2020, &z, rows, cols, device);
+            crate::testutil::assert_matches_cpu(&LEE2020, &z, rows, cols, &got, 1e-5);
+            let dbl = WithIdw::new(&LEE2020, IdwAngle::Doubled);
+            let got = sar_filter_burn_core(&dbl, &z, rows, cols, device);
+            crate::testutil::assert_matches_cpu(&dbl, &z, rows, cols, &got, 1e-5);
         }
     }
 

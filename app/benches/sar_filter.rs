@@ -1,5 +1,6 @@
 //! End-to-end [`lib::sar_filter`] (premask direction + IDW refinement + directional / $\Omega$
-//! selection) on every backend, plus the IDW refinement alone (`cargo bench -p app`):
+//! selection) on every backend, for vieira's windows and the paper's (`LEE2020`), plus the IDW
+//! refinement alone (`cargo bench -p app`):
 //!
 //! * `single_thread`: [`lib::sar_filter`], one core, $f_{64}$;
 //! * `cpu`: [`lib::sar_filter_par`], rayon tiles of [`lib::DEFAULT_BLOCK`], $f_{64}$;
@@ -15,7 +16,9 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use lib::gpu::{Gpu, sar_filter_gpu};
-use lib::model::vieira::{PreMask, WINDOW11X11};
+use lib::model::lee::LEE2020;
+use lib::model::vieira::WINDOW11X11;
+use lib::model::windows::WindowSet;
 use lib::parallel::Device;
 use num_complex::Complex;
 use std::hint::black_box;
@@ -37,15 +40,21 @@ fn image(size: usize) -> Vec<Complex<f32>> {
 }
 
 fn bench(c: &mut Criterion) {
-    let w = &*WINDOW11X11;
+    bench_model(c, "sar_filter 11x11", &*WINDOW11X11);
+    bench_model(c, "sar_filter lee2020", &LEE2020);
+}
+
+/// The 4 backends on one window set (vieira's `WINDOW11X11`, or the paper's `LEE2020`, each with
+/// its default IDW).
+fn bench_model<W: WindowSet>(c: &mut Criterion, name: &str, w: &W) {
     let burn = Device::wgpu(Default::default());
     let gpu = Gpu::new().expect("no GPU adapter");
-    let mut g = c.benchmark_group("sar_filter 11x11");
+    let mut g = c.benchmark_group(name);
     g.sample_size(10);
 
     for size in [256usize, 1024, 2048] {
         let z = image(size);
-        let (r, cl) = PreMask::<11, { lib::model::vieira::PRE_POINTS_11X11 }>::interior(size, size);
+        let (r, cl) = W::interior(size, size);
         g.throughput(Throughput::Elements((r * cl) as u64));
 
         g.bench_with_input(BenchmarkId::new("single_thread", size), &z, |b, z| {

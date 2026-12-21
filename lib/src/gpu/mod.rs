@@ -12,12 +12,16 @@
 //! $$U + \vert S\_1(\theta\_{q\_0}) \vert = 121 + 33 = 154 \text{ reads per pixel} \quad (N = 11,\ w = 3),$$
 //!
 //! where $U$ is the union of the 4 sectors and $\Omega$, read once thanks to the shared-point
-//! atoms of [`PreMask::narrow_down_with`] (instead of $4 \vert K\_s \vert + \vert \Omega \vert = 269$).
+//! atoms of the coarse step ([`coarse`](crate::model::coarse)) (instead of $4 \vert K\_s \vert + \vert \Omega \vert = 269$).
 //!
 //! This kernel does the same as the CPU on the GPU: it walks the **same point lists** (the
-//! $D\_4$ walks of [`PreMask::iter_win`] and [`MaskList::iter_win`], expanded once on the host)
-//! in the **same order**, and only for the one strip $q\_0$ that is actually needed instead of
-//! all $m$.
+//! atoms and [`WindowSet::iter_win`] lists of the window set, expanded once on the host) in the
+//! **same order**, and only for the one strip $q^\*$ that is actually needed instead of all $m$.
+//!
+//! **Any window set:** the lists, $q\_0(s)$ ([`WindowSet::pre_window`]), $e^{jk\gamma\_s}$ and the
+//! IDW mode ([`WindowSet::idw_angle`], a uniform flag: $k = 2$ and $\bmod m$, or $k = 1$ and the
+//! closest window without wrap) come from the host, so vieira's windows and the paper's
+//! ([`LEE2020`](crate::model::lee::LEE2020)) run on the same shader.
 //!
 //! # Passes
 //!
@@ -34,12 +38,13 @@
 //!    `atan2` / `cos` / `sin`. Scaling by $a$ keeps $\vert z/a \vert^2 \in [1, 2]$, so no finite $z$
 //!    overflows or underflows in $f\_{32}$. $z = 0$ maps to $1$ because $\arg 0 = 0$ on the CPU.
 //! 2. **`select`**, one invocation per interior centre $c = (i, j)$, exactly
-//!    [`PreMask::narrow_down_with`] followed by [`MaskList::select_unchecked`]:
+//!    the coarse kernel ([`coarse::narrow_down_with`](crate::model::coarse::narrow_down_with)) followed by
+//!    [`select::select_unchecked`](crate::model::select::select_unchecked):
 //!    * every atom $A\_m$ (the points in exactly the windows of mask $m$) is summed once and added
 //!      to the sums of its windows, giving $\Sigma\_s$ for the 4 sectors and $\Sigma\_\Omega$;
 //!    * $h\_s^2 = \vert \Sigma\_s / \vert K\_s \vert \vert^2$, $\hat s = \arg\max\_s h\_s^2$ with the lowest
 //!      $s$ winning ties (strict $>$ from $-1$), and $h\_\Omega^2 = \vert \Sigma\_\Omega / 25 \vert^2$;
-//!    * $q\_0 = $ [`PreMask::sector_center_window`]$(\hat s)$ and $h\_{q\_0}^2$ over $S\_1(\theta\_{q\_0})$;
+//!    * $q\_0 = $ [`WindowSet::pre_window`]$(\hat s)$ and $h\_{q\_0}^2$ over $S\_1(\theta\_{q\_0})$;
 //!    * $\hat q = q\_\Omega$ if $h\_\Omega^2 > h\_{q\_0}^2$, else $q\_0$.
 //!
 //! The 6 output fields of a centre (24 bytes) are read back and widened to [`Selected`].
@@ -68,7 +73,7 @@
 //!
 //! * **Shared-point atoms had no measurable effect here.** Switching this kernel from
 //!   $4 \vert K\_s \vert + \vert \Omega \vert = 269$ reads to the $U = 121$ atom reads (see
-//!   [`PreMask::narrow_down_with`]) left the end-to-end time unchanged: 55.9 ms before and after
+//!   the coarse step) left the end-to-end time unchanged: 55.9 ms before and after
 //!   (2048², $N = 11$, Criterion, within noise), while the same change made the CPU paths
 //!   about 30 % faster. The run is bound by host $\leftrightarrow$ device transfers
 //!   (32 MB of $z$ up, $24$ B $\times$ 4.15 M centres $\approx$ 100 MB of results down), not by
@@ -92,7 +97,10 @@ use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
 use crate::Cancelled;
-use crate::model::vieira::{MaskList, Narrowed, PreMask, Selected, ATOM_MASKS};
+use crate::model::coarse::Narrowed;
+use crate::model::select::Selected;
+use crate::model::vieira::ATOM_MASKS;
+use crate::model::windows::{IdwAngle, WindowSet};
 
 /// WGSL source of both passes.
 const SHADER: &str = include_str!("select.wgsl");
@@ -220,16 +228,18 @@ struct Lists {
     atom_start: Vec<u32>, // ATOM_MASKS + 1 starts (in pairs)
     fine: Vec<i32>,       // all m strips, pairs
     fine_start: Vec<u32>, // m + 1 prefix offsets (in pairs)
-    centre: [u32; 4],
+    centre: [u32; 4],     // q0(s)
     idw: Vec<f32>,        // T_idw[r^2], T_idw[0] = 0
-    e2: [f32; 8],         // e^{j 2 gamma_s}, s = 0..4, as (re, im) pairs
+    e2: [f32; 8],         // e^{j k gamma_s}, s = 0..4, as (re, im) pairs (k = 1 literal, 2 doubled)
+    literal: u32,         // 1: literal eq. 9, 0: doubled angle
 }
 
 impl Lists {
-    fn new<const N: usize, const PP: usize>(mask: &MaskList<N, PP>) -> Self {
+    fn new<W: WindowSet>(mask: &W) -> Self {
         let (mut atoms, mut atom_start) = (Vec::new(), vec![0u32, 0]);
+        let at = mask.atoms();
         for m in 1..ATOM_MASKS {
-            mask.pre.iter_atom(m, |dx, dy| atoms.extend([dx, dy]));
+            at.iter_atom(m, |dx, dy| atoms.extend([dx, dy]));
             atom_start.push((atoms.len() / 2) as u32);
         }
         let (mut fine, mut fine_start) = (Vec::new(), vec![0u32]);
@@ -237,11 +247,12 @@ impl Lists {
             mask.iter_win(q, |dx, dy| fine.extend([dx, dy]));
             fine_start.push((fine.len() / 2) as u32);
         }
-        let centre = std::array::from_fn(|s| mask.pre.sector_center_window(s) as u32);
+        let centre = std::array::from_fn(|s| mask.pre_window(s) as u32);
         let idw = mask.idw_table().iter().map(|&v| v as f32).collect();
-        let p = mask.doubled_sector_phasors();
+        let mode = mask.idw_angle();
+        let p = mask.sector_phasors(mode);
         let e2 = std::array::from_fn(|k| if k % 2 == 0 { p[k / 2].re as f32 } else { p[k / 2].im as f32 });
-        Self { atoms, atom_start, fine, fine_start, centre, idw, e2 }
+        Self { atoms, atom_start, fine, fine_start, centre, idw, e2, literal: (mode == IdwAngle::Literal) as u32 }
     }
 }
 
@@ -265,8 +276,8 @@ fn as_f32_pairs<T: Float + Send + Sync + 'static>(arr: &[Complex<T>]) -> std::bo
 
 /// [`sar_filter`](crate::sar_filter) on the GPU with the native kernel: same input, output
 /// layout and algorithm, computed in $f\_{32}$ (see the [module docs](self)).
-pub fn sar_filter_gpu<T, const N: usize, const PP: usize>(
-    window: &MaskList<N, PP>,
+pub fn sar_filter_gpu<T, W: WindowSet>(
+    window: &W,
     arr: &[Complex<T>],
     rows: usize,
     cols: usize,
@@ -280,8 +291,8 @@ where
 
 /// [`sar_filter_gpu`] that stops with [`Cancelled`] once `cancel` is set (checked between bands;
 /// a running band finishes).
-pub fn sar_filter_gpu_cancellable<T, const N: usize, const PP: usize>(
-    window: &MaskList<N, PP>,
+pub fn sar_filter_gpu_cancellable<T, W: WindowSet>(
+    window: &W,
     arr: &[Complex<T>],
     rows: usize,
     cols: usize,
@@ -291,13 +302,13 @@ pub fn sar_filter_gpu_cancellable<T, const N: usize, const PP: usize>(
 where
     T: Float + Send + Sync + 'static,
 {
-    let band = gpu.band_rows(cols, PreMask::<N, PP>::interior(rows, cols).1, N / 2);
+    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2);
     run(window, arr, rows, cols, gpu, band, cancel)
 }
 
 /// The kernel with an explicit band height (`band` output rows per dispatch).
-fn run<T, const N: usize, const PP: usize>(
-    window: &MaskList<N, PP>,
+fn run<T, W: WindowSet>(
+    window: &W,
     arr: &[Complex<T>],
     rows: usize,
     cols: usize,
@@ -309,8 +320,8 @@ where
     T: Float + Send + Sync + 'static,
 {
     assert_eq!(arr.len(), rows * cols, "Array dimensions do not match input lenght");
-    let e = N / 2;
-    let (out_r, out_c) = PreMask::<N, PP>::interior(rows, cols);
+    let e = W::SIDE / 2;
+    let (out_r, out_c) = W::interior(rows, cols);
     if out_r * out_c == 0 {
         return Ok(Array2::default((out_r, out_c)));
     }
@@ -350,6 +361,8 @@ where
         .flat_map(|x| x.to_ne_bytes())
         .collect();
         params.extend(lists.e2.iter().flat_map(|x| x.to_ne_bytes()));
+        // literal flag + padding: a uniform struct is a multiple of 16 bytes
+        params.extend([lists.literal, 0, 0, 0].iter().flat_map(|x| x.to_ne_bytes()));
         let params = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("params"),
             contents: &params,
@@ -531,7 +544,8 @@ mod tests {
     }
 
     /// Matches the $f\_{64}$ CPU backend (and hence `cpu` / `single`, which are bit-identical)
-    /// on noisy fringes, 11×11 and 9×9, $f\_{32}$ and $f\_{64}$ input: values within rounding,
+    /// on noisy fringes, vieira 11×11 and 9×9 and the paper's windows (both IDW modes), $f\_{32}$
+    /// and $f\_{64}$ input: values within rounding,
     /// and every differing decision (sector, IDW $q^\*$, $\Omega$) justified by a near-tie on the
     /// CPU, at most 2 % of the centres (`testutil::assert_matches_cpu`).
     #[test]
@@ -541,6 +555,13 @@ mod tests {
             let z = crate::testutil::noisy_fringes(rows, cols, seed);
             crate::testutil::assert_matches_cpu(&*WINDOW11X11, &z, rows, cols, &sar_filter_gpu(&*WINDOW11X11, &z, rows, cols, g), TOL);
             crate::testutil::assert_matches_cpu(&*WINDOW9X9, &z, rows, cols, &sar_filter_gpu(&*WINDOW9X9, &z, rows, cols, g), TOL);
+            // the paper's windows: literal IDW (default) and doubled; vieira with literal
+            use crate::model::{lee::LEE2020, windows::{IdwAngle, WithIdw}};
+            crate::testutil::assert_matches_cpu(&LEE2020, &z, rows, cols, &sar_filter_gpu(&LEE2020, &z, rows, cols, g), TOL);
+            let dbl = WithIdw::new(&LEE2020, IdwAngle::Doubled);
+            crate::testutil::assert_matches_cpu(&dbl, &z, rows, cols, &sar_filter_gpu(&dbl, &z, rows, cols, g), TOL);
+            let lit = WithIdw::new(&*WINDOW11X11, IdwAngle::Literal);
+            crate::testutil::assert_matches_cpu(&lit, &z, rows, cols, &sar_filter_gpu(&lit, &z, rows, cols, g), TOL);
             // f64 input gives the same GPU result (it is uploaded as f32 either way)
             let z64: Vec<Complex<f64>> = z.iter().map(|v| Complex::new(v.re as f64, v.im as f64)).collect();
             assert_eq!(sar_filter_gpu(&*WINDOW11X11, &z64, rows, cols, g), sar_filter_gpu(&*WINDOW11X11, &z, rows, cols, g));
@@ -585,7 +606,7 @@ mod tests {
         let Some(g) = gpu() else { return };
         let z = image(10, 40, 1, |x, _| x);
         assert_eq!(sar_filter_gpu(&*WINDOW11X11, &z, 10, 40, g).dim(), (0, 30));
-        assert_eq!(sar_filter_gpu::<f32, 11, _>(&*WINDOW11X11, &[], 0, 0, g).dim(), (0, 0));
+        assert_eq!(sar_filter_gpu::<f32, _>(&*WINDOW11X11, &[], 0, 0, g).dim(), (0, 0));
         let z = image(30, 30, 1, |x, _| x);
         assert_eq!(sar_filter_gpu_cancellable(&*WINDOW11X11, &z, 30, 30, g, &AtomicBool::new(true)), Err(Cancelled));
     }

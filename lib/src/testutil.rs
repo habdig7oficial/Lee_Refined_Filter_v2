@@ -5,7 +5,9 @@
 use ndarray::Array2;
 use num_complex::{Complex, Complex64};
 
-use crate::model::vieira::{max_map, MaskList, Selected, IDW_THRESHOLD};
+use crate::model::refine::{idw_direction, max_map, IDW_THRESHOLD};
+use crate::model::select::Selected;
+use crate::model::windows::WindowSet;
 
 /// Deterministic pseudo-random sequence in $[-1, 1)$.
 pub(crate) fn lcg(seed: &mut u64) -> f64 {
@@ -36,21 +38,21 @@ pub(crate) fn noisy_fringes(rows: usize, cols: usize, seed: u64) -> Vec<Complex<
 ///   `tol` (a tie);
 /// * a different **$q^\*$** only where the CPU's IDW is a near-tie: a neighbour's sector already
 ///   differs, a neighbour's $h$ is within `tol` of the threshold $0.3\\,\mathrm{Max}$, or
-///   $\hat\gamma m / \pi$ is within $10^{-3}$ of a rounding boundary;
+///   $\hat\gamma m / \pi$ is within $10^{-3}$ of a rounding boundary (either IDW mode);
 /// * a different **window** ($\Omega$ vs. strip) only where $h\_\Omega^2 \approx h\_{q^\*}^2$;
 /// * otherwise the selected magnitude within `tol`;
 ///
 /// and that at most 2 % of the centres differ at all. Returns the number of differing
 /// (sector, $q^\*$, window) decisions.
-pub(crate) fn assert_matches_cpu<const N: usize, const PP: usize>(
-    m: &MaskList<N, PP>,
+pub(crate) fn assert_matches_cpu<W: WindowSet>(
+    m: &W,
     z: &[Complex<f32>],
     rows: usize,
     cols: usize,
     got: &Array2<Selected>,
     tol: f64,
 ) -> (usize, usize, usize) {
-    let e = N / 2;
+    let e = W::SIDE / 2;
     let cpu = crate::sar_filter(m, z, rows, cols);
     assert_eq!(got.dim(), cpu.dim());
     if cpu.is_empty() {
@@ -60,7 +62,7 @@ pub(crate) fn assert_matches_cpu<const N: usize, const PP: usize>(
     let u = crate::e_pow_phase(&psi).mapv(|v| Complex64::new(v.re as f64, v.im as f64));
     let coarse = cpu.mapv(|s| s.coarse);
     let maxes = max_map(coarse.view(), e);
-    let e2 = m.doubled_sector_phasors();
+    let e2 = m.sector_phasors(m.idw_angle());
     let (out_r, out_c) = cpu.dim();
     let h2 = |it: &dyn Fn(&mut dyn FnMut(i32, i32)), i: usize, j: usize| {
         let (mut s, mut n) = (Complex64::new(0.0, 0.0), 0.0);
@@ -76,8 +78,8 @@ pub(crate) fn assert_matches_cpu<const N: usize, const PP: usize>(
         assert!((a.coarse.magnitude - b.coarse.magnitude).abs() < tol, "({r},{c}) h: {a:?} vs {b:?}");
         assert!((a.coarse.omni_h2 - b.coarse.omni_h2).abs() < tol, "({r},{c}) h_omega: {a:?} vs {b:?}");
         if a.coarse.sector != b.coarse.sector {
-            let pa = h2(&|f| m.pre.iter_win(a.coarse.sector, f), i, j);
-            let pb = h2(&|f| m.pre.iter_win(b.coarse.sector, f), i, j);
+            let pa = h2(&|f| m.pre_iter(a.coarse.sector, f), i, j);
+            let pb = h2(&|f| m.pre_iter(b.coarse.sector, f), i, j);
             assert!(pa - pb < tol, "({r},{c}) sector {} vs {}: h^2 {pa} vs {pb}", a.coarse.sector, b.coarse.sector);
             ds += 1;
             continue;
@@ -92,7 +94,7 @@ pub(crate) fn assert_matches_cpu<const N: usize, const PP: usize>(
                     neighbour_tie |= ca.sector != cb.sector || (ca.magnitude - thr).abs() < tol;
                 }
             }
-            let t = m.idw_direction(coarse.view(), maxes[(r, c)], &e2, r, c).unwrap_or(0.0);
+            let t = idw_direction(m, coarse.view(), maxes[(r, c)], &e2, r, c).unwrap_or(0.0);
             let rounding_tie = ((t - t.floor()) - 0.5).abs() < 1e-3;
             assert!(neighbour_tie || rounding_tie, "({r},{c}) q*: {} vs {} (t = {t})", a.refined, b.refined);
             dq += 1;

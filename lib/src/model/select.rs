@@ -24,15 +24,15 @@
 //!
 //! # Where $h\_\Omega$ comes from
 //!
-//! $\Sigma\_\Omega$ does not depend on $q$, so [`PreMask::narrow_down`] accumulates it while the
+//! $\Sigma\_\Omega$ does not depend on $q$, so the coarse step ([`coarse`](super::coarse)) accumulates it while the
 //! $N \times N$ neighbourhood is already in cache and stores $h\_\Omega^2$ in
 //! [`Narrowed::omni_h2`]. The selection itself only sums the directional strip.
 //!
 //! # Input reuse
 //!
-//! The kernel reads the same $z = e^{j\psi}$ image that [`PreMask::narrow_down`] used, which
+//! The kernel reads the same $z = e^{j\psi}$ image that the coarse step used, which
 //! each backend has already computed (single: `gen_phase` + `e_pow_phase`; cpu: rayon `phasor`;
-//! gpu: see `parallel::select_burn`). Nothing is recomputed.
+//! gpu / burn: on the device). Nothing is recomputed.
 //!
 //! # Directional window
 //!
@@ -45,17 +45,19 @@ use num_complex::Complex64;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{MaskList, Narrowed, PreMask};
+use super::coarse::Narrowed;
+use super::vieira::MaskList;
+use super::windows::WindowSet;
 use crate::Cancelled;
 
 /// Output of the window selection for one centre.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Selected {
-    /// Coarse result ([`PreMask::narrow_down`]): sector, initial window angle and
+    /// Coarse result ([`coarse`](super::coarse)): sector, initial window angle and
     /// $\vert \langle e^{j\psi\_z} \rangle \vert\_{max}$. The IDW weights $d\_{ck}$ (eq. 11) need it.
     pub coarse: Narrowed,
     /// Window used for filtering: a directional $q \in [0, m)$, or
-    /// $q\_\Omega = m$ ([`MaskList::omni`]).
+    /// $q\_\Omega = m$ ([`WindowSet::omni`]).
     pub window: usize,
     /// $h\_{\hat q} = \vert \langle e^{j\psi\_z} \rangle \vert$ over [`window`](Self::window).
     pub magnitude: f64,
@@ -64,112 +66,144 @@ pub struct Selected {
     pub refined: usize,
 }
 
-impl<const N: usize, const PP: usize> MaskList<N, PP> {
-    /// Selection kernel for the centre at column `i`, row `j`, given its coarse result `n` and
-    /// its directional window `q` (the refined $q^\*$).
-    ///
-    /// # Safety
-    ///
-    /// The $N \times N$ window centred at $(i, j)$ must lie inside `z`
-    /// (see [`MaskList::fits`]).
-    #[inline(always)]
-    pub unsafe fn select_unchecked<S>(&self, z: &ArrayBase<S, Ix2>, i: usize, j: usize, n: Narrowed, q: usize) -> Selected
-    where
-        S: Data<Elem = Complex64>,
-    {
-        // SAFETY: forwarded from the caller.
-        let sq: Complex64 = unsafe { self.sum_at_unchecked(q, z, i, j) };
-        // $h_q^2 = \vert \Sigma_q \vert^2 / \vert S_1 \vert^2$; $h_\Omega^2$ was computed by `narrow_down`.
-        let lq = self.len(q) as f64;
-        let hq2 = sq.norm_sqr() / (lq * lq);
-        let (window, h2) = if n.omni_h2 > hq2 { (self.omni(), n.omni_h2) } else { (q, hq2) };
-        Selected { coarse: n, window, magnitude: h2.sqrt(), refined: q }
-    }
+/// Selection kernel for the centre at column `i`, row `j`, given its coarse result `n` and its
+/// directional window `q` (the refined $q^\*$).
+///
+/// # Safety
+///
+/// The $N \times N$ neighbourhood centred at $(i, j)$ must lie inside `z`
+/// ([`WindowSet::fits`]).
+#[inline(always)]
+pub unsafe fn select_unchecked<W: WindowSet, S: Data<Elem = Complex64>>(w: &W, z: &ArrayBase<S, Ix2>, i: usize, j: usize, n: Narrowed, q: usize) -> Selected {
+    // SAFETY: forwarded from the caller.
+    let sq: Complex64 = unsafe { w.sum_at_unchecked(q, z, i, j) };
+    // $h_q^2 = \vert \Sigma_q \vert^2 / \vert S_q \vert^2$; $h_\Omega^2$ was computed by `narrow_down`.
+    let lq = w.len(q) as f64;
+    let hq2 = sq.norm_sqr() / (lq * lq);
+    let (window, h2) = if n.omni_h2 > hq2 { (w.omni(), n.omni_h2) } else { (q, hq2) };
+    Selected { coarse: n, window, magnitude: h2.sqrt(), refined: q }
+}
 
-    /// [`select_unchecked`](Self::select_unchecked) with the window checked to fit `z`.
-    ///
-    /// # Panics
-    ///
-    /// If the window centred at $(i, j)$ leaves `z`, or `q` $\ge m$.
-    pub fn select<S: Data<Elem = Complex64>>(&self, z: &ArrayBase<S, Ix2>, i: usize, j: usize, n: Narrowed, q: usize) -> Selected {
-        assert!(Self::fits(z.dim(), i, j), "window centred at ({i}, {j}) leaves the {:?} image", z.dim());
-        assert!(q < self.num_windows(), "directional window {q} out of range");
-        // SAFETY: both checked above.
-        unsafe { self.select_unchecked(z, i, j, n, q) }
-    }
+/// [`select_unchecked`] with the window checked to fit `z`.
+///
+/// # Panics
+///
+/// If the neighbourhood centred at $(i, j)$ leaves `z`, or `q` $\ge m$.
+pub fn select<W: WindowSet, S: Data<Elem = Complex64>>(w: &W, z: &ArrayBase<S, Ix2>, i: usize, j: usize, n: Narrowed, q: usize) -> Selected {
+    assert!(W::fits(z.dim(), i, j), "window centred at ({i}, {j}) leaves the {:?} image", z.dim());
+    assert!(q < W::NUM_WINDOWS, "directional window {q} out of range");
+    // SAFETY: both checked above.
+    unsafe { select_unchecked(w, z, i, j, n, q) }
+}
 
-    /// Checks shared by the whole-image versions: `coarse` and `refined` must be the interior
-    /// map of `z` ($[r, c] \leftrightarrow (j, i) = (r + e, c + e)$), and the windows directional.
-    fn check_map<S: Data<Elem = Complex64>>(&self, z: &ArrayBase<S, Ix2>, coarse: &Array2<Narrowed>, refined: &Array2<usize>) {
-        let (rows, cols) = z.dim();
-        assert_eq!(coarse.dim(), PreMask::<N, PP>::interior(rows, cols), "coarse map is not the interior of z");
-        assert_eq!(refined.dim(), coarse.dim(), "refined map does not match the coarse map");
-        assert!(refined.iter().all(|&q| q < self.num_windows()), "refined map holds an out-of-range window");
-    }
+/// Checks shared by the whole-image versions: `coarse` and `refined` must be the interior map of
+/// `z` ($[r, c] \leftrightarrow (j, i) = (r + e, c + e)$), and the windows directional.
+fn check_map<W: WindowSet, S: Data<Elem = Complex64>>(z: &ArrayBase<S, Ix2>, coarse: &Array2<Narrowed>, refined: &Array2<usize>) {
+    let (rows, cols) = z.dim();
+    assert_eq!(coarse.dim(), W::interior(rows, cols), "coarse map is not the interior of z");
+    assert_eq!(refined.dim(), coarse.dim(), "refined map does not match the coarse map");
+    assert!(refined.iter().all(|&q| q < W::NUM_WINDOWS), "refined map holds an out-of-range window");
+}
 
-    /// Sequential [`select`](Self::select) over a whole coarse map (shape
-    /// $(R - 2e, C - 2e)$, element $[r, c]$ at centre $(j, i) = (r + e, c + e)$).
-    pub fn select_all<S: Data<Elem = Complex64>>(&self, z: &ArrayBase<S, Ix2>, coarse: &Array2<Narrowed>, refined: &Array2<usize>) -> Array2<Selected> {
-        self.select_all_cancellable(z, coarse, refined, &AtomicBool::new(false)).unwrap()
-    }
+/// Sequential [`select`] over a whole coarse map (shape $(R - 2e, C - 2e)$, element $[r, c]$ at
+/// centre $(j, i) = (r + e, c + e)$).
+pub fn select_all<W: WindowSet, S: Data<Elem = Complex64>>(w: &W, z: &ArrayBase<S, Ix2>, coarse: &Array2<Narrowed>, refined: &Array2<usize>) -> Array2<Selected> {
+    select_all_cancellable(w, z, coarse, refined, &AtomicBool::new(false)).unwrap()
+}
 
-    /// [`select_all`](Self::select_all) that stops with [`Cancelled`] once `cancel` is set
-    /// (checked once per output row).
-    pub fn select_all_cancellable<S: Data<Elem = Complex64>>(
-        &self,
-        z: &ArrayBase<S, Ix2>,
-        coarse: &Array2<Narrowed>,
-        refined: &Array2<usize>,
-        cancel: &AtomicBool,
-    ) -> Result<Array2<Selected>, Cancelled> {
-        self.check_map(z, coarse, refined);
-        let e = N / 2;
-        let mut out = Vec::with_capacity(coarse.len());
-        for (r, row) in coarse.outer_iter().enumerate() {
+/// [`select_all`] that stops with [`Cancelled`] once `cancel` is set (checked once per row).
+pub fn select_all_cancellable<W: WindowSet, S: Data<Elem = Complex64>>(
+    w: &W,
+    z: &ArrayBase<S, Ix2>,
+    coarse: &Array2<Narrowed>,
+    refined: &Array2<usize>,
+    cancel: &AtomicBool,
+) -> Result<Array2<Selected>, Cancelled> {
+    check_map::<W, S>(z, coarse, refined);
+    let e = W::SIDE / 2;
+    let mut out = Vec::with_capacity(coarse.len());
+    for (r, row) in coarse.outer_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled);
+        }
+        for (c, (n, q)) in row.iter().zip(refined.row(r)).enumerate() {
+            // SAFETY: $[r, c]$ is an interior centre of `z` (checked by `check_map`).
+            out.push(unsafe { select_unchecked(w, z, c + e, r + e, *n, *q) });
+        }
+    }
+    Ok(Array2::from_shape_vec(coarse.dim(), out).unwrap())
+}
+
+/// Parallel [`select_all`] (rayon, one task per output row), bit-identical results.
+pub fn select_par<W: WindowSet, S: Data<Elem = Complex64> + Sync>(w: &W, z: &ArrayBase<S, Ix2>, coarse: &Array2<Narrowed>, refined: &Array2<usize>) -> Array2<Selected> {
+    select_par_cancellable(w, z, coarse, refined, &AtomicBool::new(false)).unwrap()
+}
+
+/// [`select_par`] that stops with [`Cancelled`] once `cancel` is set (checked before every row;
+/// rows already running finish).
+pub fn select_par_cancellable<W: WindowSet, S: Data<Elem = Complex64> + Sync>(
+    w: &W,
+    z: &ArrayBase<S, Ix2>,
+    coarse: &Array2<Narrowed>,
+    refined: &Array2<usize>,
+    cancel: &AtomicBool,
+) -> Result<Array2<Selected>, Cancelled> {
+    check_map::<W, S>(z, coarse, refined);
+    let e = W::SIDE / 2;
+    let (out_r, out_c) = coarse.dim();
+    let z: ArrayView2<Complex64> = z.view();
+    let mut out = vec![Selected::default(); out_r * out_c];
+    if out_c > 0 {
+        out.par_chunks_mut(out_c).enumerate().try_for_each(|(r, dst)| {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled);
             }
-            for (c, (n, q)) in row.iter().zip(refined.row(r)).enumerate() {
+            for (c, ((d, n), q)) in dst.iter_mut().zip(coarse.row(r)).zip(refined.row(r)).enumerate() {
                 // SAFETY: $[r, c]$ is an interior centre of `z` (checked by `check_map`).
-                out.push(unsafe { self.select_unchecked(z, c + e, r + e, *n, *q) });
+                *d = unsafe { select_unchecked(w, &z, c + e, r + e, *n, *q) };
             }
-        }
-        Ok(Array2::from_shape_vec(coarse.dim(), out).unwrap())
+            Ok(())
+        })?;
+    }
+    Ok(Array2::from_shape_vec((out_r, out_c), out).unwrap())
+}
+
+/// vieira's methods (kept API).
+impl<const N: usize, const PP: usize> MaskList<N, PP> {
+    /// [`select_unchecked`](super::select::select_unchecked).
+    ///
+    /// # Safety
+    ///
+    /// The $N \times N$ window centred at $(i, j)$ must lie inside `z` ([`MaskList::fits`]).
+    #[inline(always)]
+    pub unsafe fn select_unchecked<S: Data<Elem = Complex64>>(&self, z: &ArrayBase<S, Ix2>, i: usize, j: usize, n: Narrowed, q: usize) -> Selected {
+        // SAFETY: forwarded from the caller.
+        unsafe { select_unchecked(self, z, i, j, n, q) }
     }
 
-    /// Parallel [`select_all`](Self::select_all) (rayon, one task per output row), bit-identical
-    /// results: every centre runs the same kernel.
+    /// [`select`](super::select::select).
+    pub fn select<S: Data<Elem = Complex64>>(&self, z: &ArrayBase<S, Ix2>, i: usize, j: usize, n: Narrowed, q: usize) -> Selected {
+        select(self, z, i, j, n, q)
+    }
+
+    /// [`select_all`](super::select::select_all).
+    pub fn select_all<S: Data<Elem = Complex64>>(&self, z: &ArrayBase<S, Ix2>, coarse: &Array2<Narrowed>, refined: &Array2<usize>) -> Array2<Selected> {
+        select_all(self, z, coarse, refined)
+    }
+
+    /// [`select_all_cancellable`](super::select::select_all_cancellable).
+    pub fn select_all_cancellable<S: Data<Elem = Complex64>>(&self, z: &ArrayBase<S, Ix2>, coarse: &Array2<Narrowed>, refined: &Array2<usize>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
+        select_all_cancellable(self, z, coarse, refined, cancel)
+    }
+
+    /// [`select_par`](super::select::select_par).
     pub fn select_par<S: Data<Elem = Complex64> + Sync>(&self, z: &ArrayBase<S, Ix2>, coarse: &Array2<Narrowed>, refined: &Array2<usize>) -> Array2<Selected> {
-        self.select_par_cancellable(z, coarse, refined, &AtomicBool::new(false)).unwrap()
+        select_par(self, z, coarse, refined)
     }
 
-    /// [`select_par`](Self::select_par) that stops with [`Cancelled`] once `cancel` is set
-    /// (checked before every row; rows already running finish).
-    pub fn select_par_cancellable<S: Data<Elem = Complex64> + Sync>(
-        &self,
-        z: &ArrayBase<S, Ix2>,
-        coarse: &Array2<Narrowed>,
-        refined: &Array2<usize>,
-        cancel: &AtomicBool,
-    ) -> Result<Array2<Selected>, Cancelled> {
-        self.check_map(z, coarse, refined);
-        let e = N / 2;
-        let (out_r, out_c) = coarse.dim();
-        let z: ArrayView2<Complex64> = z.view();
-        let mut out = vec![Selected::default(); out_r * out_c];
-        if out_c > 0 {
-            out.par_chunks_mut(out_c).enumerate().try_for_each(|(r, dst)| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Cancelled);
-                }
-                for (c, ((d, n), q)) in dst.iter_mut().zip(coarse.row(r)).zip(refined.row(r)).enumerate() {
-                    // SAFETY: $[r, c]$ is an interior centre of `z` (checked by `check_map`).
-                    *d = unsafe { self.select_unchecked(&z, c + e, r + e, *n, *q) };
-                }
-                Ok(())
-            })?;
-        }
-        Ok(Array2::from_shape_vec((out_r, out_c), out).unwrap())
+    /// [`select_par_cancellable`](super::select::select_par_cancellable).
+    pub fn select_par_cancellable<S: Data<Elem = Complex64> + Sync>(&self, z: &ArrayBase<S, Ix2>, coarse: &Array2<Narrowed>, refined: &Array2<usize>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
+        select_par_cancellable(self, z, coarse, refined, cancel)
     }
 }
 
