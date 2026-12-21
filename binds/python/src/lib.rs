@@ -893,17 +893,17 @@ mod filter {
     ///   of the phasor sum), `"anchor"` (around $\varphi\_0$, linear mean), `"literal"` (unwrap around
     ///   $\varphi\_0$, range around the revised centre as Lee 2020 prints it) or `"centre"` (everything
     ///   around the revised centre);
-    /// * `device`: `"cpu"` (rayon, default) or `"single"`, same results in $f\_{64}$; or `"gpu"`, the
-    ///   native WGSL kernel from $z$ to $\hat\psi\_x$ in $f\_{32}$ (phase within $\approx 10^{-6}$ rad of
-    ///   the CPU; a centre may differ more where a near-tie flips), falling back to `"cpu"` with a
-    ///   `RuntimeWarning` when no GPU is available;
+    /// * `device`: `"gpu"` (default), the native WGSL kernel from $z$ to $\hat\psi\_x$ in $f\_{32}$
+    ///   (about 5× the CPU; phase within $\approx 10^{-6}$ rad of the CPU, a centre may differ more
+    ///   where a near-tie flips), falling back to `"cpu"` with a `RuntimeWarning` when no GPU is
+    ///   available; or `"cpu"` (rayon) / `"single"`, identical results in $f\_{64}$;
     /// * `same`: pad symmetrically first so the output is $(R, C)$.
     ///
     /// Returns `(phase, b, rho, count)`: $\hat\psi\_x \in (-\pi, \pi]$, the MMSE weight $b$, the
     /// $\vert\rho\vert$ used and the number of window pixels in the sigma range, each of shape
     /// $(R - 2e, C - 2e)$ (or $(R, C)$ with `same=True`).
     #[pyfunction]
-    #[pyo3(signature = (z, noise, coherence = None, size = None, model = "vieira", idw = None, revise = Some(3), trim = None, centre = "revised", variant = "complex", device = "cpu", same = false))]
+    #[pyo3(signature = (z, noise, coherence = None, size = None, model = "vieira", idw = None, revise = Some(3), trim = None, centre = "revised", variant = "complex", device = "gpu", same = false))]
     #[allow(clippy::too_many_arguments)]
     fn lee2020_filter<'py>(
         py: Python<'py>,

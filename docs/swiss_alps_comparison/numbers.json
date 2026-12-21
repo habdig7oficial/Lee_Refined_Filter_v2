@@ -1,0 +1,40 @@
+{
+  "crop": [
+    3500,
+    4500,
+    2048,
+    2048
+  ],
+  "invalid_samples": 0,
+  "looks": 30.0,
+  "coherence": "raster",
+  "mean_coherence": 0.514464194538995,
+  "stats": {
+    "noisy": {
+      "residues": 214178,
+      "pseudo_coherence": 0.8296729985339883
+    },
+    "lee": {
+      "residues": 27656,
+      "pseudo_coherence": 0.9596757028077105,
+      "mean_b": 0.1836138998193126,
+      "seconds": 0.11780725000426173,
+      "device": "gpu",
+      "median_change_rad": 0.17097997665405273
+    },
+    "vieira": {
+      "residues": 27366,
+      "pseudo_coherence": 0.9599603101682893,
+      "mean_b": 0.18233631294372532,
+      "seconds": 0.13666370799182914,
+      "device": "gpu",
+      "median_change_rad": 0.1712043285369873
+    }
+  },
+  "lee_vs_vieira": {
+    "median_rad": 0.012688010931015015,
+    "p95_rad": 0.1661066293716429,
+    "share_over_0.1_rad": 0.09882187843322754,
+    "share_over_1_rad": 0.0017771720886230469
+  }
+}

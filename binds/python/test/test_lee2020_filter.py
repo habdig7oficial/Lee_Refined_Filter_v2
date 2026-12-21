@@ -74,7 +74,7 @@ def reference(z, windows, size, coherence=None, revise=3, centre="revised", vari
 def test_matches_numpy_reference(model, size, variant):
     z = image(34, 37, 1)
     wins = filter.LeeWindows() if model == "lee" else filter.MaskList(size)
-    got = filter.lee2020_filter(z, NOISE, size=size, model=model, variant=variant)[0]
+    got = filter.lee2020_filter(z, NOISE, size=size, model=model, variant=variant, device="cpu")[0]
     want = reference(z, wins.window, size, model=model, variant=variant)
     # "complex" reads e^{j psi} at the input's f32 precision (shared with the window selection),
     # the reference uses f64 phasors: they differ by ~1e-8 rad. The linear means do not depend on it.
@@ -89,14 +89,14 @@ def test_options_match_the_reference():
     w = filter.MaskList(11).window
     for kw in [dict(coherence=coh), dict(revise=None, variant="literal"), dict(revise=5, centre="revised"),
                dict(revise=5, centre="revised", variant="centre")]:
-        got = filter.lee2020_filter(z, NOISE, size=11, **kw)[0]
+        got = filter.lee2020_filter(z, NOISE, size=11, device="cpu", **kw)[0]
         tol = 1e-7 if kw.get("variant", "complex") == "complex" else 1e-12
         np.testing.assert_allclose(wrap(got - reference(z, w, 11, **kw)), 0, atol=tol)
 
 
 def test_outputs_and_devices():
     z = image(40, 45, 4)
-    phase, b, rho, count = filter.lee2020_filter(z, NOISE)
+    phase, b, rho, count = filter.lee2020_filter(z, NOISE, device="cpu")
     assert phase.dtype == np.float64 and count.dtype == np.uint32
     assert np.all((phase > -np.pi) & (phase <= np.pi))
     assert np.all((b >= 0) & (b <= 1)) and np.all(count >= 0) and np.all(count <= 49)
@@ -116,7 +116,7 @@ def test_gpu_matches_cpu(variant, centre):
     z = image(50, 61, 8, sigma=1.2)
     coh = np.random.default_rng(9).uniform(0.2, 0.95, z.shape)
     for kw in ({}, {"coherence": coh}, {"model": "lee"}):
-        cpu = filter.lee2020_filter(z, NOISE, variant=variant, centre=centre, **kw)
+        cpu = filter.lee2020_filter(z, NOISE, variant=variant, centre=centre, device="cpu", **kw)
         import warnings
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
@@ -170,7 +170,7 @@ def test_argument_validation():
 def test_defaults_are_vieira_9x9_and_revised_centre():
     z = image(30, 32, 8)
     default = filter.lee2020_filter(z, NOISE)
-    explicit = filter.lee2020_filter(z, NOISE, model="vieira", size=9, centre="revised", variant="complex")
+    explicit = filter.lee2020_filter(z, NOISE, model="vieira", size=9, centre="revised", variant="complex", device="gpu")
     for a, b in zip(default, explicit):
         np.testing.assert_array_equal(a, b)
     assert default[0].shape == (30 - 8, 32 - 8)

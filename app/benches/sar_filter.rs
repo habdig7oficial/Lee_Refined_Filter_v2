@@ -134,6 +134,9 @@ fn bench_full(c: &mut Criterion) {
         g.bench_with_input(BenchmarkId::new("vieira11 literal gpu", size), &z, |b, z| {
             b.iter(|| black_box(lib::gpu::lee2020_filter_gpu(&*WINDOW11X11, z, None, size, size, &noise, &lit, &gpu)))
         });
+        g.bench_with_input(BenchmarkId::new("lee complex gpu", size), &z, |b, z| {
+            b.iter(|| black_box(lib::gpu::lee2020_filter_gpu(&LEE2020, z, None, size, size, &noise, &opts, &gpu)))
+        });
         g.bench_with_input(BenchmarkId::new("vieira11 complex gpu", size), &z, |b, z| {
             b.iter(|| black_box(lib::gpu::lee2020_filter_gpu(&*WINDOW11X11, z, None, size, size, &noise, &opts, &gpu)))
         });
