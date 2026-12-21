@@ -36,15 +36,13 @@ struct Coarse {
     omni_h2: f32,  // h_Omega^2
 };
 
-// Output of one centre: the fields of `Selected`.
+// Output of one centre: the fields of `Selected`, 16 bytes. `win` packs the four indices, one
+// byte each (all < 256): sector | q0 << 8 | selected window (q*, or the omni index m) << 16 | q* << 24.
 struct Out {
-    sector: u32,
-    window: u32,     // initial window q0
+    win: u32,
     pre_mag: f32,
     omni_h2: f32,
-    sel_window: u32, // q*, or the omni index m
-    sel_mag: f32,    // h of sel_window
-    refined: u32,    // q*
+    sel_mag: f32,    // h of the selected window
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -239,7 +237,9 @@ fn refine_select(@builtin(global_invocation_id) g: vec3<u32>) {
     let base = i32(rc + e) * w + i32(c + e);
     let st = fine_start[q];
     let en = fine_start[q + 1u];
+    // BEGIN strip (the host replaces this by a switch over q with constant offsets, `refine_strips`)
     let aq = strip_sum(base, w, st, en);
+    // END strip
     let lq = f32(en - st);
     let hq2 = dot(aq, aq) / (lq * lq);
     var sel = q;
@@ -248,5 +248,5 @@ fn refine_select(@builtin(global_invocation_id) g: vec3<u32>) {
         sel = m;
         h2 = cn.omni_h2;
     }
-    out[r * P.out_c + c] = Out(cn.sector, cn.window, cn.mag, cn.omni_h2, sel, sqrt(h2), q);
+    out[r * P.out_c + c] = Out(cn.sector | (cn.window << 8u) | (sel << 16u) | (q << 24u), cn.mag, cn.omni_h2, sqrt(h2));
 }

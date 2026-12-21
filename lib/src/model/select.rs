@@ -84,6 +84,48 @@ pub unsafe fn select_unchecked<W: WindowSet, S: Data<Elem = Complex64>>(w: &W, z
     Selected { coarse: n, window, magnitude: h2.sqrt(), refined: q }
 }
 
+/// The directional windows as linear element offsets for one pair of strides, in
+/// [`WindowSet::iter_win`] order: window $q$ is `offs[start[q]..start[q + 1]]`. The whole-image
+/// drivers sum through these instead of rebuilding each point (same points, same order:
+/// bit-identical to [`select_unchecked`]).
+struct WinOffsets {
+    offs: Vec<isize>,
+    start: Vec<usize>,
+    s: (isize, isize),
+}
+
+impl WinOffsets {
+    fn new<W: WindowSet>(w: &W, s0: isize, s1: isize) -> Self {
+        let (mut offs, mut start) = (Vec::new(), vec![0]);
+        for q in 0..W::NUM_WINDOWS {
+            w.iter_win(q, |dx, dy| offs.push(dy as isize * s0 + dx as isize * s1));
+            start.push(offs.len());
+        }
+        Self { offs, start, s: (s0, s1) }
+    }
+
+    /// [`select_unchecked`] through the offsets.
+    ///
+    /// # Safety
+    ///
+    /// As [`select_unchecked`], and `z` must have the strides the offsets were built for.
+    #[inline(always)]
+    unsafe fn select<W: WindowSet>(&self, w: &W, z: &ArrayView2<Complex64>, i: usize, j: usize, n: Narrowed, q: usize) -> Selected {
+        debug_assert!(W::fits(z.dim(), i, j) && q < W::NUM_WINDOWS);
+        // SAFETY: forwarded from the caller.
+        let p = unsafe { z.as_ptr().offset(j as isize * self.s.0 + i as isize * self.s.1) };
+        let mut sq = Complex64::new(0.0, 0.0);
+        for &o in &self.offs[self.start[q]..self.start[q + 1]] {
+            // SAFETY: forwarded from the caller.
+            sq += unsafe { *p.offset(o) };
+        }
+        let lq = (self.start[q + 1] - self.start[q]) as f64;
+        let hq2 = sq.norm_sqr() / (lq * lq);
+        let (window, h2) = if n.omni_h2 > hq2 { (w.omni(), n.omni_h2) } else { (q, hq2) };
+        Selected { coarse: n, window, magnitude: h2.sqrt(), refined: q }
+    }
+}
+
 /// [`select_unchecked`] with the window checked to fit `z`.
 ///
 /// # Panics
@@ -121,6 +163,8 @@ pub fn select_all_cancellable<W: WindowSet, S: Data<Elem = Complex64>>(
 ) -> Result<Array2<Selected>, Cancelled> {
     check_map::<W, S>(z, coarse, refined);
     let e = W::SIDE / 2;
+    let z: ArrayView2<Complex64> = z.view();
+    let wo = WinOffsets::new(w, z.strides()[0], z.strides()[1]);
     let mut out = Vec::with_capacity(coarse.len());
     for (r, row) in coarse.outer_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -128,7 +172,7 @@ pub fn select_all_cancellable<W: WindowSet, S: Data<Elem = Complex64>>(
         }
         for (c, (n, q)) in row.iter().zip(refined.row(r)).enumerate() {
             // SAFETY: $[r, c]$ is an interior centre of `z` (checked by `check_map`).
-            out.push(unsafe { select_unchecked(w, z, c + e, r + e, *n, *q) });
+            out.push(unsafe { wo.select(w, &z, c + e, r + e, *n, *q) });
         }
     }
     Ok(Array2::from_shape_vec(coarse.dim(), out).unwrap())
@@ -152,6 +196,7 @@ pub fn select_par_cancellable<W: WindowSet, S: Data<Elem = Complex64> + Sync>(
     let e = W::SIDE / 2;
     let (out_r, out_c) = coarse.dim();
     let z: ArrayView2<Complex64> = z.view();
+    let wo = WinOffsets::new(w, z.strides()[0], z.strides()[1]);
     let mut out = vec![Selected::default(); out_r * out_c];
     if out_c > 0 {
         out.par_chunks_mut(out_c).enumerate().try_for_each(|(r, dst)| {
@@ -160,7 +205,7 @@ pub fn select_par_cancellable<W: WindowSet, S: Data<Elem = Complex64> + Sync>(
             }
             for (c, ((d, n), q)) in dst.iter_mut().zip(coarse.row(r)).zip(refined.row(r)).enumerate() {
                 // SAFETY: $[r, c]$ is an interior centre of `z` (checked by `check_map`).
-                *d = unsafe { select_unchecked(w, &z, c + e, r + e, *n, *q) };
+                *d = unsafe { wo.select(w, &z, c + e, r + e, *n, *q) };
             }
             Ok(())
         })?;

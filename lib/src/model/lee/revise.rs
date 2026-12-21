@@ -223,9 +223,39 @@ pub const fn batcher(n: usize) -> ([(u8, u8); MAX_COMPARATORS], usize) {
 }
 
 /// The network of size `N`, evaluated once at compile time per `N`.
+/// The best known 9-input sorting network (25 comparators, 7 layers; Batcher's has 28), from
+/// Knuth, *TAOCP* vol. 3, §5.3.4, as listed by B. Dobbelaere, "SorterHunter". Checked by the
+/// 0-1 principle in the tests.
+const NET9: [(u8, u8); 25] = [
+    (0, 3), (1, 7), (2, 5), (4, 8),
+    (0, 7), (2, 4), (3, 8), (5, 6),
+    (0, 2), (1, 3), (4, 5), (7, 8),
+    (1, 4), (3, 6), (5, 7),
+    (0, 1), (2, 4), (3, 5), (6, 8),
+    (2, 3), (4, 5), (6, 7),
+    (1, 2), (3, 4), (5, 6),
+];
+
+/// The comparators used for $n$ inputs: `NET9` for $n = 9$ (the $3 \times 3$ revision), else
+/// [`batcher`]. Any correct network gives the same sorted values, so the choice does not change
+/// results.
+pub const fn network(n: usize) -> ([(u8, u8); MAX_COMPARATORS], usize) {
+    if n == 9 {
+        let mut out = [(0u8, 0u8); MAX_COMPARATORS];
+        let mut i = 0;
+        while i < NET9.len() {
+            out[i] = NET9[i];
+            i += 1;
+        }
+        (out, NET9.len())
+    } else {
+        batcher(n)
+    }
+}
+
 struct Net<const N: usize>;
 impl<const N: usize> Net<N> {
-    const C: ([(u8, u8); MAX_COMPARATORS], usize) = batcher(N);
+    const C: ([(u8, u8); MAX_COMPARATORS], usize) = network(N);
 }
 
 /// Batcher odd–even merge sorting network, branchless compare-exchange (`min` / `max`).
@@ -471,10 +501,10 @@ mod tests {
         }
         all::<9>();
         all::<16>();
-        // comparator counts: 9 -> 25, 16 -> 63 (Batcher), 128 -> 1471
         // comparator counts of Batcher's networks (pruned from the next power of two):
-        // 9 -> 28 (the best known network for 9 has 25), 16 -> 63, 128 -> 1471
+        // 9 -> 28, 16 -> 63, 128 -> 1471; `network(9)` uses the best known one, 25
         assert_eq!((batcher(9).1, batcher(16).1, batcher(128).1), (28, 63, 1471));
+        assert_eq!(network(9).1, 25);
     }
 
     fn image(rows: usize, cols: usize, mut f: impl FnMut(f64, f64) -> f64) -> Array2<f64> {

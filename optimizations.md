@@ -42,6 +42,9 @@ end-to-end numbers are in [Current timings](#current-timings).
 | 19 | Revised centre: sorter chosen by measurement, $O(n)$ selection for large windows | `model::lee::revise` | 3×3: network 56 ms vs Rust `sort` 66 ms (1024², 1 thread); 11×11: select 541 ms vs `sort` 1111 ms | network bit-identical; select $\le 10^{-14}$ |
 | 22 | GPU host: async core, buffer pool, planar output | `gpu::bands`, `Gpu::take`, `mmse.wgsl` | full filter gpu 2048²: 74.9 → 45.0 ms (adaptive 9×9; 41.9 ms phase only) | identical results (tested) |
 | 23 | GPU kernels: window set compiled in, separable max / fringe rate, revision network | `gpu::set_pipelines`, `max_rows`, `fringe_rows`, `revise_network` | GPU passes 36.4 → 12.8 ms (2048², adaptive 9×9) | identical except the fringe-rate summation order (tested) |
+| 24 | GPU: strips compiled in, band overlap, packed record | `gpu::refine_strips`, `mmse_points`, `bands` | phase only end to end 18.0 → 13.8 ms (2048²), 5.6 → 4.2 ms (1024²) | adaptive MMSE sums reordered (tested against the CPU) |
+| 25 | CPU: precomputed offsets, IDW lanes, 25-comparator network | `mmse::Offsets`, `coarse::AtomOffsets`, `select::WinOffsets`, `refine_soa_lanes`, `revise::NET9` | CPU stage sum 396 → 293 ms (rayon) | bit-identical |
+| 26 | WebAssembly: cached noise table, one GPU band, threads | `binds/wasm` | WebGPU (Deno) 2048²: 174 → 56 ms; CPU 11 threads 445 ms vs 2568 ms on 1 | CPU bit-identical to `lib`; GPU as native |
 
 Tried and dropped or neutral: see [Tried, not kept](#tried-not-kept).
 
@@ -455,6 +458,123 @@ was not the problem).
 At 1024²: adaptive gpu 9.9 ms, C gpu 7.7 ms, adaptive cpu 104 ms. The full filter on the GPU is
 now 11–13× the rayon CPU (was 5.5×).
 
+## 24. GPU, second round: strips compiled in, band overlap, packed record
+
+Same profile as §23 (2048², vieira 9×9 adaptive, local coherence, phase only, Apple M3 Pro, end
+to end from the host's point of view, best of several runs):
+
+| step | `refine_select` | `mmse` | end to end |
+|---|---|---|---|
+| after §23 | 4.23 ms | 4.97 ms | 18.0 ms |
+| strips of `refine_select` compiled in | **3.74 ms** | | 17.5 ms |
+| `mmse` strips compiled in (nested `switch`) | | **4.20 ms** | 16.9 ms |
+| bands overlapped | | | **13.7–14.2 ms** |
+| packed selection record (16 B) | | | neutral |
+
+At 1024² the end-to-end time went from 5.6 to 4.2 ms, and at 4096² from 66.7 to 52.8 ms.
+
+1. **`refine_select` strips** (`gpu::refine_strips`): the strip sum of $q^\*$ becomes a
+   `switch q { case … }` whose cases add the strip's points at constant offsets, spliced between
+   `// BEGIN strip` / `// END strip` of `select.wgsl`. The summation order is the list's, so
+   results are identical.
+2. **`mmse` strips** (`gpu::mmse_points`): the window loop calls `acc_point` per point. With one
+   width, a `switch` over the selected window. With the adaptive width, the strips of one window
+   are nested in the width (strip $l$ is contained in strip $l + 1$, pinned by the test
+   `strips_are_nested_in_the_width`), so the generated code is a `switch` over the window whose
+   case adds the narrowest strip, then `if (wi >= l)` the points of each wider level. Neighbouring
+   threads usually pick the same window and diverge only at the level tests. If the strips of a
+   set are not nested, the generic loop is kept (`None`). Pipelines are cached per window set and
+   revision size.
+3. **Band overlap** (`gpu::bands`, `Pending::finish`): band $i + 1$ is encoded and submitted
+   before the readback of band $i$ is awaited, so the host's upload and decode run while the GPU
+   computes. The full filter now splits the image into bands of at most `OVERLAP_ROWS = 512` output
+   rows (native). On wasm one band is kept (`usize::MAX`): WebGPU's map latency in Deno is about
+   13 ms per map, so more bands cost more than they hide.
+4. **Packed selection record:** `Out` went from 28 to 16 bytes (`win` packs sector, $q_0$, the
+   selected window and $q^\*$ into one `u32`; `Lists::new` asserts $m < 256$). For the full filter
+   the record stays on the device between `refine_select` and `mmse`; `sar_filter_gpu` reads it
+   back and decodes it. Within noise on both paths; kept because it shrinks that buffer and the
+   selection readback by 43 %.
+
+Not kept:
+
+- **One flat `switch` over all 176 adaptive strips** in `mmse`: 4.97 → 6.42 ms. Neighbouring
+  threads pick different widths, so the cases run one after another.
+- **Overlap for the selection only** (`sar_filter_gpu`): 27.3 ms with one band, 29.5 ms with
+  overlap; it keeps one band.
+- **`f16` upload of $z$:** measured as an upper bound first, by uploading half the bytes without
+  converting: 13.8 → 13.3 ms. That does not pay for the conversion and the accuracy loss, so it was
+  not implemented.
+
+## 25. CPU kernels: precomputed offsets, IDW lanes, 25-comparator network
+
+Per stage, 2048², vieira 9×9 adaptive, rayon on all cores, best of 5
+(`cargo run --release -p app --example cpu_profile`):
+
+| stage | before | after | change |
+|---|---|---|---|
+| phase $\psi = \arg z$ | 2.2 ms | 2.2 ms | |
+| phasors $e^{j\psi}$ | 4.3 ms | 4.3 ms | |
+| revision 3×3 | 29.3 ms | **25.1 ms** | 25-comparator network |
+| coarse step | 99 ms | **57.5 ms** | atom offsets, unchecked reads |
+| IDW | 85 ms | **58.3 ms** | copy-free coarse map, 3 centres per lane group |
+| selection | 32 ms | **25 ms** | window offsets, unchecked reads |
+| MMSE (incl. fringe map ≈ 30 ms) | 143 ms | **118 ms** | strip offsets, unchecked reads |
+| **sum** | **396 ms** | **293 ms** | −26 % |
+
+All results are bit-identical to before (same additions in the same order); every change has a
+test against the per-centre reference.
+
+1. **Precomputed linear offsets** (`mmse::Offsets`, `coarse::AtomOffsets`, `select::WinOffsets`):
+   each point $(\Delta y, \Delta x)$ of a window is stored once as
+   $\Delta y\, s\_0 + \Delta x\, s\_1$ for the array's strides $s\_0, s\_1$, and the interior kernels
+   read through `*p.offset(o)` with no per-point index arithmetic or bounds check. The window's
+   bounds are checked once per centre. Border centres keep the checked path.
+2. **IDW lanes** (`refine::refine_soa_lanes::<W, L>`): $L$ neighbouring centres share each
+   neighbour load. Measured over $L$: 1: 84.6, 2: 66.9, **3: 58.3**, 4: 76.9, 5: 76.7, 6: 77.4,
+   8: 77.7 ms. Why 4 and more are slower was not investigated. The coarse map is read through
+   `as_standard_layout()` (a view when already contiguous; before, `into_owned()` copied 134 MB per
+   call).
+3. **25-comparator 9-input network** (`revise::NET9`, Knuth / Dobbelaere) instead of Batcher's
+   28 for the 3×3 revision; `revise::network(n)` returns it for $n = 9$ and is shared with the
+   generated GPU shader.
+
+**Criterion after §24–25** (idle, 2026-12-21, 2048², full output; "before" is the §22–23
+table above):
+
+| 2048² | gpu before | **gpu after** | cpu (rayon) before | **cpu after** |
+|---|---|---|---|---|
+| `lee2020_filter` vieira 9×9 adaptive | 33.6 ms | **30.9 ms** | 401 ms | **293 ms** |
+| `lee2020_filter` vieira 9×9 fixed $w = 3$ | 32.3 ms | **28.6 ms** | | |
+| `lee2020_filter` vieira 9×9 C | 31.1 ms | **27.2 ms** | 361 ms | **272 ms** |
+| `lee2020_filter` vieira 11×11 C | 34.0 ms | **29.3 ms** | 440 ms | **340 ms** |
+| `lee2020_filter` lee C | 33.0 ms | **28.2 ms** | 389 ms | **332 ms** |
+| `sar_filter` vieira 9×9 (selection only) | 27.4 ms | **27.1 ms** | 229 ms | **149 ms** |
+| `sar_filter` vieira 11×11 | 30.0 ms | **29.5 ms** | 339 ms | **212 ms** |
+
+The selection-only GPU path keeps one band and gains nothing from §24 (within noise). The full
+filter on the GPU is now 9.5–12× the rayon CPU.
+
+## 26. WebAssembly binding (`binds/wasm`)
+
+Measured on the same Mac; details and the test setup in `binds/wasm/README.md`.
+
+- **Noise table cached per number of looks** (thread-local in the binding): building the
+  $(\psi\_\xi, \sigma\_v^2)$ table took about 70 ms and was paid on every call. With the cache,
+  WebGPU in Deno went from 86 to 18 ms at 512² and from 174 to 103 ms at 2048².
+- **One GPU band on wasm** (`OVERLAP_ROWS`, 24): in Deno each awaited readback resolves only at
+  the next poll (about 13 ms), so the overlap of 24 costs more than it hides there: 103 ms with
+  4 bands, 58 ms with 1 at 2048². Not measured in a browser.
+- **Threads:** `pkg-threads/` (rayon on Web Workers) needed explicit shared-memory linker flags
+  and a patched worker import (`build.sh`). It must be called from a worker.
+
+| 2048², 9×9 adaptive | time |
+|---|---|
+| wasm CPU, 1 thread (Firefox) | 2568 ms |
+| wasm CPU, 11 threads (Firefox) | 445 ms |
+| WebGPU in Deno, all outputs / phase only | 56.1 / 39.1 ms |
+| native, for comparison: rayon / GPU phase only | 293 ms / 13.8 ms |
+
 ## Current timings
 
 End to end at 2048² (Criterion), including the IDW refinement (Step 1):
@@ -462,7 +582,7 @@ End to end at 2048² (Criterion), including the IDW refinement (Step 1):
 | backend | Step 2 (no IDW) | Step 1, first version | Step 1, now |
 |---|---|---|---|
 | single | 0.971 s | 2.64 s | **1.76 s** |
-| cpu (rayon) | 178 ms | 364 ms | **301 ms** |
+| cpu (rayon) | 178 ms | 364 ms | 301 ms; **212 ms** after §25 |
 | burn | 232 ms | 3.74 s | **885 ms** |
 | gpu (native) | 56 ms | 75.5 ms | 75.4 ms; **27.4 ms** after §22–23 (vieira 9×9) |
 
@@ -498,6 +618,10 @@ versions. Sections 4 and 15 are kept as a record of what was measured.
 | Parallel decode of the GPU's 16-byte records | 12.2 → 12.6 ms | first-touch page faults on the 168 MB output dominate, not the arithmetic; superseded by planar output (22) |
 | Workgroup tile of $e^{j\psi}$ for the GPU coarse step | 13.1 → 13.4 ms | the GPU caches already serve the shared reads; the cost was private-array indexing (23) |
 | Named $W\_s$ sums in the GPU IDW | 9.4 → 9.9 ms | the compiler kept that 4-element array in registers |
+| One flat `switch` over all adaptive strips in the GPU MMSE | 4.97 → 6.42 ms | neighbouring threads take different cases, which then run serially; replaced by the nested switch (24) |
+| Band overlap for the GPU selection only | 27.3 → 29.5 ms | that path is short enough that the extra submissions cost more than they hide |
+| `f16` upload of $z$ | upper bound 13.8 → 13.3 ms | measured by uploading half the bytes; not worth the conversion and the accuracy loss |
+| 4 or more IDW lanes on the CPU | 76.9–77.7 ms vs 58.3 ms at 3 | not investigated |
 
 ## Open
 
@@ -507,26 +631,16 @@ versions. Sections 4 and 15 are kept as a record of what was measured.
   `model_comparison.md`). Candidate fix, a deviation from the paper: score only the
   $m/4 + 1$ strips of the winning sector (6 for $N = 11$) with $h\_q$, as Chao 2012 scored all
   windows. That adds about $6 \times 33$ reads per centre.
-- **GPU selection output (`sar_filter_gpu`):** still a 28-byte record per centre; planes as in
-  (22) and packed fields (sector 2 bits, windows `u8`) would cut that readback. The full filter
-  already reads back 16 or 4 bytes (22).
-- **GPU upload:** $z$ goes up as 8 B per pixel (≈ 33 MB at 2048², now a visible share of the
-  ≈ 18 ms end to end); `f16` pairs or $\psi$ as a quantised `u16` would halve or quarter it, at an
-  accuracy cost to be measured.
-- **GPU band overlap:** with one band per image (the usual case) there is nothing to overlap;
-  splitting into a few bands would let the upload / readback of one overlap the passes of
-  another. Worth measuring now that the passes take ≈ 13 ms.
-- **GPU strips compiled in:** `refine_select`'s strip sum and the `mmse` window loop still walk
-  offset lists (`fine`, `mlist`); a `switch` over the windows with constant offsets, as (23) did
-  for the atoms and the IDW, is the next candidate (`mmse` 5.0 ms, `refine_select` 4.2 ms).
+- **GPU selection output (`sar_filter_gpu`):** reads back the packed 16-byte record (24), decoded
+  on the host into `Selected`; planes as in (22), or only the fields a caller needs, would cut
+  that further.
 - **CPU IDW, threshold shortcut:** where every neighbour's $h_k > 0.3\,\mathrm{Max}_c$ (common in
   coherent areas), $W_s$ is a convolution of $h [s = s]$ with the fixed $1/r$ kernel and could be
   computed for whole tiles at once; the threshold only matters where it excludes something.
 - **CPU IDW, `f32` weights:** the weights do not need $f_{64}$ for a decision rounded to 20
   windows; `f32` would double the SIMD width. This changes results at rounding near-ties, so it
   is a trade-off against bit-identity with the current `f64` path.
-- **CPU atom sums:** use unchecked reads; interior centres need no per-point check.
-- **Revised centre, 3×3:** the best known 9-input sorting network has 25 comparators instead of
-  Batcher's 28; a median-of-9-style network that only produces ranks 3 and 7 would need fewer.
+- **Revised centre, 3×3:** a network that only produces ranks 3 and 7 (and the middle sum) would
+  need fewer than the 25 comparators now used (25).
 - **CPU layout:** split real and imaginary parts into separate arrays for SIMD, still in
   $f_{64}$.

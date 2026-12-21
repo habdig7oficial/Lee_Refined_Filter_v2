@@ -2,7 +2,9 @@
 //! crates: the same [`lib`] code compiled for `wasm32-unknown-unknown`, with
 //!
 //! * **CPU**: the $f\_{64}$ CPU filter, single-threaded by default; with the `threads` feature,
-//!   rayon runs on Web Workers ([`init_thread_pool`], needs a cross-origin-isolated page);
+//!   rayon runs on Web Workers ([`init_thread_pool`], needs a cross-origin-isolated page, and
+//!   must be called from a worker: the caller blocks while rayon works, which a browser's main
+//!   thread may not do; [`lee2020_filter_sync`] is the promise-free entry point for that);
 //! * **GPU**: the native WGSL kernels through wgpu's WebGPU backend ($f\_{32}$, the same shaders
 //!   as on Metal / Vulkan / DX12), driven by the async entry points
 //!   [`lib::gpu::lee2020_filter_gpu_async`], because a browser never lets a page block on the GPU.
@@ -17,7 +19,8 @@
 //! const gpu = await initGpu();               // false without WebGPU: use device "cpu"
 //! const o = new FilterOptions(); o.looks = 4; o.device = gpu ? "gpu" : "cpu";
 //! const r = await lee2020Filter(z, rows, cols, o); // z: Float32Array (re, im) pairs
-//! r.phase; r.rows; r.cols; r.device;
+//! const phase = r.phase;                    // each getter copies: read it once
+//! r.rows; r.cols; r.device;
 //! ```
 
 use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicBool};
@@ -44,6 +47,23 @@ pub use wasm_bindgen_rayon::init_thread_pool;
 thread_local! {
     /// The WebGPU context, created once by [`init_gpu`] (WebGPU objects live on one thread).
     static GPU: RefCell<Option<Rc<Gpu>>> = const { RefCell::new(None) };
+    /// Noise tables by number of looks $L$ (bits of the `f64`). Building one integrates the
+    /// noise model on its grid: about 70 ms in single-threaded wasm, more than the whole filter of
+    /// a small image on the GPU, so it is done once per $L$.
+    static NOISE: RefCell<Vec<(u64, Rc<lib::noise::NoiseStats>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The noise statistics for `looks`, built on first use and cached ([`NOISE`]).
+fn noise_for(looks: f64) -> Rc<lib::noise::NoiseStats> {
+    NOISE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((_, n)) = c.iter().find(|(k, _)| *k == looks.to_bits()) {
+            return n.clone();
+        }
+        let n = Rc::new(NoiseConfig::new(looks).build());
+        c.push((looks.to_bits(), n.clone()));
+        n
+    })
 }
 
 /// Installs a panic hook that prints Rust panics to the browser console.
@@ -121,6 +141,10 @@ pub struct FilterOptions {
     /// estimate of the selected window is used.
     #[wasm_bindgen(getter_with_clone)]
     pub coherence: Option<Vec<f32>>,
+    /// `"all"` (default): every field of [`FilterResult`]; `"phase"`: only the filtered phase (the
+    /// other arrays are empty). On the GPU this reads back 4 instead of 16 bytes per centre.
+    #[wasm_bindgen(getter_with_clone)]
+    pub outputs: String,
 }
 
 #[wasm_bindgen]
@@ -137,6 +161,7 @@ impl FilterOptions {
             variant: "complex".into(),
             centre: "revised".into(),
             coherence: None,
+            outputs: "all".into(),
         }
     }
 }
@@ -148,6 +173,10 @@ impl Default for FilterOptions {
 }
 
 /// Result of [`lee2020_filter`]: row-major arrays of the $(R - 2e) \times (C - 2e)$ centres.
+///
+/// Each array getter (`phase`, `b`, `rho`, `count`, `width`) returns a **new copy** out of the
+/// wasm memory, so read it once into a variable: `r.phase[i]` inside a loop copies the whole
+/// plane per element.
 #[wasm_bindgen]
 pub struct FilterResult {
     rows: usize,
@@ -221,11 +250,35 @@ extern "C" {
 }
 
 /// The refined Lee filter of the interferogram `z` ($R \times C$, row-major, interleaved
-/// $(\Re z, \Im z)$ `Float32Array` of length $2RC$).
+/// $(\Re z, \Im z)$ `Float32Array` of length $2RC$). Resolves to a [`FilterResult`]; rejects on
+/// invalid arguments (shape, size, width, variant, ...).
 ///
-/// Throws on invalid arguments (shape, size, width, variant, ...).
-#[wasm_bindgen(js_name = lee2020Filter)]
-pub async fn lee2020_filter(z: Vec<f32>, rows: usize, cols: usize, options: Option<FilterOptions>) -> Result<FilterResult, JsError> {
+/// `options` is required (`new FilterOptions()` for the defaults) and **borrowed**: it is copied
+/// on the call, so one object can be reused for many calls. (Taking it by value, as the first
+/// version did, moved the JS object into Rust: a second call with the same object silently ran
+/// with the defaults. wasm-bindgen cannot borrow an optional object, hence required.)
+#[wasm_bindgen(js_name = lee2020Filter, unchecked_return_type = "Promise<FilterResult>")]
+pub fn lee2020_filter(z: Vec<f32>, rows: usize, cols: usize, options: &FilterOptions) -> js_sys::Promise {
+    let o = Some(options.clone());
+    wasm_bindgen_futures::future_to_promise(async move { lee2020_filter_async(z, rows, cols, o).await.map(JsValue::from).map_err(JsValue::from) })
+}
+
+/// [`lee2020_filter`] without a promise, for the CPU device only (the GPU path must await
+/// WebGPU). The CPU path never suspends, so its future is polled once.
+#[wasm_bindgen(js_name = lee2020FilterSync)]
+pub fn lee2020_filter_sync(z: Vec<f32>, rows: usize, cols: usize, options: &FilterOptions) -> Result<FilterResult, JsError> {
+    if options.device != "cpu" {
+        return Err(JsError::new("lee2020FilterSync runs on the CPU only: set device = \"cpu\""));
+    }
+    let mut fut = std::pin::pin!(lee2020_filter_async(z, rows, cols, Some(options.clone())));
+    match fut.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+        std::task::Poll::Ready(r) => r,
+        std::task::Poll::Pending => Err(JsError::new("the CPU filter suspended (internal error)")),
+    }
+}
+
+/// [`lee2020_filter`] as a Rust future (used by the tests and by Rust callers).
+pub async fn lee2020_filter_async(z: Vec<f32>, rows: usize, cols: usize, options: Option<FilterOptions>) -> Result<FilterResult, JsError> {
     let o = options.unwrap_or_default();
     if z.len() != 2 * rows * cols {
         return Err(JsError::new(&format!("z must hold 2 * rows * cols = {} floats, got {}", 2 * rows * cols, z.len())));
@@ -266,14 +319,19 @@ pub async fn lee2020_filter(z: Vec<f32>, rows: usize, cols: usize, options: Opti
             None => return Err(JsError::new(&format!("width must be one of {STRIP_WIDTHS:?}, got {w}"))),
         },
     };
+    let outputs = match o.outputs.as_str() {
+        "all" => Outputs::All,
+        "phase" => Outputs::PhaseOnly,
+        v => return Err(JsError::new(&format!("outputs must be all / phase, got {v:?}"))),
+    };
     let device = match o.device.as_str() {
         "gpu" | "cpu" => o.device.clone(),
         d => return Err(JsError::new(&format!("device must be gpu / cpu, got {d:?}"))),
     };
     let z: Vec<Complex<f32>> = z.chunks_exact(2).map(|p| Complex::new(p[0], p[1])).collect();
     let coh: Option<Vec<f64>> = o.coherence.as_ref().map(|c| c.iter().map(|&v| v as f64).collect());
-    let noise = NoiseConfig::new(o.looks).build();
-    let job = Job { z: &z, coh: coh.as_deref(), rows, cols, noise: &noise, opts: &opts, device };
+    let noise = noise_for(o.looks);
+    let job = Job { z: &z, coh: coh.as_deref(), rows, cols, noise: &noise, opts: &opts, device, outputs };
     match (o.model.as_str(), o.size, width) {
         ("vieira", 9, None) => job.run(&ADAPTIVE9).await,
         ("vieira", 11, None) => job.run(&ADAPTIVE11).await,
@@ -294,6 +352,7 @@ struct Job<'a> {
     noise: &'a lib::noise::NoiseStats,
     opts: &'a LibOptions,
     device: String,
+    outputs: Outputs,
 }
 
 impl Job<'_> {
@@ -309,20 +368,21 @@ impl Job<'_> {
             None
         };
         let p = match gpu {
-            Some(g) => lib::gpu::lee2020_filter_gpu_async(w, self.z, self.coh, self.rows, self.cols, self.noise, self.opts, &g, Outputs::All).await,
+            Some(g) => lib::gpu::lee2020_filter_gpu_async(w, self.z, self.coh, self.rows, self.cols, self.noise, self.opts, &g, self.outputs).await,
             None => {
                 let out: Array2<Filtered> = lib::lee2020_filter_cancellable(
                     w, self.z, self.coh, self.rows, self.cols, self.noise, self.opts, cfg!(feature = "threads"), &AtomicBool::new(false),
                 )
                 .map_err(|_| JsError::new("cancelled"))?;
-                let col = |f: fn(&Filtered) -> f32| out.iter().map(f).collect::<Vec<f32>>();
+                let all = self.outputs == Outputs::All;
+                let col = |f: fn(&Filtered) -> f32| if all { out.iter().map(f).collect::<Vec<f32>>() } else { Vec::new() };
                 let p = FilteredPlanes {
                     rows: r,
                     cols: c,
-                    phase: col(|f| f.phase as f32),
+                    phase: out.iter().map(|f| f.phase as f32).collect(),
                     b: col(|f| f.b as f32),
                     rho: col(|f| f.rho as f32),
-                    count: out.iter().map(|f| f.count).collect(),
+                    count: if all { out.iter().map(|f| f.count).collect() } else { Vec::new() },
                     width: col(|f| f.width as f32),
                 };
                 return Ok(FilterResult::new(p, "cpu"));

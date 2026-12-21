@@ -250,6 +250,64 @@ fn refine_soa<W: WindowSet>(mode: IdwAngle, h: &[f64], s: &[u8], cols: usize, ro
     }
 }
 
+/// [`refine_soa`] for the `L` consecutive interior centres $c, \dots, c + L - 1$ of row $r$ at once
+/// (their whole neighbourhood on the map). The neighbour loop is the same for each of them; doing
+/// them together gives $4L$ independent accumulator chains instead of 4, so the additions no
+/// longer wait on each other. Each centre's sums keep their order: bit-identical.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn refine_soa_lanes<W: WindowSet, const L: usize>(mode: IdwAngle, h: &[f64], s: &[u8], cols: usize, kern: &[f64], max_c: &[f64], ph: &[Complex64; PRE_WINDOWS], r: usize, c: usize, q0: &[Narrowed], dst: &mut [usize]) {
+    let (n, e) = (W::SIDE, W::SIDE / 2);
+    let thr: [f64; L] = std::array::from_fn(|t| IDW_THRESHOLD * max_c[t]);
+    let mut w = [[0.0f64; L]; PRE_WINDOWS];
+    for dy in 0..n {
+        let row = (r + dy - e) * cols + c - e;
+        let (hr, sr, kr) = (&h[row..row + n + L - 1], &s[row..row + n + L - 1], &kern[dy * n..dy * n + n]);
+        for (dx, &ck) in kr.iter().enumerate() {
+            for t in 0..L {
+                let (hk, sk) = (hr[dx + t], sr[dx + t]);
+                let v = ck * if hk > thr[t] { hk } else { 0.0 };
+                w[0][t] += if sk == 0 { v } else { 0.0 };
+                w[1][t] += if sk == 1 { v } else { 0.0 };
+                w[2][t] += if sk == 2 { v } else { 0.0 };
+                w[3][t] += if sk == 3 { v } else { 0.0 };
+            }
+        }
+    }
+    for t in 0..L {
+        let wt = [w[0][t], w[1][t], w[2][t], w[3][t]];
+        dst[t] = match direction_from(mode, W::NUM_WINDOWS, &wt, ph) {
+            Some(a) => window_of(mode, a, W::NUM_WINDOWS),
+            None => q0[t].window,
+        };
+    }
+}
+
+/// One row of $q^\*$: interior centres [`LANES`] at a time ([`refine_soa_lanes`]), the rest
+/// (clipped neighbourhoods, row ends) one by one ([`refine_soa`]).
+#[allow(clippy::too_many_arguments)]
+fn refine_row<W: WindowSet>(mode: IdwAngle, h: &[f64], s: &[u8], cols: usize, rows: usize, kern: &[f64], maxes: &Array2<f64>, ph: &[Complex64; PRE_WINDOWS], coarse: &ndarray::CowArray<Narrowed, ndarray::Ix2>, r: usize, dst: &mut [usize]) {
+    let e = W::SIDE / 2;
+    let (mr, cr) = (maxes.row(r), coarse.row(r));
+    let (mr, cr) = (mr.as_slice().unwrap(), cr.as_slice().unwrap());
+    let interior_row = r >= e && r + e < rows;
+    let mut c = 0;
+    while c < cols {
+        if interior_row && c >= e && c + LANES - 1 + e < cols {
+            refine_soa_lanes::<W, LANES>(mode, h, s, cols, kern, &mr[c..c + LANES], ph, r, c, &cr[c..c + LANES], &mut dst[c..c + LANES]);
+            c += LANES;
+        } else {
+            dst[c] = refine_soa::<W>(mode, h, s, cols, rows, kern, mr[c], ph, r, c, cr[c].window);
+            c += 1;
+        }
+    }
+}
+
+/// Centres per [`refine_soa_lanes`] call. Measured (2048², vieira 9×9, rayon, Apple M3 Pro):
+/// 1: 84.6 ms, 2: 66.9, **3: 58.3**, 4: 76.9, 5: 76.7, 6: 77.4, 8: 77.7 (why 4 and more are
+/// slower was not investigated; the best value may differ on other CPUs).
+const LANES: usize = 3;
+
 /// [`refine_at`] for every centre of the coarse map, sequential. Output $[r, c]$ is $q^\*$ of
 /// coarse element $[r, c]$.
 pub fn refine_all<W: WindowSet>(w: &W, coarse: &Array2<Narrowed>) -> Array2<usize> {
@@ -262,15 +320,16 @@ pub fn refine_all_cancellable<W: WindowSet>(w: &W, coarse: &Array2<Narrowed>, ca
     let mode = w.idw_angle();
     let maxes = max_map(coarse.view(), W::SIDE / 2);
     let (ph, kern) = (w.sector_phasors(mode), idw_kernel(w));
+    let coarse = &coarse.as_standard_layout(); // no copy: maps built by this crate are standard
     let (h, s): (Vec<f64>, Vec<u8>) = coarse.iter().map(|n| (n.magnitude, n.sector as u8)).unzip();
     let mut out = Vec::with_capacity(rows * cols);
     for r in 0..rows {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled);
         }
-        for c in 0..cols {
-            out.push(refine_soa::<W>(mode, &h, &s, cols, rows, &kern, maxes[(r, c)], &ph, r, c, coarse[(r, c)].window));
-        }
+        let start = out.len();
+        out.resize(start + cols, 0);
+        refine_row::<W>(mode, &h, &s, cols, rows, &kern, &maxes, &ph, coarse, r, &mut out[start..]);
     }
     Ok(Array2::from_shape_vec((rows, cols), out).unwrap())
 }
@@ -288,16 +347,15 @@ pub fn refine_par_cancellable<W: WindowSet>(w: &W, coarse: &Array2<Narrowed>, ca
     let mode = w.idw_angle();
     let maxes = max_map_par(coarse.view(), W::SIDE / 2);
     let (ph, kern) = (w.sector_phasors(mode), idw_kernel(w));
-    let (h, s): (Vec<f64>, Vec<u8>) = coarse.iter().map(|n| (n.magnitude, n.sector as u8)).unzip();
+    let coarse = &coarse.as_standard_layout(); // no copy: maps built by this crate are standard
+    let (h, s): (Vec<f64>, Vec<u8>) = coarse.as_slice().unwrap().par_iter().map(|n| (n.magnitude, n.sector as u8)).unzip();
     let mut out = vec![0usize; rows * cols];
     if cols > 0 {
         out.par_chunks_mut(cols).enumerate().try_for_each(|(r, dst)| {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled);
             }
-            for (c, d) in dst.iter_mut().enumerate() {
-                *d = refine_soa::<W>(mode, &h, &s, cols, rows, &kern, maxes[(r, c)], &ph, r, c, coarse[(r, c)].window);
-            }
+            refine_row::<W>(mode, &h, &s, cols, rows, &kern, &maxes, &ph, coarse, r, dst);
             Ok(())
         })?;
     }
@@ -506,6 +564,8 @@ mod tests {
         let m9 = mask_list!(9, 3.0);
         let c9 = cm.mapv(|n| Narrowed { window: m9.pre.sector_center_window(n.sector), ..n });
         assert_eq!(m9.refine_par(&c9), m9.refine_all(&c9));
+        let (mx9, e9) = (max_map(c9.view(), 4), m9.doubled_sector_phasors());
+        assert_eq!(m9.refine_all(&c9), Array2::from_shape_fn(c9.dim(), |(r, c)| m9.refine_at(c9.view(), mx9[(r, c)], &e9, r, c)));
     }
 
     #[test]

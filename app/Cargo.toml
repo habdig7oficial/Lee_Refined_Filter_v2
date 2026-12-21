@@ -12,6 +12,7 @@ ndarray = "0.17.2"
 
 [dev-dependencies]
 criterion = "0.8.2"
+rayon = "1.12"
 
 [[bench]]
 name = "sar_filter"

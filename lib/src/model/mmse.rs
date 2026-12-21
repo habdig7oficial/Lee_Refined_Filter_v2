@@ -247,6 +247,79 @@ unsafe fn kernel<W: WindowSet, const COMPLEX: bool>(
     Filtered { phase: wrap_half_open(m + b * wrap(centre - m)), b, rho, count: n as u32, width: 0.0 }
 }
 
+/// Linear element offsets $\Delta y\, s\_0 + \Delta x\, s\_1$ of every window the MMSE stage
+/// can average, for one pair of strides $(s\_0, s\_1)$ shared by `psi` and `u`, in the visiting
+/// order of [`WindowSet::iter_strip`] / [`WindowSet::iter_win`]. Window $(w\_i, q)$, $q \le m$
+/// ($q = m$: $\Omega$), is `offs[start[k]..start[k + 1]]` with $k = w\_i (m + 1) + q$.
+///
+/// Built once per image, it replaces the per-point reconstruction of the strip (symmetry
+/// transform, `i8` to `i32`, two stride multiplications) by one load: same points, same order,
+/// so the sums are bit-identical.
+struct Offsets {
+    offs: Vec<isize>,
+    start: Vec<usize>,
+    m: usize,
+}
+
+impl Offsets {
+    fn new<W: WindowSet>(w: &W, s0: isize, s1: isize) -> Self {
+        let m = W::NUM_WINDOWS;
+        let n_w = w.strip_rule().map_or(1, |r| r.widths.len());
+        let (mut offs, mut start) = (Vec::new(), vec![0]);
+        for wi in 0..n_w {
+            for q in 0..=m {
+                let mut f = |dx: i32, dy: i32| offs.push(dy as isize * s0 + dx as isize * s1);
+                match w.strip_rule() {
+                    Some(_) if q < m => w.iter_strip(wi, q, &mut f),
+                    _ => w.iter_win(q, &mut f),
+                }
+                start.push(offs.len());
+            }
+        }
+        Self { offs, start, m }
+    }
+
+    #[inline(always)]
+    fn window(&self, strip: Option<usize>, q: usize) -> &[isize] {
+        let k = strip.unwrap_or(0) * (self.m + 1) + q;
+        &self.offs[self.start[k]..self.start[k + 1]]
+    }
+}
+
+/// [`kernel`] over precomputed offsets ([`Offsets`]) from the centre's element pointers.
+///
+/// # Safety
+///
+/// Every `pc.offset(o)` / `uc.offset(o)` must stay inside its array.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn kernel_offs<const COMPLEX: bool>(pc: *const f64, uc: *const Complex64, offs: &[isize], a: f64, r: f64, centre: f64, rho: f64, (psi_xi, sigma_v2): (f64, f64)) -> Filtered {
+    let delta = wrap(r - a);
+    let (lo, hi) = (delta - psi_xi, delta + psi_xi);
+    let (mut n, mut s, mut s2) = (0.0f64, 0.0f64, 0.0f64);
+    let mut cs = Complex64::new(0.0, 0.0);
+    for &o in offs {
+        // SAFETY: forwarded from the caller.
+        let d = wrap(unsafe { *pc.offset(o) } - a);
+        let keep = ((d > lo) & (d <= hi)) as u8 as f64;
+        n += keep;
+        s += keep * d;
+        s2 += keep * d * d;
+        if COMPLEX {
+            // SAFETY: as above.
+            cs += unsafe { *uc.offset(o) } * keep;
+        }
+    }
+    if n == 0.0 {
+        return Filtered { phase: wrap_half_open(r), b: 0.0, rho, count: 0, width: 0.0 };
+    }
+    let mean = s / n;
+    let var = (s2 / n - mean * mean).max(0.0);
+    let b = if var > 0.0 { ((var - sigma_v2) / var).max(0.0) } else { 0.0 };
+    let m = if COMPLEX && cs.norm_sqr() > 0.0 { cs.im.atan2(cs.re) } else { a + mean };
+    Filtered { phase: wrap_half_open(m + b * wrap(centre - m)), b, rho, count: n as u32, width: 0.0 }
+}
+
 /// Checks the inputs of [`mmse_all`] / [`mmse_par`] and returns the margin $r$ of `reference`.
 fn check(rows: usize, cols: usize, e: usize, u: &ArrayView2<Complex64>, reference: &ArrayView2<f64>, selected: &Array2<Selected>, coherence: Option<&ArrayView2<f64>>) -> usize {
     assert!(e >= 1, "windows must be at least 3x3");
@@ -278,8 +351,9 @@ pub struct MmseInput<'a> {
 /// One output row (`a`) of the MMSE stage.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn row<W: WindowSet>(w: &W, inp: &MmseInput, r: usize, selected: &Array2<Selected>, fringe: Option<&Array2<f64>>, noise: &NoiseStats, centre: CentreValue, variant: MmseVariant, a: usize, dst: &mut [Filtered]) {
+fn row<W: WindowSet>(w: &W, inp: &MmseInput, r: usize, selected: &Array2<Selected>, fringe: Option<&Array2<f64>>, offs: Option<&Offsets>, noise: &NoiseStats, centre: CentreValue, variant: MmseVariant, a: usize, dst: &mut [Filtered]) {
     let e = W::SIDE / 2;
+    let (ps0, ps1) = (inp.psi.strides()[0], inp.psi.strides()[1]);
     let j = a + e;
     for (b, (d, s)) in dst.iter_mut().zip(selected.row(a)).enumerate() {
         let i = b + e;
@@ -291,9 +365,42 @@ fn row<W: WindowSet>(w: &W, inp: &MmseInput, r: usize, selected: &Array2<Selecte
         let rho = inp.coherence.as_ref().map_or(s.magnitude, |c| c[(j, i)]);
         let stats = noise.stats(rho);
         let strip = w.strip_rule().map(|rule| rule.pick(stats.0, fringe.map_or(0.0, |k| k[(a, b)])));
-        // SAFETY: $(i, j)$ is an interior centre (`check`), so its window fits, and $e \ge 1$.
-        *d = unsafe { mmse_unchecked(w, &inp.psi, &inp.phasors, i, j, s.window, strip, reference, c, rho, stats, variant) };
+        *d = match offs {
+            Some(o) => {
+                let q = s.window;
+                let strip = strip.filter(|_| q < W::NUM_WINDOWS);
+                let win = o.window(strip, q);
+                // SAFETY: $(i, j)$ is an interior centre (`check`), so its window fits, and $e \ge 1$;
+                // the offsets are those of the window's points for these strides.
+                let (pc, uc) = unsafe { (inp.psi.as_ptr().offset(j as isize * ps0 + i as isize * ps1), inp.phasors.as_ptr().offset(j as isize * ps0 + i as isize * ps1)) };
+                let mut f = unsafe {
+                    match variant {
+                        MmseVariant::Centre => kernel_offs::<false>(pc, uc, win, reference, reference, c, rho, stats),
+                        MmseVariant::Literal => kernel_offs::<false>(pc, uc, win, anchor3(&inp.phasors, i, j), reference, c, rho, stats),
+                        MmseVariant::Anchor => {
+                            let an = anchor3(&inp.phasors, i, j);
+                            kernel_offs::<false>(pc, uc, win, an, an, c, rho, stats)
+                        }
+                        MmseVariant::Complex => {
+                            let an = anchor3(&inp.phasors, i, j);
+                            kernel_offs::<true>(pc, uc, win, an, an, c, rho, stats)
+                        }
+                    }
+                };
+                if let (Some(wi), Some(rule)) = (strip, w.strip_rule()) {
+                    f.width = rule.widths[wi];
+                }
+                f
+            }
+            // SAFETY: $(i, j)$ is an interior centre (`check`), so its window fits, and $e \ge 1$.
+            None => unsafe { mmse_unchecked(w, &inp.psi, &inp.phasors, i, j, s.window, strip, reference, c, rho, stats, variant) },
+        };
     }
+}
+
+/// [`Offsets`] when `psi` and `u` share their strides (always for arrays built by this crate).
+fn offsets<W: WindowSet>(w: &W, inp: &MmseInput) -> Option<Offsets> {
+    (inp.psi.strides() == inp.phasors.strides()).then(|| Offsets::new(w, inp.psi.strides()[0], inp.psi.strides()[1]))
 }
 
 /// The fringe-rate map $\hat k$ ([`fringe_map`](super::fringe::fringe_map)) when the window set's
@@ -331,13 +438,14 @@ pub fn mmse_all_cancellable<W: WindowSet>(
     let r = check(rows, cols, W::SIDE / 2, &inp.phasors, &inp.reference, selected, inp.coherence.as_ref());
     let (out_r, out_c) = selected.dim();
     let fringe = fringe_for(w, &inp, false, cancel)?;
+    let offs = offsets(w, &inp);
     let mut out = vec![Filtered::default(); out_r * out_c];
     if out_c > 0 {
         for (a, dst) in out.chunks_mut(out_c).enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled);
             }
-            row(w, &inp, r, selected, fringe.as_ref(), noise, centre, variant, a, dst);
+            row(w, &inp, r, selected, fringe.as_ref(), offs.as_ref(), noise, centre, variant, a, dst);
         }
     }
     Ok(Array2::from_shape_vec((out_r, out_c), out).unwrap())
@@ -362,13 +470,14 @@ pub fn mmse_par_cancellable<W: WindowSet>(
     let r = check(rows, cols, W::SIDE / 2, &inp.phasors, &inp.reference, selected, inp.coherence.as_ref());
     let (out_r, out_c) = selected.dim();
     let fringe = fringe_for(w, &inp, true, cancel)?;
+    let offs = offsets(w, &inp);
     let mut out = vec![Filtered::default(); out_r * out_c];
     if out_c > 0 {
         out.par_chunks_mut(out_c).enumerate().try_for_each(|(a, dst)| {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled);
             }
-            row(w, &inp, r, selected, fringe.as_ref(), noise, centre, variant, a, dst);
+            row(w, &inp, r, selected, fringe.as_ref(), offs.as_ref(), noise, centre, variant, a, dst);
             Ok(())
         })?;
     }
@@ -546,6 +655,38 @@ mod tests {
         for v in VARIANTS {
             assert_eq!(stages(&*WINDOW11X11, &psi, false, v, None), stages(&*WINDOW11X11, &psi, true, v, None));
             assert_eq!(stages(&LEE2020, &psi, false, v, None), stages(&LEE2020, &psi, true, v, None));
+        }
+    }
+
+    /// The whole-image stage walks precomputed offsets ([`Offsets`]); it must equal the per-centre
+    /// [`mmse_unchecked`] (point reconstruction from the window set) bit for bit, adaptive strips
+    /// included.
+    #[test]
+    fn offsets_path_equals_mmse_unchecked() {
+        fn check<W: WindowSet>(w: &W, psi: &Array2<f64>, v: MmseVariant) {
+            let u = phasors(psi);
+            let coarse = crate::model::coarse::narrow_down_all(w, &u);
+            let refined = crate::model::refine::refine_all(w, &coarse);
+            let sel = crate::model::select::select_all(w, &u, &coarse, &refined);
+            let noise = NoiseConfig::new(4.0).build();
+            let inp = MmseInput { psi: psi.view(), phasors: u.view(), reference: psi.view(), coherence: None };
+            let got = mmse_all(w, inp, &sel, &noise, CentreValue::Revised, v);
+            let fringe = fringe_for(w, &inp, false, &AtomicBool::new(false)).unwrap();
+            let e = W::SIDE / 2;
+            for ((a, b), s) in sel.indexed_iter() {
+                let (i, j) = (b + e, a + e);
+                let stats = noise.stats(s.magnitude);
+                let strip = w.strip_rule().map(|r| r.pick(stats.0, fringe.as_ref().map_or(0.0, |k| k[(a, b)])));
+                // SAFETY: interior centre
+                let want = unsafe { mmse_unchecked(w, &psi.view(), &u.view(), i, j, s.window, strip, psi[(j, i)], psi[(j, i)], s.magnitude, stats, v) };
+                assert_eq!(got[(a, b)], want, "centre ({a}, {b}), {v:?}");
+            }
+        }
+        let psi = noisy(41, 53, 0.7, 3);
+        for v in VARIANTS {
+            check(&*WINDOW11X11, &psi, v);
+            check(&LEE2020, &psi, v);
+            check(&crate::model::vieira::ADAPTIVE9, &psi, v);
         }
     }
 

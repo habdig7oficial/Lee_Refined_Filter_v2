@@ -94,6 +94,12 @@ pub fn narrow_down_atoms(atoms: Atoms<'_>, pre_window: impl Fn(usize) -> usize, 
             co += n;
         }
     }
+    finish(&sec, &cnt, so, co, pre_window)
+}
+
+/// The decision of the coarse kernel from the window sums $\Sigma\_s$, their counts, and $\Omega$'s.
+#[inline(always)]
+fn finish(sec: &[Complex64; PRE_WINDOWS], cnt: &[u32; PRE_WINDOWS], so: Complex64, co: u32, pre_window: impl Fn(usize) -> usize) -> Narrowed {
     // $\hat s = \arg\max_s \vert \Sigma_s / n_s \vert^2$, lowest $s$ on ties.
     let (mut best_q, mut best) = (0usize, -1.0f64);
     for s in 0..PRE_WINDOWS {
@@ -111,6 +117,78 @@ pub fn narrow_down_atoms(atoms: Atoms<'_>, pre_window: impl Fn(usize) -> usize, 
         window: pre_window(best_q),
         magnitude: if best > 0.0 { best.sqrt() } else { 0.0 },
         omni_h2: if co > 0 { so.norm_sqr() / (co as f64 * co as f64) } else { 0.0 },
+    }
+}
+
+/// The atoms as linear element offsets $\Delta y\, s\_0 + \Delta x\, s\_1$ for one pair of strides,
+/// in [`Atoms`] order: atom $m$ is `offs[start[m]..start[m + 1]]`. The whole-image drivers visit
+/// only interior centres, where every point is inside the image, so they read through these with
+/// no bounds check and no `Option` per point; the counts are the atom sizes. Same points, same
+/// order: bit-identical to [`narrow_down_atoms`].
+pub(crate) struct AtomOffsets {
+    offs: Vec<isize>,
+    start: [usize; ATOM_MASKS + 1],
+}
+
+impl AtomOffsets {
+    pub(crate) fn new(atoms: Atoms<'_>, s0: isize, s1: isize) -> Self {
+        let mut start = [0usize; ATOM_MASKS + 1];
+        let mut offs = Vec::new();
+        for m in 1..ATOM_MASKS {
+            let (a, b) = (atoms.start[m] as usize, atoms.start[m + 1] as usize);
+            offs.extend(atoms.points[a..b].iter().map(|&(dx, dy)| dy as isize * s0 + dx as isize * s1));
+            start[m + 1] = offs.len();
+        }
+        start[1] = 0;
+        Self { offs, start }
+    }
+}
+
+/// [`narrow_down_atoms`] for a centre whose whole window lies inside the image, read from the
+/// centre's element pointer `p` through [`AtomOffsets`].
+///
+/// # Safety
+///
+/// `p.offset(o)` must be inside the image for every offset `o`.
+#[inline(always)]
+pub(crate) unsafe fn narrow_down_interior(ao: &AtomOffsets, pre_window: impl Fn(usize) -> usize, p: *const Complex64) -> Narrowed {
+    let zero = Complex64::new(0.0, 0.0);
+    let (mut sec, mut cnt) = ([zero; PRE_WINDOWS], [0u32; PRE_WINDOWS]);
+    let (mut so, mut co) = (zero, 0u32);
+    for m in 1..ATOM_MASKS {
+        let (a, b) = (ao.start[m], ao.start[m + 1]);
+        if a == b {
+            continue;
+        }
+        let mut acc = zero;
+        for &o in &ao.offs[a..b] {
+            // SAFETY: forwarded from the caller.
+            acc += unsafe { *p.offset(o) };
+        }
+        let n = (b - a) as u32;
+        for s in 0..PRE_WINDOWS {
+            if m >> s & 1 == 1 {
+                sec[s] += acc;
+                cnt[s] += n;
+            }
+        }
+        if m & OMNI_BIT != 0 {
+            so += acc;
+            co += n;
+        }
+    }
+    finish(&sec, &cnt, so, co, pre_window)
+}
+
+/// The whole-image kernel of `w`: [`narrow_down_interior`] (every centre the drivers visit is
+/// interior).
+fn interior_kernel<'a, W: WindowSet>(w: &'a W, z: &ArrayView2<Complex64>) -> impl Fn(&ArrayView2<Complex64>, usize, usize) -> Narrowed + Sync + 'a {
+    let (s0, s1) = (z.strides()[0], z.strides()[1]);
+    let ao = AtomOffsets::new(w.atoms(), s0, s1);
+    move |z: &ArrayView2<Complex64>, i: usize, j: usize| {
+        debug_assert!(W::fits(z.dim(), i, j));
+        // SAFETY: the drivers visit interior centres only, so every offset of the window is inside `z`.
+        unsafe { narrow_down_interior(&ao, |s| w.pre_window(s), z.as_ptr().offset(j as isize * s0 + i as isize * s1)) }
     }
 }
 
@@ -145,7 +223,8 @@ pub fn narrow_down_all<W: WindowSet, S: Data<Elem = Complex64>>(w: &W, z: &Array
 
 /// [`narrow_down_all`] that stops with [`Cancelled`] once `cancel` is set (checked once per row).
 pub fn narrow_down_all_cancellable<W: WindowSet, S: Data<Elem = Complex64>>(w: &W, z: &ArrayBase<S, Ix2>, cancel: &AtomicBool) -> Result<Array2<Narrowed>, Cancelled> {
-    image_all(W::SIDE / 2, &z.view(), |z, i, j| narrow_down(w, z, i, j), cancel)
+    let z = z.view();
+    image_all(W::SIDE / 2, &z, interior_kernel(w, &z), cancel)
 }
 
 /// Parallel [`narrow_down_all`] on tiles of `block` centres, bit-identical.
@@ -161,7 +240,8 @@ pub fn narrow_down_par_cancellable<W: WindowSet, S: Data<Elem = Complex64> + Syn
     block: (usize, usize),
     cancel: &AtomicBool,
 ) -> Result<Array2<Narrowed>, Cancelled> {
-    image_par(W::SIDE / 2, &z.view(), block, |z, i, j| narrow_down(w, z, i, j), cancel)
+    let z = z.view();
+    image_par(W::SIDE / 2, &z, block, interior_kernel(w, &z), cancel)
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +461,17 @@ mod tests {
             // interior centres: same as the per-pixel call
             for ((r, c), n) in seq.indexed_iter() {
                 assert_eq!(*n, m.pre.narrow_down(&z, c + 5, r + 5));
+            }
+            // the paper's windows, and a non-contiguous view (other strides): the offset path
+            // equals the checked per-pixel kernel
+            let lee = &crate::model::lee::LEE2020;
+            let zt = z.t();
+            for v in [z.view(), zt] {
+                let all = narrow_down_all(lee, &v);
+                assert_eq!(narrow_down_par(lee, &v, (3, 7)), all);
+                for ((r, c), n) in all.indexed_iter() {
+                    assert_eq!(*n, narrow_down(lee, &v, c + 5, r + 5));
+                }
             }
         }
     }

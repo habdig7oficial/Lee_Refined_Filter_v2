@@ -171,6 +171,28 @@ mod tests {
     use num_complex::Complex;
     use std::sync::atomic::AtomicBool;
 
+    /// The strips of one window are nested in the width (the GPU MMSE pass relies on it to add a
+    /// strip's points level by level, `gpu::mmse_points`).
+    #[test]
+    fn strips_are_nested_in_the_width() {
+        fn check<W: WindowSet>(strips: &[W]) {
+            let m = strips[0].num_windows();
+            for q in 0..m {
+                let pts = |i: usize| {
+                    let mut v = Vec::new();
+                    strips[i].iter_win(q, |dx, dy| v.push((dx, dy)));
+                    v
+                };
+                for i in 1..strips.len() {
+                    let (a, b) = (pts(i - 1), pts(i));
+                    assert!(a.iter().all(|p| b.contains(p)), "strip {q}: width {} not inside width {}", STRIP_WIDTHS[i - 1], STRIP_WIDTHS[i]);
+                }
+            }
+        }
+        check(&STRIPS9);
+        check(&STRIPS11);
+    }
+
     fn noisy(rows: usize, cols: usize, seed: u64, slope: f64, sigma: f64) -> Vec<Complex<f32>> {
         let mut s = seed;
         (0..rows * cols)

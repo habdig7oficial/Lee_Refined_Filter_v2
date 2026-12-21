@@ -49,14 +49,12 @@ struct MParams {
     _p1: u32,
 };
 
+// the selection record of `refine_select` (select.wgsl)
 struct Out {
-    sector: u32,
-    window: u32,
+    win: u32, // sector | q0 << 8 | selected window << 16 | q* << 24
     pre_mag: f32,
     omni_h2: f32,
-    sel_window: u32,
     sel_mag: f32,
-    refined: u32,
 };
 
 // Filtered (lib::model::mmse::Filtered) in f32; count holds n (low 16 bits) and the candidate
@@ -226,6 +224,24 @@ fn revise(base: i32, w: i32, uc: vec2<f32>) -> f32 {
 }
 // END revise
 
+// Sigma-range sums of the MMSE window: n, sum d, sum d^2 and sum u_k over the points in range.
+struct Acc {
+    n: f32,
+    s: f32,
+    s2: f32,
+    cs: vec2<f32>,
+};
+
+// Adds point u_k to the sums if d = wrap(arg(u_k conj A) - alpha) lies in (lo, hi] (branch-free).
+fn acc_point(a: ptr<function, Acc>, uk: vec2<f32>, A: vec2<f32>, alpha: f32, lo: f32, hi: f32) {
+    let d = wrap(rel(uk, A) - alpha);
+    let keep = select(0.0, 1.0, d > lo && d <= hi);
+    (*a).n = (*a).n + keep;
+    (*a).s = (*a).s + keep * d;
+    (*a).s2 = (*a).s2 + keep * d * d;
+    (*a).cs = (*a).cs + keep * uk;
+}
+
 @compute @workgroup_size(16, 16)
 fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
     let c = g.x;
@@ -234,6 +250,7 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
         return;
     }
     let o = out[r * P.out_c + c];
+    let sel_window = (o.win >> 16u) & 0xffu;
     let e = P.e;
     let w = i32(P.cols);
     let base = i32(r + P.off + e) * w + i32(c + e);
@@ -272,15 +289,11 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
     let lo = delta - psi_xi;
     let hi = delta + psi_xi;
 
-    var n = 0.0;
-    var s = 0.0;
-    var s2 = 0.0;
-    var cs = vec2<f32>(0.0, 0.0);
     // the points: Omega, or strip q-hat of candidate width wi (0 without a rule)
     var wi = 0xffffu;
     var first = 0u;
     var len = M.omega_len;
-    if (o.sel_window < m) {
+    if (sel_window < m) {
         wi = 0u;
         if (M.has_rule == 1u) {
             var kk = 0.0;
@@ -289,19 +302,20 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
             }
             wi = pick(psi_xi, kk);
         }
-        first = mstart[wi * m + o.sel_window];
-        len = mstart[wi * m + o.sel_window + 1u] - first;
+        first = mstart[wi * m + sel_window];
+        len = mstart[wi * m + sel_window + 1u] - first;
     }
+    var ac = Acc(0.0, 0.0, 0.0, vec2<f32>(0.0, 0.0));
+    // BEGIN points (the host replaces this loop by a switch over `first` with constant offsets, `mmse_points`)
     for (var k = 0u; k < len; k = k + 1u) {
         let p = mlist[first + k];
-        let uk = u[u32(base + p.y * w + p.x)];
-        let d = wrap(rel(uk, A) - alpha);
-        let keep = select(0.0, 1.0, d > lo && d <= hi);
-        n = n + keep;
-        s = s + keep * d;
-        s2 = s2 + keep * d * d;
-        cs = cs + keep * uk;
+        acc_point(&ac, u[u32(base + p.y * w + p.x)], A, alpha, lo, hi);
     }
+    // END points
+    let n = ac.n;
+    let s = ac.s;
+    let s2 = ac.s2;
+    let cs = ac.cs;
 
     var res: FOut;
     if (n == 0.0) {

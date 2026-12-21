@@ -22,21 +22,30 @@ rustup component add rust-src           # once, only for pkg-threads (std rebuil
 python3 serve.py                        # http://localhost:8000/www/
 ```
 
-- **`pkg/`** runs on any page.
-- **`pkg-threads/`** needs `SharedArrayBuffer`, so the page must be *cross-origin isolated*: serve
-  it with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`
-  (`serve.py` does).
-- The demo (`www/index.html`) picks `pkg-threads/` when `crossOriginIsolated` is true.
+- **`pkg/`** runs on any page, on the main thread or in a worker.
+- **`pkg-threads/`** has three requirements:
+  - **Shared memory.** It needs `SharedArrayBuffer`, so the page must be *cross-origin isolated*:
+    serve it with `Cross-Origin-Opener-Policy: same-origin` and
+    `Cross-Origin-Embedder-Policy: require-corp` (`serve.py` does).
+  - **A worker.** Call it from a Web Worker, never from the main thread. The caller of a rayon
+    job waits for it, and a browser's main thread may not block (`Atomics.wait`). The demo
+    keeps `pkg/` on the main thread and sends CPU runs to `www/cpu_worker.js`.
+  - **Two build fixes,** both done by `build.sh`:
+    - **Linker flags:** the shared memory is requested explicitly (`--shared-memory`,
+      `--import-memory`, `--max-memory`, the TLS exports). `+atomics` alone left the memory
+      unshared, and the workers failed with "WebAssembly.Memory object could not be cloned".
+    - **Import patch:** wasm-bindgen-rayon's worker helper imports the package as `'../../..'`,
+      which only a bundler resolves. The script points it at `lee_filter.js`, so `pkg-threads/`
+      also works from a static server.
 
 WebGPU is available in Chrome / Edge 113+, Safari 26+ and Firefox 141+ (Windows, macOS).
 
 ## API
 
 ```js
-import init, { initGpu, initThreadPool, hasThreads, lee2020Filter, FilterOptions } from "./pkg/lee_filter.js";
+import init, { initGpu, lee2020Filter, FilterOptions } from "./pkg/lee_filter.js";
 
 await init();
-if (hasThreads()) await initThreadPool(navigator.hardwareConcurrency);   // pkg-threads only
 const gpu = await initGpu();            // true if WebGPU works
 
 const o = new FilterOptions();          // library defaults
@@ -44,12 +53,32 @@ o.looks = 4;                            // number of looks L (noise model)
 o.device = gpu ? "gpu" : "cpu";
 // o.size = 11; o.model = "lee"; o.width = 3.0; o.revise = 0; o.variant = "anchor";
 // o.coherence = Float32Array of rows * cols |rho| values (else the local estimate is used)
+// o.outputs = "phase";                 // only the phase (GPU: 4 instead of 16 bytes read back per centre)
 
 const r = await lee2020Filter(z, rows, cols, o);   // z: Float32Array, interleaved (re, im)
 r.rows, r.cols;                         // (rows - 2e) x (cols - 2e) centres, e = floor(N / 2)
-r.phase;                                // Float32Array, filtered phase in (-pi, pi]
+const phase = r.phase;                  // Float32Array, filtered phase in (-pi, pi]
 r.b, r.rho, r.count, r.width;           // MMSE weight, coherence used, pixels in range, strip width (0: Omega)
 r.device;                               // "gpu" or "cpu": what actually ran
+```
+
+- **Options:** `options` is required and only borrowed, so one `FilterOptions` can be reused and
+  changed between calls.
+- **Getters copy:** each array getter returns a **new copy** out of the wasm memory, so read it
+  once into a variable. `r.phase[i]` inside a loop copies the whole plane for every element.
+- **`lee2020FilterSync(z, rows, cols, o)`:** the same as `lee2020Filter` without a promise, for
+  `device = "cpu"` only (WebGPU must be awaited). It is meant for workers.
+- **Noise statistics:** the $(\psi_\xi, \sigma_v^2)$ tables are built once per number of looks
+  and then cached. Building one takes about 70 ms, which every call used to pay.
+
+Multi-threaded CPU, inside a worker:
+
+```js
+import init, { initThreadPool, lee2020FilterSync, FilterOptions } from "./pkg-threads/lee_filter.js";
+await init();
+await initThreadPool(navigator.hardwareConcurrency);
+const o = new FilterOptions(); o.device = "cpu"; o.looks = 4;
+const r = lee2020FilterSync(z, rows, cols, o);
 ```
 
 `FilterOptions` fields and defaults:
@@ -64,23 +93,71 @@ r.device;                               // "gpu" or "cpu": what actually ran
 | `variant` | `"complex"` | `"complex"`, `"anchor"`, `"literal"`, `"centre"` |
 | `centre` | `"revised"` | `"revised"`, `"observed"` |
 | `coherence` | none | `Float32Array` of $R \cdot C$ values |
+| `outputs` | `"all"` | `"all"`, `"phase"` (the other arrays are empty) |
 
 ## Tests
 
-```sh
-wasm-pack test --headless --chrome      # or --firefox
-```
-
-- `cpu_equals_the_library`: the binding's CPU result is bit-identical to calling `lib` directly
-  (adaptive and fixed width), and bad arguments throw.
-- `gpu_matches_cpu`: WebGPU against the CPU with the tolerance of the native GPU tests (phase
-  within $10^{-3}$ rad except at $\le 0.5\,\%$ near-tie centres). It is skipped when the headless
-  browser has no WebGPU.
-
-Headless browsers usually expose **no** WebGPU adapter (headless Firefox does not), so there the
-GPU test only logs that it was skipped. Deno implements WebGPU (Metal / Vulkan / DX12 underneath)
-and loads the same `pkg/`, so it checks the WebGPU path and times it outside a browser:
+Three checks, each covering what the others cannot reach:
 
 ```sh
-deno run --allow-read deno_check.js 2048    # WebGPU vs wasm CPU: share of centres > 1e-3 rad, times
+wasm-pack test --headless --firefox --release      # Rust tests in the browser (tests/web.rs)
+deno run --allow-read deno_check.js 2048           # WebGPU path, against the wasm CPU
+python3 browser_check.py 2048 [threads] [--sync]   # pkg-threads/ in headless Firefox
 ```
+
+**`tests/web.rs`** (8 tests):
+
+| test | what it checks |
+|---|---|
+| `defaults_are_the_librarys` | `new FilterOptions()` equals `lib`'s defaults |
+| `cpu_equals_the_library` | every field bit-identical to calling `lib` directly: all window sets, every MMSE variant, both centre values, revision 0 / 5, with and without a coherence raster |
+| `phase_only_output` | `outputs = "phase"` gives the same phase and empty other arrays |
+| `sync_equals_async` | `lee2020FilterSync` equals the promise, bit for bit; refuses `"gpu"` |
+| `results_are_consistent` | shapes and value ranges; images smaller than the window give an empty result |
+| `invalid_arguments_throw` | 14 kinds of bad argument throw instead of running |
+| `gpu_request_without_init_falls_back` | `"gpu"` without `initGpu()` runs on the CPU and reports it |
+| `gpu_matches_cpu` | WebGPU against the CPU in 6 configurations, with the native GPU tests' tolerance (phase within $10^{-3}$ rad except at $\le 0.5\,\%$ near-tie centres); skipped without a WebGPU adapter |
+
+**`deno_check.js`:**
+- **Why Deno:** headless browsers usually expose **no** WebGPU adapter (headless Firefox does not),
+  so there `gpu_matches_cpu` only logs that it was skipped. Deno implements WebGPU (on Metal /
+  Vulkan / DX12) and loads the same `pkg/`.
+- **What it checks:** the share of centres more than $10^{-3}$ rad from the CPU must stay
+  $\le 0.5\,\%$, in 6 configurations. It also checks that one options object can be reused.
+- **Output:** the times; exit status 1 on failure.
+
+**`browser_check.py`:**
+- **Why Firefox:** Deno cannot share WebAssembly memory with its workers, so `pkg-threads/` is
+  checked in a real browser.
+- **How:** it starts `serve.py` and geckodriver (from `PATH` or wasm-pack's cache), then opens
+  `tests/browser/threads.html` in headless Firefox through plain WebDriver HTTP. The page runs
+  `pkg/` and `pkg-threads/` in a module worker (`threads_worker.js`), checks that every output
+  is identical, and reports both times.
+- **Output:** the browser console goes to `browser_check.log`; exit status 1 on failure.
+
+## Measured (Apple M3 Pro, 2026-12-21)
+
+**CPU** (9×9 adaptive, all outputs, best of 3, headless Firefox, `browser_check.py`):
+
+| size | `pkg/` (1 thread) | `pkg-threads/` (11 threads) | speed-up |
+|---|---|---|---|
+| 512² | 159 ms | 31 ms | 5.1× |
+| 1024² | 630 ms | 124 ms | 5.1× |
+| 2048² | 2568 ms | 445 ms (435 ms with `lee2020FilterSync`) | 5.8× |
+
+The threaded results are bit-identical to the single-threaded ones.
+
+**WebGPU in Deno 2.9.5** (2048², `deno_check.js`; the CPU column is `pkg/` on 1 thread):
+
+| configuration | CPU | WebGPU | centres $> 10^{-3}$ rad off |
+|---|---|---|---|
+| default (vieira 9, adaptive) | 2741 ms | 56.1 ms | 35 of 4.16 M |
+| vieira 11 | 3076 ms | 62.3 ms | 20 of 4.15 M |
+| fixed $w = 3$ | 2302 ms | 55.0 ms | 34 of 4.16 M |
+| lee | 2468 ms | 52.3 ms | 22 of 4.15 M |
+| coherence raster | 2768 ms | 63.8 ms | 20 of 4.16 M |
+| phase only | 2700 ms | 39.1 ms | 35 of 4.16 M |
+
+On wasm the GPU processes the image as one band. Deno's latency of about 13 ms per readback
+costs more than overlapping bands would hide (`optimizations.md` §24). Natively the same filter
+takes 13.8 ms (phase only).

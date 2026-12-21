@@ -66,24 +66,32 @@
 <table id="times"><thead><tr><th>run</th><th>device</th><th>size</th><th>window</th><th>time</th></tr></thead><tbody></tbody></table>
 
 <script type="module">
-// The threaded build needs SharedArrayBuffer, i.e. a cross-origin-isolated page (serve.py).
-const threaded = self.crossOriginIsolated;
-const pkg = threaded ? "../pkg-threads/lee_filter.js" : "../pkg/lee_filter.js";
-let mod;
-try {
-  mod = await import(pkg);
-} catch (e) {
-  mod = await import("../pkg/lee_filter.js"); // pkg-threads not built
-}
+// The main thread uses pkg/ (WebGPU, or the CPU on 1 thread). On a cross-origin-isolated page
+// (serve.py), CPU runs go to a worker holding pkg-threads/ (rayon on Web Workers): the threaded
+// build must not run on the main thread, which may not block.
+const mod = await import("../pkg/lee_filter.js");
 await mod.default();
-let threads = 1;
-if (mod.hasThreads()) {
-  threads = navigator.hardwareConcurrency || 4;
-  await mod.initThreadPool(threads);
+let cpuWorker = null, threads = 1;
+if (self.crossOriginIsolated) {
+  try {
+    const w = new Worker(new URL("./cpu_worker.js", import.meta.url), { type: "module" });
+    threads = await new Promise((ok, fail) => {
+      w.onmessage = ({ data }) => data.ready ? ok(data.threads) : fail(data.error);
+      w.onerror = (e) => fail(e.message);
+    });
+    cpuWorker = w;
+  } catch (e) {
+    console.warn("pkg-threads unavailable, CPU on 1 thread:", e);
+  }
 }
+// one request at a time (the Run button is disabled while running)
+const cpuThreaded = (z, rows, cols, options) => new Promise((ok, fail) => {
+  cpuWorker.onmessage = ({ data }) => data.error ? fail(new Error(data.error)) : ok(data);
+  cpuWorker.postMessage({ z, rows, cols, options });
+});
 const gpu = await mod.initGpu();
 const $ = (id) => document.getElementById(id);
-$("env").textContent = `WebGPU: ${gpu ? mod.gpuAdapter() || "yes" : "unavailable"} · CPU: ${mod.hasThreads() ? threads + " threads" : "1 thread"}`;
+$("env").textContent = `WebGPU: ${gpu ? mod.gpuAdapter() || "yes" : "unavailable"} · CPU: ${cpuWorker ? threads + " threads (worker)" : "1 thread"}`;
 if (!gpu) { $("device").value = "cpu"; $("device").options[0].disabled = true; }
 for (const w of mod.supportedWidths()) $("width").add(new Option(`w = ${w}`, w));
 $("source").onchange = () => { $("file").disabled = $("source").value !== "file"; };
@@ -153,7 +161,9 @@ $("run").onclick = async () => {
     o.device = $("device").value; o.looks = looks; o.model = model; o.size = Number(size);
     if ($("width").value && model === "vieira") o.width = Number($("width").value);
     const t = performance.now();
-    const r = await mod.lee2020Filter(input.z, input.rows, input.cols, o);
+    const r = o.device === "cpu" && cpuWorker
+      ? await cpuThreaded(input.z, input.rows, input.cols, { looks, model, size: Number(size), width: o.width })
+      : await mod.lee2020Filter(input.z, input.rows, input.cols, o);
     const ms = performance.now() - t;
     draw($("filtered"), r.phase, r.rows, r.cols);
     $("fcap").textContent = `filtered phase (${r.rows}×${r.cols} centres)`;
