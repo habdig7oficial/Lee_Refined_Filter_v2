@@ -37,7 +37,7 @@ end-to-end numbers are in [Current timings](#current-timings).
 | 14 | Centre excluded by $T_{idw}(0) = 0$ | `cck::idw_table` | no centre test in the IDW loop | exact |
 | 15 | Burn IDW by shifted slices (not `unfold4d`) *(Burn removed)* | was `parallel::sar_filter_burn_core` | Burn 3.74 s → 0.885 s (−76 %) | same arithmetic |
 | 16 | Coarse map kept on the device | `gpu/select.wgsl` | no readback between coarse step, IDW and selection | identical |
-| 17 | Noise tables instead of per-pixel integration | `noise::NoiseTable` | $(\psi_\xi, \sigma_v^2)$ per pixel: 159 µs → 27 ns (≈ 5900×); one-off build 3–23 ms | $\le 10^{-6}$ rad / $10^{-5}$ rel. interpolation error |
+| 17 | Noise tables instead of per-pixel integration | `noise::NoiseTable` | $(\psi_\xi, \sigma_v^2)$ per pixel: 159 µs → 27 ns (≈ 5900×); one-off build 19–36 ms at the default $n = 1024$ (6–11 ms at 256) | $\le 2.1 \cdot 10^{-10}$ rad / $1.6 \cdot 10^{-10}$ rel. at $n = 1024$ (fourth-order slopes, 28) |
 | 18 | Lee pdf via the connection formula | `noise::lee` | $O(L)$ terms in every regime, no overflow for any $L$, no tail cancellation | more accurate than the direct formula |
 | 19 | Revised centre: sorter chosen by measurement, $O(n)$ selection for large windows | `model::lee::revise` | 3×3: network 56 ms vs Rust `sort` 66 ms (1024², 1 thread); 11×11: select 541 ms vs `sort` 1111 ms | network bit-identical; select $\le 10^{-14}$ |
 | 22 | GPU host: async core, buffer pool, planar output | `gpu::bands`, `Gpu::take`, `mmse.wgsl` | full filter gpu 2048²: 74.9 → 45.0 ms (adaptive 9×9; 41.9 ms phase only) | identical results (tested) |
@@ -45,6 +45,8 @@ end-to-end numbers are in [Current timings](#current-timings).
 | 24 | GPU: strips compiled in, band overlap, packed record | `mmse_points`, `bands` | phase only end to end 18.0 → 13.8 ms (2048²), 5.6 → 4.2 ms (1024²); the adaptive strip switches were reverted in 27 | |
 | 25 | CPU: precomputed offsets, IDW lanes, 25-comparator network | `mmse::Offsets`, `coarse::AtomOffsets`, `select::WinOffsets`, `refine_soa_lanes`, `revise::NET9` | CPU stage sum 396 → 293 ms (rayon) | bit-identical |
 | 26 | WebAssembly: cached noise table, one GPU band, threads | `binds/wasm` | WebGPU (Deno) 2048²: 174 → 55 ms; CPU 11 threads 445 ms vs 2568 ms on 1 | CPU bit-identical to `lib`; GPU as native |
+| 28 | Finer noise table: $n$ configurable, 1024 by default, fourth-order slopes | `noise::table`, `NoiseConfig::table_size` | build 6.9 → 25 ms native, 71 → 281 ms wasm ($L = 4$, once per setting); filter time unchanged (±1.5 %) on every architecture; 256 kept for the $f_{32}$ GPU | interpolation error $4 \cdot 10^{-6}$ → $2 \cdot 10^{-10}$ rad |
+| 29 | Double-$f_{32}$ (df64) GPU kernels, default | `gpu/df64.wgsl`, `select_df64.wgsl`, `mmse_df64.wgsl` | 2048², phase only: 26.2 → 87.0 ms on Metal (3.3×), 40 → 405 ms on WebGPU in Deno (≈ 10×); f32 path unchanged (15.2 ms `gpu_profile`, as before) | median $\vert\Delta\hat\psi\vert$ $7 \cdot 10^{-8}$ → $3 \cdot 10^{-15}$ rad; 0 instead of 13 centres off by $\gt 10^{-3}$ |
 | 27 | GPU on real interferograms: generic strip loops instead of generated switches | `select.wgsl`, `gpu::mmse_points` | swiss_alps 96 Mpx: 1141 → 426 ms; Sentinel-1 2048² crop 44.6 → 20.1 ms (phase only, coherence raster); synthetic 2048² 13.8 → 15.3 ms | adaptive MMSE sums back in list order (tested) |
 
 Tried and dropped or neutral: see [Tried, not kept](#tried-not-kept).
@@ -631,6 +633,41 @@ The coherence raster costs about 3 ms per 4 Mpx over the local estimate: it is c
 $f\_{64}$ and uploaded with the image. On the GPU the full filter runs 16–18× faster than
 the rayon CPU on real data.
 
+## 28. Finer noise table
+
+The table's size $n$ is now a setting (`NoiseConfig::table_size`, Python `table_size=`, WASM
+`tableSize`). By default it is 1024, and 256 (`table::GPU_F32_N`) when the table feeds the
+plain $f_{32}$ GPU, whose own rounding (about $6 \cdot 10^{-8}$) would hide the finer grid.
+
+Measuring the error on dense samples inside each interval, rather than at interval midpoints,
+showed that the central second-order slopes gave an $O(h^3)$ error (it vanishes at midpoints,
+so the first tests missed it). Fourth-order central slopes, with the same Fritsch–Carlson
+limiter and second-order slopes at the two ends, give $O(h^4)$:
+
+| $n$ | $\psi_\xi$ (rad) | $\sigma_v^2$ (rel.) | build ($L = 1$ / 4 / 16) |
+|---|---|---|---|
+| 256 | $5.5 \cdot 10^{-8}$ | $3.7 \cdot 10^{-8}$ | 5.7 / 6.9 / 11.1 ms |
+| 1024 | $2.1 \cdot 10^{-10}$ | $1.6 \cdot 10^{-10}$ | 19.4 / 27.1 / 35.8 ms |
+| 4096 | $8.7 \cdot 10^{-13}$ | $2.4 \cdot 10^{-12}$ | 78.4 / 104 / 143 ms |
+
+## 29. Double-$f_{32}$ GPU arithmetic
+
+Each value on the GPU can be carried as an unevaluated pair $x_h + x_l$ of $f_{32}$ ("df64",
+about 48 significant bits), on TwoSum / TwoProd. The design (fast-math guard, self-test,
+absolute df64 phases) is in the `gpu` module docs, *Precision*; the cost per architecture is
+in [`precision.md`](precision.md). Three modes, chosen per context or per call:
+
+| 2048², phase only, M3 Pro (Metal) | f32 | df64-sums | **df64 (default)** |
+|---|---|---|---|
+| end to end | 26.2 ms | 60.1 ms | 87.0 ms |
+| median $\vert\Delta\hat\psi\vert$ vs CPU | $6.7 \cdot 10^{-8}$ | $2.4 \cdot 10^{-8}$ | $2.7 \cdot 10^{-15}$ |
+| centres off by $\gt 10^{-3}$ rad | 13 | 9 | 0 |
+
+Per pass (`gpu_profile`, `PRECISION=`): the coarse atom sums are about 10× their $f_{32}$
+time, `refine_select` and `mmse` 4–5×. In `df64` the CPU's $\arg z$ became the limit, so the
+CPU now computes $\arg z$, $\cos$ and $\sin$ in $f_{64}$ for $f_{32}$ input as well (before, an
+$f_{32}$ `atan2` capped the agreement at $1.6 \cdot 10^{-8}$).
+
 ## Current timings
 
 End to end at 2048² (Criterion), including the IDW refinement (Step 1):
@@ -696,6 +733,13 @@ versions. Sections 4 and 15 are kept as a record of what was measured.
 - **CPU IDW, `f32` weights:** the weights do not need $f_{64}$ for a decision rounded to 20
   windows; `f32` would double the SIMD width. This changes results at rounding near-ties, so it
   is a trade-off against bit-identity with the current `f64` path.
+- **df64 sums as 64-bit fixed point:** the phasor sums (coarse atoms, $\Omega$, strips) add
+  numbers in $[-1, 1]$; scaled by $2^{40}$ and accumulated as pairs of `u32` with carry they
+  would be exact and order-independent, and cheaper than TwoSum (3 integer operations instead
+  of 6 floating ones with guards). Not tried.
+- **df64 on WebGPU in Deno is ≈ 10× $f_{32}$, against 3.3× natively** on the same GPU, with
+  the self-test passing with `fma`; the cause (bounds checks, naga's loop bounding, or other
+  compile options in Deno's wgpu) is not yet known.
 - **Revised centre, 3×3:** a network that only produces ranks 3 and 7 (and the middle sum) would
   need fewer than the 25 comparators now used (25).
 - **CPU layout:** split real and imaginary parts into separate arrays for SIMD, still in

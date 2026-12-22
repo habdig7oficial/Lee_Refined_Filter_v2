@@ -29,7 +29,8 @@
 //! # Passes
 //!
 //! For a band of input rows (see [Tiling](#tiling)), with $z$ uploaded once as
-//! $(\Re z, \Im z) \in f\_{32}^2$:
+//! $(\Re z, \Im z) \in f\_{32}^2$ (as df64 pairs in the df64 modes, see [Precision](#precision);
+//! the passes below describe the $f\_{32}$ kernels, the df64 ones follow the same steps):
 //!
 //! 1. **`phasor`**, one invocation per pixel: $e^{j\psi}$ is computed **on the device**,
 //!
@@ -109,9 +110,12 @@
 //!    $\hat\psi\_x = \operatorname{wrap}(\varphi\_0 + m + b \operatorname{wrap}(\psi\_c - m))$.
 //!
 //! **Agreement with the CPU** (tests: 4 variants × 2 centre values × 3 window sets, near-uniform
-//! noise, every revision side, coherence raster): median $\vert\Delta\hat\psi\vert \approx 6 \times 10^{-8}$
-//! rad and **no** centre off by more than $10^{-3}$ rad on the test images; on a 2048² image
-//! 16 of 4.2 M centres (selection or range-boundary near-ties) were.
+//! noise, every revision side, coherence raster): in $f\_{32}$ the median
+//! $\vert\Delta\hat\psi\vert \approx 6 \times 10^{-8}$ rad and **no** centre off by more than
+//! $10^{-3}$ rad on the test images; on a 2048² image 16 of 4.2 M centres (selection or
+//! range-boundary near-ties) were. In the default df64 mode the median is
+//! $\approx 3 \times 10^{-15}$ rad, the maximum $\lesssim 3 \times 10^{-13}$, and no decision differs
+//! (see [Precision](#precision)).
 //!
 //! **Pitfall found on the way:** $\arg(u\_c \bar u\_c)$ is not exactly $0$ on the GPU: the
 //! compiler fuses $y x - x y$ into an `fma`, leaving a $\pm 10^{-8}$ residual that moved the
@@ -119,13 +123,67 @@
 //! $d\_c$ is therefore set to $0$ explicitly.
 //!
 //! **Cost:** see [Performance notes](#performance-notes). At 2048² (vieira 9×9, adaptive
-//! width, phase only) the whole call takes about 15 ms on synthetic fringes and about 21 ms on
-//! real interferograms, versus about 300 ms for the rayon CPU filter.
+//! width, phase only) the whole call takes about 15 ms in $f\_{32}$ on synthetic fringes and
+//! about 21 ms on real interferograms, about 85 ms in the default df64, versus about 300–370 ms
+//! for the rayon CPU filter.
 //!
 //! # Precision
 //!
-//! The GPU computes in $f\_{32}$ (most GPUs, Metal included, have no $f\_{64}$); the CPU paths
-//! stay in $f\_{64}$. The algorithm and the summation order are the same, so the only
+//! Most GPUs (Metal included, and WebGPU everywhere) have no $f\_{64}$, while the CPU paths are
+//! $f\_{64}$. The kernels come in three arithmetics ([`GpuPrecision`], set per context with
+//! [`Gpu::set_precision`] or per call with the `*_with_precision` functions):
+//!
+//! | mode | what is df64 | median $\vert\Delta\hat\psi\vert$ | off by $\gt 10^{-3}$ (2048²) | time, 2048² (M3 Pro) |
+//! |---|---|---|---|---|
+//! | `F32` | nothing | $7 \times 10^{-8}$ | 13 of 4.2 M | 26.2 ms |
+//! | `Df64Sums` | the input, phasors, every sum, comparison and the result | $2.4 \times 10^{-8}$ | 9 | 60.1 ms (2.3×) |
+//! | `Df64Full` (default) | everything, the per-point angles included | $2.7 \times 10^{-15}$ | 0 | 87.0 ms (3.3×) |
+//!
+//! (vieira 9×9, adaptive width, phase only, end to end, `app/examples/precision_bench.rs`; the
+//! rayon CPU filter takes 342 ms. Per architecture, WebGPU included, see `precision.md`.)
+//!
+//! **df64.** A value is an unevaluated pair $x = x\_h + x\_l$ of $f\_{32}$ with
+//! $\vert x\_l \vert \le \tfrac12 \operatorname{ulp}(x\_h)$, about 48 significant bits (the exponent range
+//! stays that of $f\_{32}$). The operations ([`df64`], `df64.wgsl`) are built on the error-free
+//! transforms
+//!
+//! $$s + e = a + b \\;\text{(TwoSum: } s = a \oplus b,\\ \beta = s \ominus a,\\ e = (a \ominus (s \ominus \beta)) \oplus (b \ominus \beta)\text{)},
+//!   \qquad p + e = a b \\;\text{(TwoProd: } p = a \otimes b,\\ e = \operatorname{fma}(a, b, -p)\text{)},$$
+//!
+//! with a Dekker / Veltkamp split ($2^{12} + 1$) when `fma` is not fused on the device. Division
+//! and square root take one Newton step on the $f\_{32}$ estimate. Angles: $\operatorname{atan2}$
+//! is the $f\_{32}$ estimate $\theta\_0$ plus one correction,
+//! $\theta = \theta\_0 + \frac{y \cos\theta\_0 - x \sin\theta\_0}{x \cos\theta\_0 + y \sin\theta\_0}$, with
+//! $\sin$ / $\cos$ from a df64 Taylor series after a reduction by $\pi/2$; $\arcsin\rho = \operatorname{atan2}(\rho, \sqrt{1 - \rho^2})$
+//! for the table index. The df64 kernels take the phases as absolute values
+//! $\psi\_k = \operatorname{atan2}(\Im u\_k, \Re u\_k)$, computed once per pixel in the phasor pass,
+//! and wrap their differences, as the CPU does (the $f\_{32}$ kernels instead stay relative to
+//! a phasor, step 3 of the MMSE pass). The result comes back as two planes,
+//! [`FilteredPlanes::phase`] $= x\_h$ and [`FilteredPlanes::phase_lo`] $= x\_l$
+//! ([`FilteredPlanes::phase_f64`] joins them). The noise table goes up as hi / lo pairs of its
+//! $f\_{64}$ values, so it limits nothing: $n = 1024$ by default, 256 in $f\_{32}$
+//! ([`NoiseConfig::resolved_table_size`](crate::noise::NoiseConfig::resolved_table_size)).
+//!
+//! **Fast math.** wgpu compiles Metal shaders with fast math on, which may simplify
+//! $(a \oplus b) \ominus a$ to $b$ and so turn $e$ into $0$. Every operand of the transforms is
+//! passed through `opq(x)` = `bitcast<f32>(bitcast<u32>(x) ^ zero)`, where `zero` is a uniform that
+//! is $0$ at run time: the compiler cannot prove the identity and keeps the operations (without
+//! it the self-test fails on Metal, square root off by $10^{-13}$ instead of $10^{-16}$).
+//!
+//! **Self-test.** Before the first df64 run on a device ([`Gpu::df64_check`]) a small kernel
+//! evaluates TwoSum and TwoProd (which must be exact) and the division, square root,
+//! $\operatorname{atan2}$, $\sin$, $\cos$ on hard inputs, against $f\_{64}$ on the host (within
+//! $10^{-13}$, $10^{-14}$ for the angles), first with `fma`, then with the split. If both fail,
+//! the default df64 runs in $f\_{32}$ instead ([`Gpu::effective_precision`];
+//! [`FilteredPlanes::precision`] tells) and an explicit df64 request is an error
+//! ([`GpuError::Df64Unsupported`]).
+//!
+//! **What remains in `Df64Sums`.** Its per-point angles (range test, revision ranks, fringe
+//! rate, IDW weights) are $f\_{32}$, so its median is still $\approx 10^{-8}$ and it keeps most
+//! near-tie differences, at two thirds of the full cost: it is a weak middle point, kept for
+//! comparison.
+//!
+//! **In $f\_{32}$** the algorithm and the summation order are those of the CPU, so the only
 //! difference is rounding:
 //!
 //! * the phasor differs by $\lesssim 10^{-7}$ per component;
@@ -202,7 +260,10 @@
 //!   Metal / Vulkan / DX12 and on WebGPU, and a different API cannot reduce transfer time.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+pub mod df64;
+pub use df64::{Df64Check, GpuPrecision};
 
 use ndarray::Array2;
 use num_complex::Complex;
@@ -223,6 +284,9 @@ use crate::model::windows::{IdwAngle, WindowSet};
 const SHADER: &str = include_str!("select.wgsl");
 /// WGSL source of the MMSE pass, with placeholders `__KREV__` / `__NREV__` for the revision side.
 const MMSE_SHADER: &str = include_str!("mmse.wgsl");
+/// df64 versions of the two shaders (`__FULL__` for the mode; the library `df64.wgsl` prepended).
+const SHADER_DF: &str = include_str!("select_df64.wgsl");
+const MMSE_SHADER_DF: &str = include_str!("mmse_df64.wgsl");
 /// Revision sides with a compiled MMSE pipeline: 0 (none) and [`REVISE_SIZES`].
 const KREVS: [usize; 6] = [0, 3, 5, 7, 9, 11];
 /// Target output rows per band ([`bands`]): with two bands in flight, the host's upload, encoding
@@ -244,6 +308,30 @@ const MAX_GROUPS: u32 = 65535;
 const OUT_BYTES: u64 = 16;
 /// Bytes of one coarse-map record (`Coarse` in the shader), kept on the device: 4 × 4.
 const COARSE_BYTES: u64 = 16;
+/// The same records in the df64 shaders: selection 4 + 4 + 3 × 8, coarse 4 + 4 + 2 × 8.
+const OUT_BYTES_DF: u64 = 32;
+const COARSE_BYTES_DF: u64 = 24;
+
+/// Per-precision record and element sizes (bytes) of the band buffers.
+#[derive(Clone, Copy)]
+struct Sizes {
+    z: u64,
+    u: u64,
+    psi: u64,
+    coarse: u64,
+    out: u64,
+    rmax: u64,
+}
+
+impl Sizes {
+    const fn of(df: bool) -> Self {
+        if df {
+            Self { z: 16, u: 16, psi: 8, coarse: COARSE_BYTES_DF, out: OUT_BYTES_DF, rmax: 8 }
+        } else {
+            Self { z: 8, u: 8, psi: 0, coarse: COARSE_BYTES, out: OUT_BYTES, rmax: 4 }
+        }
+    }
+}
 
 /// Error creating the GPU context.
 #[derive(Debug)]
@@ -252,6 +340,9 @@ pub enum GpuError {
     NoAdapter(String),
     /// The adapter refused to create a device.
     NoDevice(String),
+    /// A df64 precision was requested, but the device failed the df64 self-test
+    /// ([`df64`]); the reason of each variant tried.
+    Df64Unsupported(String),
 }
 
 impl std::fmt::Display for GpuError {
@@ -259,6 +350,7 @@ impl std::fmt::Display for GpuError {
         match self {
             GpuError::NoAdapter(e) => write!(f, "no GPU adapter: {e}"),
             GpuError::NoDevice(e) => write!(f, "GPU device request failed: {e}"),
+            GpuError::Df64Unsupported(e) => write!(f, "double-f32 arithmetic fails its self-test on this device: {e}"),
         }
     }
 }
@@ -337,6 +429,13 @@ pub struct Gpu {
     /// Largest storage buffer, bytes (min of the binding and buffer size limits).
     max_buffer: u64,
     adapter: String,
+    /// Requested [`GpuPrecision`] ([`GpuPrecision::code`]) and whether it was set explicitly.
+    precision: AtomicU8,
+    explicit: AtomicBool,
+    /// Result of the df64 self-test, run on first use of a df64 mode.
+    df64: std::sync::Mutex<Option<Df64Check>>,
+    /// df64 `phasor` and `max_rows` per (mode, fma), compiled on first use.
+    df_base: std::sync::Mutex<Vec<((u8, bool), [wgpu::ComputePipeline; 2])>>,
 }
 
 impl std::fmt::Debug for Gpu {
@@ -390,7 +489,7 @@ impl Gpu {
         };
         let (phasor, max_rows) = (pipeline("phasor"), pipeline("max_rows"));
         let max_buffer = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        Ok(Self { device, queue, phasor, set_gen: Default::default(), max_rows, pool: Default::default(), mmse: Default::default(), max_buffer, adapter: adapter.get_info().name })
+        Ok(Self { device, queue, phasor, set_gen: Default::default(), max_rows, pool: Default::default(), mmse: Default::default(), max_buffer, adapter: adapter.get_info().name, precision: AtomicU8::new(GpuPrecision::default().code()), explicit: AtomicBool::new(false), df64: Default::default(), df_base: Default::default() })
     }
 
     /// A buffer of at least `size` bytes with exactly `usage`: the smallest fitting one of the
@@ -422,10 +521,130 @@ impl Gpu {
         &self.adapter
     }
 
+    /// Backend of the adapter (`"metal"`, `"vulkan"`, `"dx12"`, `"browser-webgpu"`, ...).
+    pub fn backend(&self) -> String {
+        format!("{:?}", self.device.adapter_info().backend).to_lowercase()
+    }
+
+    /// The df64 self-test ([`df64`]), run once and cached. Blocking wrapper of
+    /// [`Self::df64_check_async`] (native only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn df64_check(&self) -> Df64Check {
+        block_on(self.df64_check_async())
+    }
+
+    /// [`Self::df64_check`] as a future.
+    pub async fn df64_check_async(&self) -> Df64Check {
+        if let Some(c) = self.df64.lock().unwrap().clone() {
+            return c;
+        }
+        let c = df64::check(&self.device, &self.queue).await;
+        *self.df64.lock().unwrap() = Some(c.clone());
+        c
+    }
+
+    /// Whether df64 passes its self-test on this device (native only; see [`Self::df64_check_async`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn df64_supported(&self) -> bool {
+        matches!(self.df64_check(), Df64Check::Ok { .. })
+    }
+
+    /// Sets the arithmetic of the following calls ([`GpuPrecision`]; default
+    /// [`GpuPrecision::Df64Full`]). A df64 mode first runs the self-test ([`Self::df64_check`]):
+    /// if the device fails it, the setting is unchanged and the error is returned. Without a
+    /// call, the default df64 falls back to $f\_{32}$ on such a device
+    /// ([`Self::effective_precision`]). Blocking wrapper of [`Self::set_precision_async`] (native only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_precision(&self, p: GpuPrecision) -> Result<(), GpuError> {
+        block_on(self.set_precision_async(p))
+    }
+
+    /// [`Self::set_precision`] as a future.
+    pub async fn set_precision_async(&self, p: GpuPrecision) -> Result<(), GpuError> {
+        if p.is_df64()
+            && let Df64Check::Failed(e) = self.df64_check_async().await
+        {
+            return Err(GpuError::Df64Unsupported(e));
+        }
+        self.precision.store(p.code(), Ordering::Relaxed);
+        self.explicit.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The requested precision ([`Self::set_precision`], or the default).
+    pub fn precision(&self) -> GpuPrecision {
+        GpuPrecision::from_code(self.precision.load(Ordering::Relaxed))
+    }
+
+    /// Whether the precision was set with [`Self::set_precision`] (else it is the default).
+    pub fn precision_is_explicit(&self) -> bool {
+        self.explicit.load(Ordering::Relaxed)
+    }
+
+    /// The precision the kernels use and whether TwoProd uses `fma`: the requested one, or
+    /// $f\_{32}$ when the default df64 fails the self-test on this device (an explicit df64 request
+    /// was checked by [`Self::set_precision`]).
+    pub async fn effective_precision_async(&self) -> (GpuPrecision, bool) {
+        self.resolve(None).await
+    }
+
+    /// `p` (or the context's precision), with $f\_{32}$ if df64 fails the self-test, and the fma flag.
+    async fn resolve(&self, p: Option<GpuPrecision>) -> (GpuPrecision, bool) {
+        let p = p.unwrap_or_else(|| self.precision());
+        if !p.is_df64() {
+            return (p, true);
+        }
+        match self.df64_check_async().await {
+            Df64Check::Ok { fma } => (p, fma),
+            Df64Check::Failed(_) => (GpuPrecision::F32, true),
+        }
+    }
+
+    /// Blocking [`Self::effective_precision_async`] (native only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn effective_precision(&self) -> GpuPrecision {
+        block_on(self.effective_precision_async()).0
+    }
+
+    /// A compute pipeline for entry point `entry` of WGSL `src`.
+    fn compile(&self, label: &'static str, src: String, entries: &[&str]) -> Vec<wgpu::ComputePipeline> {
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
+        entries
+            .iter()
+            .map(|entry| {
+                self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+            .collect()
+    }
+
+    /// `phasor` and `max_rows` for `prec` ($f\_{32}$: compiled at creation).
+    fn base_pipelines(&self, prec: GpuPrecision, fma: bool) -> [wgpu::ComputePipeline; 2] {
+        if !prec.is_df64() {
+            return [self.phasor.clone(), self.max_rows.clone()];
+        }
+        let key = (prec.code(), fma);
+        let mut cache = self.df_base.lock().unwrap();
+        if let Some((_, p)) = cache.iter().find(|(k, _)| *k == key) {
+            return p.clone();
+        }
+        let v = self.compile("select_df64.wgsl", df_source(SHADER_DF, prec, fma), &["phasor", "max_rows"]);
+        let p = [v[0].clone(), v[1].clone()];
+        cache.push((key, p.clone()));
+        p
+    }
+
     /// `coarse_step` and `refine_select` for the window set of `lists` (side $2e + 1$), compiled
     /// with its atoms and IDW weights on first use and cached.
-    fn set_pipelines(&self, lists: &Lists, e: usize) -> [wgpu::ComputePipeline; 2] {
-        let key: Vec<i32> = std::iter::once(e as i32)
+    fn set_pipelines(&self, lists: &Lists, e: usize, prec: GpuPrecision, fma: bool) -> [wgpu::ComputePipeline; 2] {
+        let key: Vec<i32> = [prec.code() as i32, fma as i32, e as i32]
+            .into_iter()
             .chain(lists.atom_start.iter().map(|&v| v as i32))
             .chain(lists.atoms.iter().copied())
             .chain(lists.idw.iter().map(|v| v.to_bits() as i32))
@@ -438,6 +657,14 @@ impl Gpu {
             let (a, b) = (src.find(begin).unwrap(), src.find(end).unwrap());
             format!("{}{}{}", &src[..a], code, &src[b..])
         };
+        if prec.is_df64() {
+            let src = splice(SHADER_DF, "    // BEGIN atoms", "    // END atoms", &coarse_atoms_df(lists));
+            let src = splice(&src, "    // BEGIN idw", "    // END idw", &refine_idw_df(lists, e));
+            let v = self.compile("select_df64.wgsl (window set)", df_source(&src, prec, fma), &["coarse_step", "refine_select"]);
+            let p = [v[0].clone(), v[1].clone()];
+            cache.push((key, p.clone()));
+            return p;
+        }
         let src = splice(SHADER, "    // BEGIN atoms", "    // END atoms", &coarse_atoms(lists));
         let src = splice(&src, "    // BEGIN idw", "    // END idw", &refine_idw(lists, e));
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("select.wgsl (window set)"), source: wgpu::ShaderSource::Wgsl(src.into()) });
@@ -459,12 +686,24 @@ impl Gpu {
     /// The MMSE pipelines (`mmse`, `fringe_rows`) for revision side `k` (0: none) and the MMSE
     /// point lists `mlist` / `mstart`, compiled with `__KREV__` $= K$, the revision network
     /// ($K \le 5$) and the strips as constant offsets (`mmse_points`) on first use and cached.
-    fn mmse_pipeline(&self, k: usize, mlist: &[i32], mstart: &[u32], m: usize) -> (wgpu::ComputePipeline, wgpu::ComputePipeline) {
+    fn mmse_pipeline(&self, k: usize, mlist: &[i32], mstart: &[u32], m: usize, prec: GpuPrecision, fma: bool) -> (wgpu::ComputePipeline, wgpu::ComputePipeline) {
         assert!(KREVS.contains(&k), "unsupported revision side");
-        let key: Vec<i32> = [k as i32, mstart.len() as i32].into_iter().chain(mstart.iter().map(|&v| v as i32)).chain(mlist.iter().copied()).collect();
+        let key: Vec<i32> = [prec.code() as i32, fma as i32, k as i32, mstart.len() as i32].into_iter().chain(mstart.iter().map(|&v| v as i32)).chain(mlist.iter().copied()).collect();
         let mut cache = self.mmse.lock().unwrap();
         if let Some((_, p)) = cache.iter().find(|(kk, _)| *kk == key) {
             return p.clone();
+        }
+        if prec.is_df64() {
+            // the generic strip loop (no `mmse_points`): see the module docs
+            let mut src = MMSE_SHADER_DF.replace("__KREV__", &k.to_string()).replace("__NREV__", &(k * k).max(1).to_string());
+            if k == 3 || k == 5 {
+                let (a, b) = (src.find("// BEGIN revise").unwrap(), src.find("// END revise").unwrap());
+                src.replace_range(a..b, &revise_network_df(k, prec == GpuPrecision::Df64Full));
+            }
+            let v = self.compile("mmse_df64.wgsl", df_source(&src, prec, fma), &["mmse", "fringe_rows"]);
+            let p = (v[0].clone(), v[1].clone());
+            cache.push((key, p.clone()));
+            return p;
         }
         let mut src = MMSE_SHADER.replace("__KREV__", &k.to_string()).replace("__NREV__", &(k * k).max(1).to_string());
         if k == 3 || k == 5 {
@@ -492,13 +731,15 @@ impl Gpu {
     }
 
     /// Output rows per band so that every buffer of the band fits [`Self::max_buffer`]:
-    /// $8 (h + 4e)\\,C \le L$ (input and phasor), $16 (h + 2e)(C - 2e) \le L$ (coarse map) and
-    /// $16\\, h\\, (C - 2e) \le L$ (output).
-    fn band_rows(&self, cols: usize, out_c: usize, e: usize) -> usize {
+    /// $b\_z (h + 4e)\\,C \le L$ (input and phasor), $b\_c (h + 2e)(C - 2e) \le L$ (coarse map) and
+    /// $b\_o\\, h\\, (C - 2e) \le L$ (output), with the record sizes $b$ of the requested precision
+    /// ($f\_{32}$: 8, 16, 16; df64: 16, 24, 32).
+    fn band_rows(&self, cols: usize, out_c: usize, e: usize, prec: Option<GpuPrecision>) -> usize {
+        let sz = Sizes::of(prec.unwrap_or_else(|| self.precision()).is_df64());
         let l = self.max_buffer as usize;
-        let by_in = (l / (8 * cols.max(1))).saturating_sub(4 * e);
-        let by_coarse = (l / (COARSE_BYTES as usize * out_c.max(1))).saturating_sub(2 * e);
-        let by_out = l / (OUT_BYTES as usize * out_c.max(1));
+        let by_in = (l / (sz.z as usize * cols.max(1))).saturating_sub(4 * e);
+        let by_coarse = (l / (sz.coarse as usize * out_c.max(1))).saturating_sub(2 * e);
+        let by_out = l / (sz.out as usize * out_c.max(1));
         by_in.min(by_coarse).min(by_out).max(1)
     }
 }
@@ -644,6 +885,121 @@ fn revise_network(k: usize) -> String {
     w
 }
 
+/// A df64 shader: the library ([`df64::library`], `fma` for TwoProd) followed by `src` with
+/// `__FULL__` set for `prec`.
+fn df_source(src: &str, prec: GpuPrecision, fma: bool) -> String {
+    let full = if prec == GpuPrecision::Df64Full { "true" } else { "false" };
+    format!("{}\n{}", df64::library(fma), src.replace("__FULL__", full))
+}
+
+/// [`coarse_atoms`] for `select_df64.wgsl`: the same sums in the same order, as df64 complex
+/// additions.
+fn coarse_atoms_df(lists: &Lists) -> String {
+    use std::fmt::Write;
+    let mut w = String::from("    // generated by gpu::coarse_atoms_df\n");
+    for m in 1..ATOM_MASKS {
+        let (a0, a1) = (lists.atom_start[m] as usize, lists.atom_start[m + 1] as usize);
+        if a0 == a1 {
+            continue;
+        }
+        let _ = writeln!(w, "    {{\n        var acc = u[u32(base + ({}) * w + ({}))];", lists.atoms[2 * a0 + 1], lists.atoms[2 * a0]);
+        for k in a0 + 1..a1 {
+            let _ = writeln!(w, "        acc = c_add(acc, u[u32(base + ({}) * w + ({}))]);", lists.atoms[2 * k + 1], lists.atoms[2 * k]);
+        }
+        let n = a1 - a0;
+        for s in 0..4 {
+            if (m >> s) & 1 == 1 {
+                let _ = writeln!(w, "        s{s} = c_add(s{s}, acc);\n        n{s} = n{s} + {n}u;");
+            }
+        }
+        if m & 16 != 0 {
+            w.push_str("        ao = c_add(ao, acc);\n");
+        }
+        w.push_str("    }\n");
+    }
+    w
+}
+
+/// [`refine_idw`] for `select_df64.wgsl`: interior centres unrolled with the weights
+/// $T\_{idw}(r^2)$ as df64 literals ([`df64::split`] of the $f\_{64}$ table), in the loop's order;
+/// `vote` adds in df64 (`Df64Full`) or $f\_{32}$ (`Df64Sums`).
+fn refine_idw_df(lists: &Lists, e: usize) -> String {
+    use std::fmt::Write;
+    let (generic_a, generic_b) = (SHADER_DF.find("    // BEGIN idw").unwrap(), SHADER_DF.find("    // END idw").unwrap());
+    let generic = &SHADER_DF[generic_a..generic_b];
+    let generic = &generic[generic.find('\n').unwrap() + 1..];
+    let mut w = String::from("    // generated by gpu::refine_idw_df\n");
+    let _ = writeln!(w, "    if (rc >= {e}u && rc + {e}u < P.coarse_rows && c >= {e}u && c + {e}u < P.out_c) {{");
+    let _ = writeln!(w, "        let b0 = (rc - {e}u) * P.out_c + c - {e}u;");
+    let e = e as i32;
+    for dy in -e..=e {
+        for dx in -e..=e {
+            let t = lists.idw64[(dx * dx + dy * dy) as usize];
+            if t == 0.0 {
+                continue;
+            }
+            let [h, l] = df64::split(t);
+            let _ = writeln!(w, "        vote(&ws, coarse[b0 + {}u * P.out_c + {}u], vec2<f32>({}, {}), thr);", dy + e, dx + e, df64::lit(h), df64::lit(l));
+        }
+    }
+    w.push_str("    } else {\n");
+    for line in generic.lines() {
+        let _ = writeln!(w, "    {line}");
+    }
+    w.push_str("    }\n");
+    w
+}
+
+/// [`revise_network`] for `mmse_df64.wgsl`: the $K^2$ differences $d\_k = \operatorname{wrap}(\psi\_k - \psi\_c)$
+/// (`full`: df64; else $f\_{32}$ from the hi parts) in named variables, the singularity test, the
+/// CPU's comparator network and the trimmed sum in sorted order; returns $\tilde\psi\_c$
+/// (absolute, $(-\pi, \pi]$).
+fn revise_network_df(k: usize, full: bool) -> String {
+    use std::fmt::Write;
+    let (n, r) = (k * k, (k / 2) as i32);
+    let mut w = String::from("// Revised centre (generated by gpu::revise_network_df for K = ");
+    let _ = writeln!(w, "{k}): psi_c + the trimmed mean of the K x K wrapped differences if the centre is singular, else psi_c.");
+    w.push_str("fn revise(base: i32, w: i32, pc: vec2<f32>) -> vec2<f32> {\n");
+    for (i, (dy, dx)) in (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dy, dx))).enumerate() {
+        let zero = if full { "vec2<f32>(0.0, 0.0)" } else { "0.0" };
+        if dy == 0 && dx == 0 {
+            let _ = writeln!(w, "    var v{i} = {zero}; // the centre: exactly 0");
+        } else if full {
+            let _ = writeln!(w, "    var v{i} = df_wrap(df_sub(psi[u32(base + ({dy}) * w + ({dx}))], pc));");
+        } else {
+            let _ = writeln!(w, "    var v{i} = wrap(psi[u32(base + ({dy}) * w + ({dx}))].x - pc.x);");
+        }
+    }
+    let x = if full { ".x" } else { "" };
+    let count = |op: &str| (0..n).map(|i| format!("select(0u, 1u, v{i}{x} {op} 0.0)")).collect::<Vec<_>>().join(" + ");
+    let _ = writeln!(w, "    let le = {};", count("<="));
+    let _ = writeln!(w, "    let ge = {};", count(">="));
+    w.push_str("    let t = M.trim;\n    if (le > t && ge > t) {\n        return pc;\n    }\n");
+    let (cs, len) = crate::model::lee::revise::network(n);
+    for &(a, b) in &cs[..len] {
+        if full {
+            let _ = writeln!(w, "    {{ let a = df_min(v{a}, v{b}); v{b} = df_max(v{a}, v{b}); v{a} = a; }}");
+        } else {
+            let _ = writeln!(w, "    {{ let a = min(v{a}, v{b}); v{b} = max(v{a}, v{b}); v{a} = a; }}");
+        }
+    }
+    if full {
+        w.push_str("    var sum = vec2<f32>(0.0, 0.0);\n");
+        for i in 0..n {
+            let _ = writeln!(w, "    if ({i}u >= t && {i}u < {n}u - t) {{ sum = df_add(sum, v{i}); }}");
+        }
+    } else {
+        w.push_str("    var sum = 0.0;\n");
+        for i in 0..n {
+            let _ = writeln!(w, "    sum = sum + select(0.0, v{i}, {i}u >= t && {i}u < {n}u - t);");
+        }
+        w.push_str("    let sumd = df(sum);\n");
+    }
+    let sum = if full { "sum" } else { "sumd" };
+    let _ = writeln!(w, "    return df_wrap_half_open(df_add(pc, df_div_f({sum}, f32({n}u - 2u * t))));\n}}");
+    w
+}
+
 /// Offset lists of one window set, expanded on the host in the CPU's order.
 struct Lists {
     atoms: Vec<i32>,      // the union of sectors and Omega as pairs (dx, dy), grouped by atom
@@ -652,7 +1008,9 @@ struct Lists {
     fine_start: Vec<u32>, // m + 1 prefix offsets (in pairs)
     centre: [u32; 4],     // q0(s)
     idw: Vec<f32>,        // T_idw[r^2], T_idw[0] = 0
-    e2: [f32; 8],         // e^{j k gamma_s}, s = 0..4, as (re, im) pairs (k = 1 literal, 2 doubled)
+    idw64: Vec<f64>,      // the same in f64 (df64 kernels)
+    e2: [f32; 8],
+    e2_64: [f64; 8],      // the same in f64         // e^{j k gamma_s}, s = 0..4, as (re, im) pairs (k = 1 literal, 2 doubled)
     literal: u32,         // 1: literal eq. 9, 0: doubled angle
 }
 
@@ -672,11 +1030,13 @@ impl Lists {
             fine_start.push((fine.len() / 2) as u32);
         }
         let centre = std::array::from_fn(|s| mask.pre_window(s) as u32);
-        let idw = mask.idw_table().iter().map(|&v| v as f32).collect();
+        let idw64: Vec<f64> = mask.idw_table().to_vec();
+        let idw = idw64.iter().map(|&v| v as f32).collect();
         let mode = mask.idw_angle();
         let p = mask.sector_phasors(mode);
-        let e2 = std::array::from_fn(|k| if k % 2 == 0 { p[k / 2].re as f32 } else { p[k / 2].im as f32 });
-        Self { atoms, atom_start, fine, fine_start, centre, idw, e2, literal: (mode == IdwAngle::Literal) as u32 }
+        let e2_64: [f64; 8] = std::array::from_fn(|k| if k % 2 == 0 { p[k / 2].re } else { p[k / 2].im });
+        let e2 = e2_64.map(|v| v as f32);
+        Self { atoms, atom_start, fine, fine_start, centre, idw, idw64, e2, e2_64, literal: (mode == IdwAngle::Literal) as u32 }
     }
 }
 
@@ -698,8 +1058,22 @@ fn as_f32_pairs<T: Float + Send + Sync + 'static>(arr: &[Complex<T>]) -> std::bo
     std::borrow::Cow::Owned(v)
 }
 
+/// $z$ as df64 complex numbers, $(\Re z\_h, \Im z\_h, \Re z\_l, \Im z\_l) \in f\_{32}^4$ ([`df64::split`];
+/// $l = 0$ for $f\_{32}$ input, which is exact).
+fn as_df_quads<T: Float + Send + Sync + 'static>(arr: &[Complex<T>]) -> std::borrow::Cow<'_, [u8]> {
+    let v: Vec<u8> = arr
+        .par_iter()
+        .flat_map_iter(|z| {
+            let ([rh, rl], [ih, il]) = (df64::split(z.re.to_f64().unwrap_or(f64::NAN)), df64::split(z.im.to_f64().unwrap_or(f64::NAN)));
+            [rh, ih, rl, il].into_iter().flat_map(f32::to_ne_bytes)
+        })
+        .collect();
+    std::borrow::Cow::Owned(v)
+}
+
 /// [`sar_filter`](crate::sar_filter) on the GPU with the native kernel: same input, output
-/// layout and algorithm, computed in $f\_{32}$ (see the [module docs](self)).
+/// layout and algorithm, in the context's precision ([`Gpu::set_precision`]; default df64,
+/// see the [module docs](self#precision)).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sar_filter_gpu<T, W: WindowSet>(
     window: &W,
@@ -728,8 +1102,28 @@ pub fn sar_filter_gpu_cancellable<T, W: WindowSet>(
 where
     T: Float + Send + Sync + 'static,
 {
-    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2);
-    block_on(run(window, arr, rows, cols, gpu, band, cancel))
+    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2, None);
+    block_on(run(window, arr, rows, cols, gpu, band, None, cancel))
+}
+
+/// [`sar_filter_gpu_cancellable`] in `precision` instead of the context's
+/// ([`Gpu::set_precision`]; `None`: the context's), for callers that share one [`Gpu`] between
+/// threads. A df64 mode on a device that fails the self-test runs in $f\_{32}$.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sar_filter_gpu_with_precision<T, W: WindowSet>(
+    window: &W,
+    arr: &[Complex<T>],
+    rows: usize,
+    cols: usize,
+    gpu: &Gpu,
+    precision: Option<GpuPrecision>,
+    cancel: &AtomicBool,
+) -> Result<Array2<Selected>, Cancelled>
+where
+    T: Float + Send + Sync + 'static,
+{
+    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2, precision);
+    block_on(run(window, arr, rows, cols, gpu, band, precision, cancel))
 }
 
 /// [`sar_filter_gpu`] as a future (the WebGPU entry point; natively the same work).
@@ -737,8 +1131,8 @@ pub async fn sar_filter_gpu_async<T, W: WindowSet>(window: &W, arr: &[Complex<T>
 where
     T: Float + Send + Sync + 'static,
 {
-    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2);
-    run(window, arr, rows, cols, gpu, band, &AtomicBool::new(false)).await.unwrap()
+    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2, None);
+    run(window, arr, rows, cols, gpu, band, None, &AtomicBool::new(false)).await.unwrap()
 }
 
 /// The kernel with an explicit band height (`band` output rows per dispatch).
@@ -749,6 +1143,7 @@ async fn run<T, W: WindowSet>(
     cols: usize,
     gpu: &Gpu,
     band: usize,
+    prec: Option<GpuPrecision>,
     cancel: &AtomicBool,
 ) -> Result<Array2<Selected>, Cancelled>
 where
@@ -756,10 +1151,14 @@ where
 {
     let (out_r, out_c) = W::interior(rows, cols);
     let mut out = Vec::with_capacity(out_r * out_c);
-    bands(window, arr, rows, cols, gpu, band, None, cancel, |view| {
-        out.par_extend(view.par_chunks_exact(OUT_BYTES as usize).map(|b| {
+    let (prec, fma) = gpu.resolve(prec).await;
+    let df = prec.is_df64();
+    bands(window, arr, rows, cols, gpu, band, None, (prec, fma), cancel, |view| {
+        out.par_extend(view.par_chunks_exact(Sizes::of(df).out as usize).map(|b| {
             let w = |k: usize| u32::from_ne_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
-            let f = |k: usize| f32::from_bits(w(k)) as f64;
+            let f32_at = |k: usize| f32::from_bits(w(k));
+            // f32: words 1..3; df64: (hi, lo) pairs at words 2, 4, 6
+            let f = |k: usize| if df { df64::join(f32_at(2 * k), f32_at(2 * k + 1)) } else { f32_at(k) as f64 };
             let ix = |k: u32| ((w(0) >> (8 * k)) & 0xff) as usize;
             Selected {
                 coarse: Narrowed { sector: ix(0), window: ix(1), magnitude: f(1), omni_h2: f(2) },
@@ -804,6 +1203,7 @@ async fn bands<T, W: WindowSet>(
     gpu: &Gpu,
     band: usize,
     mmse: Option<&MmseHost<'_>>,
+    (prec, fma): (GpuPrecision, bool),
     cancel: &AtomicBool,
     mut sink: impl FnMut(&[u8]),
 ) -> Result<(), Cancelled>
@@ -821,23 +1221,30 @@ where
     #[cfg(feature = "progress")]
     let t = std::time::Instant::now();
     let (dev, lists) = (&gpu.device, Lists::new(window));
-    let z = as_f32_pairs(arr);
+    let df = prec.is_df64();
+    let sz = Sizes::of(df);
+    let z = if df { as_df_quads(arr) } else { as_f32_pairs(arr) };
     let storage = |label, data: &[u8]| {
         dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage: wgpu::BufferUsages::STORAGE })
     };
     let bytes = |v: &[u32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
     let words = |v: &[i32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
     let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
-    let [coarse_p, select_p] = gpu.set_pipelines(&lists, e);
+    let [coarse_p, select_p] = gpu.set_pipelines(&lists, e, prec, fma);
+    let [phasor_p, max_p] = gpu.base_pipelines(prec, fma);
     let fine = storage("fine", &words(&lists.fine));
     let fine_start = storage("fine_start", &bytes(&lists.fine_start));
-    let idw = storage("idw", &floats(&lists.idw));
+    let idw = if df {
+        storage("idw", &floats(&lists.idw64.iter().flat_map(|&v| df64::split(v)).collect::<Vec<f32>>()))
+    } else {
+        storage("idw", &floats(&lists.idw))
+    };
     // MMSE: settings, Omega's list and the noise table, uploaded once
     let mm = mmse.map(|m| {
         let mp = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mparams"), contents: &m.mparams, usage: wgpu::BufferUsages::UNIFORM });
         (mp, storage("mlist", &words(&m.mlist)), storage("table", &floats(&m.table)), storage("mstart", &bytes(&m.mstart)))
     });
-    let rec: u64 = mmse.map_or(OUT_BYTES, |m| 4 * m.planes as u64);
+    let rec: u64 = mmse.map_or(sz.out, |m| 4 * m.planes as u64);
     #[cfg(feature = "progress")]
     { tm[0] += t.elapsed(); }
 
@@ -862,7 +1269,8 @@ where
         let coarse_rows = cr1 - cr0;
         let in_rows = coarse_rows + 2 * e;
         let n_in = in_rows * cols;
-        let z_band = &z[8 * cr0 * cols..8 * (cr0 * cols + n_in)];
+        let zpx = sz.z as usize;
+        let z_band = &z[zpx * cr0 * cols..zpx * (cr0 * cols + n_in)];
 
         let mut params = bytes(&[
             in_rows as u32, cols as u32, out_c as u32, h as u32,
@@ -872,6 +1280,10 @@ where
         params.extend(floats(&lists.e2));
         // literal flag + padding: a uniform struct is a multiple of 16 bytes
         params.extend(bytes(&[lists.literal, 0, 0, 0]));
+        if df {
+            // lo parts of e^{j k gamma_s} (the hi parts are `e2a` / `e2b`)
+            params.extend(floats(&lists.e2_64.map(|v| df64::split(v)[1])));
+        }
         let params = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("params"),
             contents: &params,
@@ -882,16 +1294,19 @@ where
         let z_size = z_band.len() as u64;
         let zb = gpu.take("z", z_size, U::STORAGE | U::COPY_DST);
         gpu.queue.write_buffer(&zb, 0, z_band);
-        let u_size = 8 * n_in as u64;
+        let u_size = sz.u * n_in as u64;
         let u = gpu.take("u", u_size, U::STORAGE);
-        let cb_size = COARSE_BYTES * (coarse_rows * out_c) as u64;
+        // df64: the phases psi = arg z (8-byte dummy, unbound, in f32)
+        let psi_size = if df { sz.psi * n_in as u64 } else { 8 };
+        let psib = gpu.take("psi", psi_size, U::STORAGE);
+        let cb_size = sz.coarse * (coarse_rows * out_c) as u64;
         let cb = gpu.take("coarse", cb_size, U::STORAGE);
-        let ob_size = OUT_BYTES * (h * out_c) as u64;
+        let ob_size = sz.out * (h * out_c) as u64;
         let ob = gpu.take("out", ob_size, U::STORAGE | U::COPY_SRC);
         let out_size = rec * (h * out_c) as u64;
         let staging = gpu.take("staging", out_size, U::MAP_READ | U::COPY_DST);
         let sized = |b: &wgpu::Buffer, n: u64| (b.clone(), Some(n));
-        let (zb, u, cb, ob) = (sized(&zb, z_size), sized(&u, u_size), sized(&cb, cb_size), sized(&ob, ob_size));
+        let (zb, u, cb, ob, psi) = (sized(&zb, z_size), sized(&u, u_size), sized(&cb, cb_size), sized(&ob, ob_size), sized(&psib, psi_size));
         let whole = |b: &wgpu::Buffer| (b.clone(), None);
         let (params, fine, fine_start, idw) = (whole(&params), whole(&fine), whole(&fine_start), whole(&idw));
 
@@ -905,27 +1320,35 @@ where
                 .collect();
             dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &p.get_bind_group_layout(0), entries: &entries })
         };
-        let bg_phasor = bind(&gpu.phasor, &[(0, &params), (1, &zb), (2, &u)]);
+        let bg_phasor = if df { bind(&phasor_p, &[(0, &params), (1, &zb), (2, &u), (17, &psi)]) } else { bind(&phasor_p, &[(0, &params), (1, &zb), (2, &u)]) };
         let bg_coarse = bind(&coarse_p, &[(0, &params), (2, &u), (8, &cb)]);
-        let rm_size = 4 * (coarse_rows * out_c) as u64;
+        let rm_size = sz.rmax * (coarse_rows * out_c) as u64;
         let rmb = gpu.take("rmax", rm_size, U::STORAGE);
         let rm = sized(&rmb, rm_size);
-        let bg_max = bind(&gpu.max_rows, &[(0, &params), (8, &cb), (10, &rm)]);
+        let bg_max = bind(&max_p, &[(0, &params), (8, &cb), (10, &rm)]);
         let bg_select = bind(&select_p, &[(0, &params), (2, &u), (4, &fine), (5, &fine_start), (6, &ob), (8, &cb), (9, &idw), (10, &rm)]);
         // the MMSE pass: coherence rows of the band (4-byte dummy without a raster) and the output
         let mmse_pass = mmse.zip(mm.as_ref()).map(|(m, (mp, mlist, table, mstart))| {
-            let coh_size = if m.coherence.is_some() { 4 * n_in as u64 } else { 4 };
+            // coherence: f32 (df64: hi, lo pairs) per pixel
+            let cw = if df { 2 } else { 1 };
+            let coh_size = if m.coherence.is_some() { 4 * cw as u64 * n_in as u64 } else { 8 };
             let coh = gpu.take("coherence", coh_size, U::STORAGE | U::COPY_DST);
             if let Some(c) = &m.coherence {
-                gpu.queue.write_buffer(&coh, 0, &floats(&c[cr0 * cols..cr0 * cols + n_in]));
+                gpu.queue.write_buffer(&coh, 0, &floats(&c[cw * cr0 * cols..cw * (cr0 * cols + n_in)]));
             }
             let fb = gpu.take("fout", out_size, U::STORAGE | U::COPY_SRC);
-            // fringe-rate row sums: input rows x centre columns (a 16-byte dummy without k)
-            let fr_size = if m.fringe.is_some() { 16 * (in_rows * out_c) as u64 } else { 16 };
+            // fringe-rate row sums: input rows x centre columns (a 16-byte dummy without k);
+            // Df64Full keeps Sx and Sy as df64 complex numbers (32 bytes)
+            let fr_rec = if prec == GpuPrecision::Df64Full { 32 } else { 16 };
+            let fr_size = if m.fringe.is_some() { fr_rec * (in_rows * out_c) as u64 } else { 16 };
             let frb = gpu.take("fringe", fr_size, U::STORAGE);
             let (coh, fb, frb) = (sized(&coh, coh_size), sized(&fb, out_size), sized(&frb, fr_size));
             let (mp, mlist, table, mstart) = (whole(mp), whole(mlist), whole(table), whole(mstart));
-            let bg = bind(&m.pipeline, &[(0, &params), (2, &u), (6, &ob), (10, &mp), (11, &mlist), (12, &coh), (13, &table), (14, &fb), (15, &mstart), (16, &frb)]);
+            let mut entries = vec![(0, &params), (2, &u), (6, &ob), (10, &mp), (11, &mlist), (12, &coh), (13, &table), (14, &fb), (15, &mstart), (16, &frb)];
+            if df {
+                entries.push((17, &psi));
+            }
+            let bg = bind(&m.pipeline, &entries);
             let bg_fringe = m.fringe.as_ref().map(|p| (p, bind(p, &[(0, &params), (2, &u), (16, &frb)])));
             (&m.pipeline, bg, fb, coh, frb, bg_fringe)
         });
@@ -954,9 +1377,9 @@ where
         let groups = (n_in as u32).div_ceil(PHASOR_WG);
         let gx = groups.min(MAX_GROUPS);
         let centres = ((out_c as u32).div_ceil(SELECT_WG), (h as u32).div_ceil(SELECT_WG));
-        pass("phasor", &gpu.phasor, &bg_phasor, (gx, groups.div_ceil(gx)));
+        pass("phasor", &phasor_p, &bg_phasor, (gx, groups.div_ceil(gx)));
         pass("coarse", &coarse_p, &bg_coarse, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
-        pass("max_rows", &gpu.max_rows, &bg_max, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
+        pass("max_rows", &max_p, &bg_max, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
         pass("refine_select", &select_p, &bg_select, centres);
         if let Some((p, bg, _, _, _, bgf)) = &mmse_pass {
             if let Some((pf, bgf)) = bgf {
@@ -977,7 +1400,7 @@ where
         let idx = gpu.queue.submit([enc.finish()]);
         #[cfg(feature = "progress")]
         { tm[1] += t.elapsed(); }
-        let mut bufs = vec![zb.0, u.0, cb.0, ob.0, rm.0];
+        let mut bufs = vec![zb.0, u.0, cb.0, ob.0, rm.0, psi.0];
         if let Some((_, _, fb, coh, frb, _)) = mmse_pass {
             bufs.extend([fb.0, coh.0, frb.0]);
         }
@@ -1090,9 +1513,23 @@ pub struct FilteredPlanes {
     pub count: Vec<u32>,
     /// MMSE strip width (0 for $\Omega$ or without a strip rule).
     pub width: Vec<f32>,
+    /// df64 modes: the lo part of $\hat\psi\_x$, so that $\hat\psi\_x$ = `phase + phase_lo` (empty in
+    /// $f\_{32}$; see [`phase_f64`](Self::phase_f64)).
+    pub phase_lo: Vec<f32>,
+    /// The precision that produced the result ([`Gpu::effective_precision`]).
+    pub precision: GpuPrecision,
 }
 
 impl FilteredPlanes {
+    /// $\hat\psi\_x$ in $f\_{64}$: hi + lo in df64 modes, the $f\_{32}$ phase widened otherwise.
+    pub fn phase_f64(&self) -> Vec<f64> {
+        if self.phase_lo.len() == self.phase.len() {
+            self.phase.par_iter().zip(&self.phase_lo).map(|(&h, &l)| df64::join(h, l)).collect()
+        } else {
+            self.phase.par_iter().map(|&h| h as f64).collect()
+        }
+    }
+
     /// The records of the CPU API ([`Filtered`], widened to $f\_{64}$).
     ///
     /// # Panics
@@ -1101,8 +1538,9 @@ impl FilteredPlanes {
     pub fn to_filtered(&self) -> Array2<Filtered> {
         assert_eq!(self.b.len(), self.phase.len(), "to_filtered needs Outputs::All");
         let mut v = Vec::with_capacity(self.phase.len());
+        let lo = self.phase_lo.len() == self.phase.len();
         v.par_extend((0..self.phase.len()).into_par_iter().map(|i| Filtered {
-            phase: self.phase[i] as f64,
+            phase: if lo { df64::join(self.phase[i], self.phase_lo[i]) } else { self.phase[i] as f64 },
             b: self.b[i] as f64,
             rho: self.rho[i] as f64,
             count: self.count[i],
@@ -1114,7 +1552,8 @@ impl FilteredPlanes {
 
 /// The full filter ([`lee2020_filter`](crate::lee2020_filter)) on the GPU with the native kernel:
 /// the passes of [`sar_filter_gpu`] followed by the `mmse` pass, from $z$ to $\hat\psi\_x$ on the
-/// device, in $f\_{32}$ (see the [module docs](self#the-mmse-pass)). Returns the CPU's records;
+/// device, in the context's precision (default df64; see the [module docs](self#precision)).
+/// Returns the CPU's records, the phase in $f\_{64}$ ($x\_h + x\_l$);
 /// [`lee2020_filter_gpu_planes`] is faster (no per-centre record, optionally phase only).
 ///
 /// # Panics
@@ -1179,8 +1618,33 @@ pub fn lee2020_filter_gpu_planes<T, W: WindowSet>(
 where
     T: Float + Send + Sync + 'static,
 {
-    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2);
-    block_on(run_filter(window, arr, coherence, rows, cols, noise, opts, gpu, band, outputs, cancel))
+    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2, None);
+    block_on(run_filter(window, arr, coherence, rows, cols, noise, opts, gpu, band, outputs, None, cancel))
+}
+
+/// [`lee2020_filter_gpu_planes`] in `precision` instead of the context's ([`Gpu::set_precision`];
+/// `None`: the context's), for callers that share one [`Gpu`] between threads. A df64 mode on a
+/// device that fails the self-test runs in $f\_{32}$ ([`FilteredPlanes::precision`] tells).
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn lee2020_filter_gpu_planes_with_precision<T, W: WindowSet>(
+    window: &W,
+    arr: &[Complex<T>],
+    coherence: Option<&[f64]>,
+    rows: usize,
+    cols: usize,
+    noise: &NoiseStats,
+    opts: &FilterOptions,
+    gpu: &Gpu,
+    outputs: Outputs,
+    precision: Option<GpuPrecision>,
+    cancel: &AtomicBool,
+) -> Result<FilteredPlanes, Cancelled>
+where
+    T: Float + Send + Sync + 'static,
+{
+    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2, precision);
+    block_on(run_filter(window, arr, coherence, rows, cols, noise, opts, gpu, band, outputs, precision, cancel))
 }
 
 /// [`lee2020_filter_gpu_planes`] as a future (the WebGPU entry point; natively the same work).
@@ -1199,8 +1663,29 @@ pub async fn lee2020_filter_gpu_async<T, W: WindowSet>(
 where
     T: Float + Send + Sync + 'static,
 {
-    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2);
-    run_filter(window, arr, coherence, rows, cols, noise, opts, gpu, band, outputs, &AtomicBool::new(false)).await.unwrap()
+    lee2020_filter_gpu_async_with_precision(window, arr, coherence, rows, cols, noise, opts, gpu, outputs, None).await
+}
+
+/// [`lee2020_filter_gpu_async`] in `precision` instead of the context's (`None`: the context's,
+/// see [`lee2020_filter_gpu_planes_with_precision`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn lee2020_filter_gpu_async_with_precision<T, W: WindowSet>(
+    window: &W,
+    arr: &[Complex<T>],
+    coherence: Option<&[f64]>,
+    rows: usize,
+    cols: usize,
+    noise: &NoiseStats,
+    opts: &FilterOptions,
+    gpu: &Gpu,
+    outputs: Outputs,
+    precision: Option<GpuPrecision>,
+) -> FilteredPlanes
+where
+    T: Float + Send + Sync + 'static,
+{
+    let band = gpu.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2, precision);
+    run_filter(window, arr, coherence, rows, cols, noise, opts, gpu, band, outputs, precision, &AtomicBool::new(false)).await.unwrap()
 }
 
 /// [`lee2020_filter_gpu_cancellable`] with an explicit band height.
@@ -1216,6 +1701,7 @@ async fn run_filter<T, W: WindowSet>(
     gpu: &Gpu,
     band: usize,
     outputs: Outputs,
+    prec: Option<GpuPrecision>,
     cancel: &AtomicBool,
 ) -> Result<FilteredPlanes, Cancelled>
 where
@@ -1236,9 +1722,12 @@ where
         }
         None => (0, 0),
     };
+    let (prec, fma) = gpu.resolve(prec).await;
+    let df = prec.is_df64();
     let table = noise.table();
-    let (rho_max, scale, extra, mut data) = table.gpu_data();
-    let nodes = (data.len() / 4) as u32;
+    let (rho_max, scale, extra, mut data) = if df { table.gpu_data_df64() } else { table.gpu_data() };
+    // f32: 4 arrays of `nodes`; df64: 4 arrays of `nodes` (hi, lo) pairs
+    let nodes = (data.len() / if df { 8 } else { 4 }) as u32;
     let variant = match opts.variant {
         MmseVariant::Centre => 0u32,
         MmseVariant::Literal => 1,
@@ -1265,16 +1754,25 @@ where
     let rule_off = data.len() as u32;
     let (n_psi, n_k) = rule.map_or((0, 0), |r| (r.psi_edges.len() as u32, r.k_edges.len() as u32));
     if let Some(r) = rule {
-        data.extend(r.psi_edges.iter().chain(r.k_edges).map(|&v| v as f32));
+        if df {
+            // the edges as df64 pairs, so that the bins are those of the f64 CPU
+            data.extend(r.psi_edges.iter().chain(r.k_edges).flat_map(|&v| df64::split(v)));
+        } else {
+            data.extend(r.psi_edges.iter().chain(r.k_edges).map(|&v| v as f32));
+        }
         data.extend(r.table.iter().map(|&i| i as f32));
     }
-    let mut mparams: Vec<u8> = [rho_max, scale, extra].iter().flat_map(|x| x.to_ne_bytes()).collect();
+    let planes = outputs.planes() + df as u32; // df64: + the lo plane of the phase
+    let mut mparams: Vec<u8> = [rho_max[0], scale[0], extra].iter().flat_map(|x| x.to_ne_bytes()).collect();
     let flags = [
         nodes, variant, (opts.centre == CentreValue::Revised) as u32, trim as u32, coherence.is_some() as u32,
-        omega_len, m as u32, rule.is_some() as u32, n_psi, n_k, rule_off, outputs.planes(), 0,
+        omega_len, m as u32, rule.is_some() as u32, n_psi, n_k, rule_off, planes, 0,
     ];
     mparams.extend(flags.iter().flat_map(|x| x.to_ne_bytes()));
-    let pipes = gpu.mmse_pipeline(k, &mlist, &mstart, m);
+    if df {
+        mparams.extend([rho_max[1], scale[1], 0.0, 0.0].iter().flat_map(|x| x.to_ne_bytes()));
+    }
+    let pipes = gpu.mmse_pipeline(k, &mlist, &mstart, m, prec, fma);
     let host = MmseHost {
         pipeline: pipes.0,
         fringe: rule.filter(|r| r.uses_fringe_rate()).map(|_| pipes.1),
@@ -1283,8 +1781,8 @@ where
         mlist,
         mstart,
         table: data,
-        coherence: coherence.map(|c| c.par_iter().map(|&v| v as f32).collect()),
-        planes: outputs.planes(),
+        coherence: coherence.map(|c| if df { c.par_iter().flat_map_iter(|&v| df64::split(v)).collect() } else { c.par_iter().map(|&v| v as f32).collect() }),
+        planes,
     };
     let widths: Vec<f32> = rule.map_or(Vec::new(), |r| r.widths.iter().map(|&w| w as f32).collect());
 
@@ -1294,12 +1792,16 @@ where
     let cap = |n: usize| Vec::<f32>::with_capacity(n);
     let mut p = FilteredPlanes {
         rows: out_r, cols: out_c, phase: cap(out_r * out_c), b: cap(n_all), rho: cap(n_all), count: Vec::with_capacity(n_all), width: cap(n_all),
+        phase_lo: cap(if df { out_r * out_c } else { 0 }), precision: prec,
     };
-    // each band holds `planes` planes of h * out_c words
-    bands(window, arr, rows, cols, gpu, band, Some(&host), cancel, |view| {
+    // each band holds `planes` planes of h * out_c words (df64: the phase's lo plane last)
+    bands(window, arr, rows, cols, gpu, band, Some(&host), (prec, fma), cancel, |view| {
         let words = |k: usize, n: usize| view[4 * k * n..4 * (k + 1) * n].par_chunks_exact(4).map(|b| u32::from_ne_bytes(b.try_into().unwrap()));
         let n = view.len() / (4 * host.planes as usize);
         p.phase.par_extend(words(0, n).map(f32::from_bits));
+        if df {
+            p.phase_lo.par_extend(words(host.planes as usize - 1, n).map(f32::from_bits));
+        }
         if all {
             p.b.par_extend(words(1, n).map(f32::from_bits));
             p.rho.par_extend(words(2, n).map(f32::from_bits));
@@ -1349,6 +1851,15 @@ mod tests {
     /// Pass 1 alone: $\vert e^{j\psi} \vert = 1$, equal to $\cos\psi + j\sin\psi$, robust for
     /// tiny / huge $\vert z \vert$, and $z = 0 \mapsto 1$. Checked through $\Omega$ on a single
     /// centre: with all 25 samples equal to $v$, $h\_\Omega = 1$ iff $\vert v \vert = 1$.
+    /// The df64 transforms are exact and the functions accurate on this device.
+    #[test]
+    fn df64_self_test() {
+        let Some(g) = gpu() else { return };
+        let c = g.df64_check();
+        eprintln!("df64 self-test on {} ({}): {c:?}", g.adapter(), g.backend());
+        assert!(matches!(c, Df64Check::Ok { .. }), "{c:?}");
+    }
+
     #[test]
     fn phasor_is_unit_and_robust() {
         let Some(g) = gpu() else { return };
@@ -1465,9 +1976,9 @@ mod tests {
         let (rows, cols) = (53, 41);
         let z = image(rows, cols, 10, |x, y| 0.9 * x - 0.2 * y + (0.3 * x * y).sin());
         let stop = AtomicBool::new(false);
-        let whole = block_on(run(&*WINDOW11X11, &z, rows, cols, g, usize::MAX, &stop)).unwrap();
+        let whole = block_on(run(&*WINDOW11X11, &z, rows, cols, g, usize::MAX, None, &stop)).unwrap();
         for band in [1, 2, 7, 43] {
-            assert_eq!(block_on(run(&*WINDOW11X11, &z, rows, cols, g, band, &stop)).unwrap(), whole, "band {band}");
+            assert_eq!(block_on(run(&*WINDOW11X11, &z, rows, cols, g, band, None, &stop)).unwrap(), whole, "band {band}");
         }
     }
 
@@ -1617,9 +2128,9 @@ mod tests {
         let coh: Vec<f64> = (0..rows * cols).map(|k| 0.3 + 0.6 * ((k % 17) as f64 / 17.0)).collect();
         let noise = crate::noise::NoiseConfig::new(2.0).build();
         let (o, stop) = (FilterOptions::default(), AtomicBool::new(false));
-        let whole = block_on(run_filter(&*WINDOW9X9, &z, Some(&coh), rows, cols, &noise, &o, g, usize::MAX, Outputs::All, &stop)).unwrap();
+        let whole = block_on(run_filter(&*WINDOW9X9, &z, Some(&coh), rows, cols, &noise, &o, g, usize::MAX, Outputs::All, None, &stop)).unwrap();
         for band in [1, 3, 10, 38] {
-            assert_eq!(block_on(run_filter(&*WINDOW9X9, &z, Some(&coh), rows, cols, &noise, &o, g, band, Outputs::All, &stop)).unwrap(), whole, "band {band}");
+            assert_eq!(block_on(run_filter(&*WINDOW9X9, &z, Some(&coh), rows, cols, &noise, &o, g, band, Outputs::All, None, &stop)).unwrap(), whole, "band {band}");
         }
     }
 
@@ -1648,6 +2159,77 @@ mod tests {
             let z = image(40, 50, 3, |x, y| 0.4 * x - 0.2 * y + (0.05 * x * y).sin());
             let c: Vec<f64> = (0..40 * 50).map(|k| 0.3 + 0.6 * ((k % 17) as f64 / 17.0)).collect();
             assert_eq!(small.to_filtered(), lee2020_filter_gpu(w, &z, coh.then_some(&c[..]), 40, 50, &noise, &o, g));
+        }
+    }
+
+    /// Agreement of one precision with the $f\_{64}$ CPU: (median, 99th percentile and maximum
+    /// $\vert\Delta\hat\psi\vert$, share of centres off by more than $10^{-3}$, share with a different
+    /// count, share with a different selection).
+    fn mode_diff<W: WindowSet>(w: &W, z: &[Complex<f32>], coh: Option<&[f64]>, rows: usize, cols: usize, opts: &FilterOptions, g: &Gpu, prec: GpuPrecision) -> [f64; 6] {
+        let noise = crate::noise::NoiseConfig::new(4.0).build();
+        let stop = AtomicBool::new(false);
+        let band = g.band_rows(cols, W::interior(rows, cols).1, W::SIDE / 2, Some(prec));
+        let a = block_on(run_filter(w, z, coh, rows, cols, &noise, opts, g, band, Outputs::All, Some(prec), &stop)).unwrap().to_filtered();
+        let b = crate::lee2020_filter_par(w, z, coh, rows, cols, &noise, opts);
+        let sa = block_on(run(w, z, rows, cols, g, band, Some(prec), &stop)).unwrap();
+        let sb = crate::sar_filter_par(w, z, rows, cols, crate::DEFAULT_BLOCK);
+        let n = a.len().max(1) as f64;
+        let mut d: Vec<f64> = a.iter().zip(b.iter()).map(|(a, b)| {
+            let x = a.phase - b.phase;
+            (x - std::f64::consts::TAU * (x / std::f64::consts::TAU).round()).abs()
+        }).collect();
+        let off = d.iter().filter(|&&x| x > 1e-3).count() as f64 / n;
+        let count = a.iter().zip(b.iter()).filter(|(a, b)| a.count != b.count).count() as f64 / n;
+        let sel = sa.iter().zip(sb.iter()).filter(|(a, b)| (a.coarse.sector, a.refined, a.window) != (b.coarse.sector, b.refined, b.window)).count() as f64 / n;
+        d.sort_by(f64::total_cmp);
+        let q = |p: f64| d.get(((d.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0.0);
+        [q(0.5), q(0.99), q(1.0), off, count, sel]
+    }
+
+    /// Each precision against the $f\_{64}$ CPU on noisy fringes and near-uniform noise, every
+    /// window set, adaptive width, with and without a coherence raster (prints the table of
+    /// `precision.md`). df64 must be at least as close as $f\_{32}$, `Df64Full` must agree to
+    /// $10^{-10}$ rad in the median, and its decisions may differ only at rare exact near-ties.
+    #[test]
+    fn precision_modes_vs_cpu() {
+        let Some(g) = gpu() else { return };
+        if !g.df64_supported() {
+            eprintln!("df64 unsupported on {}: skipped", g.adapter());
+            return;
+        }
+        use crate::model::lee::LEE2020;
+        use crate::model::vieira::ADAPTIVE9;
+        let mut s = 71;
+        let (rows, cols) = (160, 192);
+        let noise: Vec<f64> = (0..rows * cols).map(|_| lcg(&mut s)).collect();
+        let coh: Vec<f64> = (0..rows * cols).map(|k| 0.3 + 0.65 * ((k * 7 % 101) as f64 / 101.0)).collect();
+        let fr = crate::testutil::noisy_fringes(rows, cols, 72);
+        let un = image(rows, cols, 73, |x, y| 0.3 * x + 3.0 * noise[y as usize * cols + x as usize]);
+        let o = FilterOptions::default();
+        eprintln!("{:<28} {:<10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}", "case", "precision", "median", "p99", "max", ">1e-3", "count", "select");
+        for (name, z) in [("fringes", &fr), ("noise", &un)] {
+            for c in [None, Some(&coh[..])] {
+                macro_rules! case {
+                    ($wn:expr, $w:expr) => {{
+                        let r: Vec<[f64; 6]> = [GpuPrecision::F32, GpuPrecision::Df64Sums, GpuPrecision::Df64Full]
+                            .iter()
+                            .map(|&p| {
+                                let r = mode_diff($w, z, c, rows, cols, &o, g, p);
+                                let label = format!("{name}/{}{}", $wn, if c.is_some() { "/coh" } else { "" });
+                                eprintln!("{label:<28} {:<10} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e} {:>9.2e}", p.name(), r[0], r[1], r[2], r[3], r[4], r[5]);
+                                r
+                            })
+                            .collect();
+                        let (f, su, fu) = (r[0], r[1], r[2]);
+                        assert!(fu[0] < 1e-10, "{name} {}: Df64Full median {}", $wn, fu[0]);
+                        assert!(su[0] <= f[0] && fu[0] <= f[0], "{name} {}: df64 not closer: {r:?}", $wn);
+                        assert!(fu[3] <= f[3] && fu[5] <= f[5].max(1e-3), "{name} {}: {r:?}", $wn);
+                    }};
+                }
+                case!("vieira9", &*WINDOW9X9);
+                case!("adaptive9", &ADAPTIVE9);
+                case!("lee", &LEE2020);
+            }
         }
     }
 

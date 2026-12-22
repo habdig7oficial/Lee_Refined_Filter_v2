@@ -774,11 +774,9 @@ mod tests {
         let w = &*WINDOW11X11;
         let opts = FilterOptions { variant: MmseVariant::Literal, centre: CentreValue::Observed, ..Default::default() };
         let got = lee2020_filter(w, &z, None, rows, cols, &noise, &opts);
-        let psi = Array2::from_shape_vec((rows, cols), z.iter().map(|v| v.arg() as f64).collect()).unwrap();
-        let u = Array2::from_shape_vec((rows, cols), z.iter().map(|v| {
-            let p = v.arg();
-            Complex64::new(p.cos() as f64, p.sin() as f64)
-        }).collect()).unwrap();
+        // psi and e^{j psi} in f64, as the filter computes them (`arg_f64`, `phasor`)
+        let psi = Array2::from_shape_vec((rows, cols), z.iter().map(crate::arg_f64).collect()).unwrap();
+        let u = Array2::from_shape_vec((rows, cols), z.iter().map(crate::phasor).collect()).unwrap();
         let (rev, _) = crate::model::lee::revise::revise_sized(psi.view(), 3, None, false, &AtomicBool::new(false)).unwrap();
         let sel = crate::sar_filter(w, &z, rows, cols);
         let inp = MmseInput { psi: psi.view(), phasors: u.view(), reference: rev.view(), coherence: None };

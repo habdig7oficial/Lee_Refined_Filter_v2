@@ -117,21 +117,34 @@ fn table_limits_and_monotonicity() {
     assert_eq!(again.psi_xi(0.731), t.psi_xi(0.731));
 }
 
-/// Interpolation error of the default table, at the grid midpoints (where it is largest), against
-/// a direct solve: below $10^{-6}$ rad for $\psi\_\xi$ and relative $10^{-5}$ for $\sigma\_v^2$.
+/// Interpolation error inside the intervals (5 points each, [`U`]), against a direct solve: the
+/// default $n = 1024$ below $3 \cdot 10^{-10}$ rad for $\psi\_\xi$ and relative $3 \cdot 10^{-10}$ for
+/// $\sigma\_v^2$; the $f\_{32}$-GPU size $n = 256$ below $10^{-7}$ / $10^{-7}$.
 #[test]
 fn table_interpolation_error() {
-    for model in [&Lee::new(4.0) as &dyn PhaseModel, &Lee::new(16.0), &Gierull::new(8)] {
-        let t = NoiseTable::build(model, 0.9, false);
-        let g = t.rho_grid();
-        for k in (0..g.len() - 1).step_by(3).chain([g.len() - 2]) {
-            let rho = (NoiseTable::RHO_MAX.asin() * (k as f64 + 0.5) / NoiseTable::DEFAULT_N as f64).sin();
-            let p = psi_xi(model, rho, 0.9);
-            let s = sigma_v2(model, rho, p, 0.9, false);
-            assert!((t.psi_xi(rho) - p).abs() < 1e-6, "{} rho={rho}: {} vs {p}", model.name(), t.psi_xi(rho));
-            assert!((t.sigma_v2(rho) - s).abs() < 1e-5 * s, "{} rho={rho}: {} vs {s}", model.name(), t.sigma_v2(rho));
+    for (n, ep, es) in [(NoiseTable::DEFAULT_N, 3e-10, 3e-10), (NoiseTable::GPU_F32_N, 1e-7, 1e-7)] {
+        for model in [&Lee::new(4.0) as &dyn PhaseModel, &Lee::new(16.0), &Gierull::new(8)] {
+            let t = NoiseTable::build_with(model, 0.9, false, n);
+            let g = t.rho_grid();
+            for k in (0..g.len() - 1).step_by(7).chain([g.len() - 2]).flat_map(|k| U.map(|u| k as f64 + u)) {
+                let rho = (NoiseTable::RHO_MAX.asin() * k / n as f64).sin();
+                let p = psi_xi(model, rho, 0.9);
+                let s = sigma_v2(model, rho, p, 0.9, false);
+                assert!((t.psi_xi(rho) - p).abs() < ep, "{} n={n} rho={rho}: {} vs {p}", model.name(), t.psi_xi(rho));
+                assert!((t.sigma_v2(rho) - s).abs() < es * s, "{} n={n} rho={rho}: {} vs {s}", model.name(), t.sigma_v2(rho));
+            }
         }
     }
+}
+
+/// The table size: explicit, else 256 for the $f\_{32}$ GPU and 1024 otherwise.
+#[test]
+fn table_size_resolution() {
+    let c = NoiseConfig::new(4.0);
+    assert_eq!((c.resolved_table_size(false), c.resolved_table_size(true)), (1024, 256));
+    let c = c.table_size(4096);
+    assert_eq!((c.resolved_table_size(false), c.resolved_table_size(true)), (4096, 4096));
+    assert_eq!(NoiseTable::build_with(&Lee::new(4.0), 0.9, false, 300).intervals(), 300);
 }
 
 /// Table 2 of the "Fast noise reduction" paper: $d\_{KL}(\text{Lee}\_{L+0.49}, \text{Gierull}\_L)$ at
@@ -179,3 +192,30 @@ fn cdf_is_a_distribution_function() {
     }
 }
 
+
+/// Fractions inside an interval where the interpolation error is sampled: the error of
+/// second-order slopes peaks near $\frac13$ and $\frac23$ and vanishes at the midpoint.
+const U: [f64; 5] = [0.2, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.8];
+
+/// Interpolation error (max over 5 points per interval, against a direct solve) and build time
+/// against the grid size $n$. Prints a table; run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn table_error_vs_n() {
+    for model in [&Lee::new(1.0) as &dyn PhaseModel, &Lee::new(4.0), &Lee::new(16.0), &Gierull::new(8)] {
+        for n in [256usize, 512, 1024, 2048, 4096] {
+            let t0 = std::time::Instant::now();
+            let t = NoiseTable::build_with(model, 0.9, false, n);
+            let build = t0.elapsed();
+            let (mut ep, mut es) = (0.0f64, 0.0f64);
+            for k in (0..n).flat_map(|k| U.map(|u| k as f64 + u)) {
+                let rho = (NoiseTable::RHO_MAX.asin() * k / n as f64).sin();
+                let p = psi_xi(model, rho, 0.9);
+                let s = sigma_v2(model, rho, p, 0.9, false);
+                ep = ep.max((t.psi_xi(rho) - p).abs());
+                es = es.max(((t.sigma_v2(rho) - s) / s).abs());
+            }
+            println!("{:>12} n={n:>5}  psi {ep:.2e} rad  sigma rel {es:.2e}  build {build:.2?}", model.name());
+        }
+    }
+}

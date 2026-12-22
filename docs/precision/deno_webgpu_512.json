@@ -1,0 +1,246 @@
+{
+  "adapter": "Apple M3 Pro",
+  "runtime": "deno 2.9.5",
+  "rows": [
+    {
+      "config": "default (vieira 9, adaptive)",
+      "device": "wasm-cpu",
+      "precision": "f64",
+      "size": 512,
+      "ms": 171.05841700000008
+    },
+    {
+      "config": "default (vieira 9, adaptive)",
+      "device": "webgpu",
+      "precision": "f32",
+      "size": 512,
+      "ms": 19.84937500000001,
+      "median": 6.486679460238065e-8,
+      "max": 0.010921382164216453,
+      "off": 1,
+      "centres": 254016
+    },
+    {
+      "config": "default (vieira 9, adaptive)",
+      "device": "webgpu",
+      "precision": "df64-sums",
+      "size": 512,
+      "ms": 40.72633300000007,
+      "median": 2.380710562022159e-8,
+      "max": 0.0015874430126689987,
+      "off": 1,
+      "centres": 254016
+    },
+    {
+      "config": "default (vieira 9, adaptive)",
+      "device": "webgpu",
+      "precision": "df64",
+      "size": 512,
+      "ms": 43.76145799999995,
+      "median": 3.552713678800501e-15,
+      "max": 9.592326932761353e-14,
+      "off": 0,
+      "centres": 254016
+    },
+    {
+      "config": "vieira 11",
+      "device": "wasm-cpu",
+      "precision": "f64",
+      "size": 512,
+      "ms": 189.8622089999999
+    },
+    {
+      "config": "vieira 11",
+      "device": "webgpu",
+      "precision": "f32",
+      "size": 512,
+      "ms": 20.21308399999998,
+      "median": 6.166798449669386e-8,
+      "max": 0.024404600009681587,
+      "off": 2,
+      "centres": 252004
+    },
+    {
+      "config": "vieira 11",
+      "device": "webgpu",
+      "precision": "df64-sums",
+      "size": 512,
+      "ms": 40.03266600000006,
+      "median": 2.023935152806189e-8,
+      "max": 0.0000011807196464985736,
+      "off": 0,
+      "centres": 252004
+    },
+    {
+      "config": "vieira 11",
+      "device": "webgpu",
+      "precision": "df64",
+      "size": 512,
+      "ms": 42.64395799999966,
+      "median": 1.7763568394002505e-15,
+      "max": 7.105427357601002e-14,
+      "off": 0,
+      "centres": 252004
+    },
+    {
+      "config": "fixed w = 3",
+      "device": "wasm-cpu",
+      "precision": "f64",
+      "size": 512,
+      "ms": 144.04058299999997
+    },
+    {
+      "config": "fixed w = 3",
+      "device": "webgpu",
+      "precision": "f32",
+      "size": 512,
+      "ms": 19.795333999999457,
+      "median": 6.617444370249359e-8,
+      "max": 0.009651865134864934,
+      "off": 1,
+      "centres": 254016
+    },
+    {
+      "config": "fixed w = 3",
+      "device": "webgpu",
+      "precision": "df64-sums",
+      "size": 512,
+      "ms": 39.55525000000034,
+      "median": 2.4903705764245387e-8,
+      "max": 0.0005940040674037306,
+      "off": 0,
+      "centres": 254016
+    },
+    {
+      "config": "fixed w = 3",
+      "device": "webgpu",
+      "precision": "df64",
+      "size": 512,
+      "ms": 40.63974999999937,
+      "median": 3.552713678800501e-15,
+      "max": 1.1013412404281553e-13,
+      "off": 0,
+      "centres": 254016
+    },
+    {
+      "config": "lee",
+      "device": "wasm-cpu",
+      "precision": "f64",
+      "size": 512,
+      "ms": 151.46100000000024
+    },
+    {
+      "config": "lee",
+      "device": "webgpu",
+      "precision": "f32",
+      "size": 512,
+      "ms": 17.61949999999979,
+      "median": 5.860163021509379e-8,
+      "max": 0.011488441723200182,
+      "off": 1,
+      "centres": 252004
+    },
+    {
+      "config": "lee",
+      "device": "webgpu",
+      "precision": "df64-sums",
+      "size": 512,
+      "ms": 40.195332999999664,
+      "median": 1.894997403439902e-8,
+      "max": 0.0000011807196464985736,
+      "off": 0,
+      "centres": 252004
+    },
+    {
+      "config": "lee",
+      "device": "webgpu",
+      "precision": "df64",
+      "size": 512,
+      "ms": 41.54083400000036,
+      "median": 1.7763568394002505e-15,
+      "max": 9.059419880941277e-14,
+      "off": 0,
+      "centres": 252004
+    },
+    {
+      "config": "coherence raster",
+      "device": "wasm-cpu",
+      "precision": "f64",
+      "size": 512,
+      "ms": 172.64291700000012
+    },
+    {
+      "config": "coherence raster",
+      "device": "webgpu",
+      "precision": "f32",
+      "size": 512,
+      "ms": 18.664291999999477,
+      "median": 4.892713789672598e-8,
+      "max": 7.266826393959036e-7,
+      "off": 0,
+      "centres": 254016
+    },
+    {
+      "config": "coherence raster",
+      "device": "webgpu",
+      "precision": "df64-sums",
+      "size": 512,
+      "ms": 40.90191700000014,
+      "median": 7.105427357601002e-15,
+      "max": 9.588437421825802e-7,
+      "off": 0,
+      "centres": 254016
+    },
+    {
+      "config": "coherence raster",
+      "device": "webgpu",
+      "precision": "df64",
+      "size": 512,
+      "ms": 44.57920800000011,
+      "median": 1.7763568394002505e-15,
+      "max": 2.842170943040401e-14,
+      "off": 0,
+      "centres": 254016
+    },
+    {
+      "config": "phase only",
+      "device": "wasm-cpu",
+      "precision": "f64",
+      "size": 512,
+      "ms": 168.07341600000018
+    },
+    {
+      "config": "phase only",
+      "device": "webgpu",
+      "precision": "f32",
+      "size": 512,
+      "ms": 18.767749999999978,
+      "median": 6.486679460238065e-8,
+      "max": 0.010921382164216453,
+      "off": 1,
+      "centres": 254016
+    },
+    {
+      "config": "phase only",
+      "device": "webgpu",
+      "precision": "df64-sums",
+      "size": 512,
+      "ms": 39.33937499999956,
+      "median": 2.380710562022159e-8,
+      "max": 0.0015874430126689987,
+      "off": 1,
+      "centres": 254016
+    },
+    {
+      "config": "phase only",
+      "device": "webgpu",
+      "precision": "df64",
+      "size": 512,
+      "ms": 41.24675000000025,
+      "median": 3.552713678800501e-15,
+      "max": 9.592326932761353e-14,
+      "off": 0,
+      "centres": 254016
+    }
+  ]
+}

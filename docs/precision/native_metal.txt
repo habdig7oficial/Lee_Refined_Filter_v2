@@ -1,0 +1,38 @@
+warning: `feature(generic_const_exprs)` is not supported with the next-generation trait solver
+ --> lib/src/lib.rs:2:12
+  |
+2 | #![feature(generic_const_exprs)] // needs rust nightly features
+  |            ^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `-Znext-solver=globally` is currently enabled by default for testing
+  = note: reverted the setting to `-Znext-solver=coherence` for this crate
+  = note: the currently stable trait solver will be used for this crate
+  = note: see issues #160895 <https://github.com/rust-lang/rust/issues/160895> for more information
+
+warning: `insar-phase-filter` (lib) generated 1 warning
+   Compiling app v0.1.0 (/Users/habdig7oficial/projects/IC/lee_filter/app)
+    Finished `release` profile [optimized] target(s) in 1.55s
+     Running `target/release/examples/precision_bench`
+adapter Apple M3 Pro (metal), df64 self-test: Ok { fma: true }
+table L =    1, n =   256:     5.8 ms
+table L =    1, n =  1024:    19.5 ms
+table L =    1, n =  4096:    75.1 ms
+table L =    4, n =   256:     7.0 ms
+table L =    4, n =  1024:    26.9 ms
+table L =    4, n =  4096:   102.2 ms
+table L =   16, n =   256:     9.3 ms
+table L =   16, n =  1024:    36.0 ms
+table L =   16, n =  4096:   145.2 ms
+ size precision    phase ms     all ms     median        p99        max      >1e-3
+  512 cpu              22.1            (rayon, f64)
+  512 f32               5.8        6.1    6.68e-8    4.10e-7    1.30e-2          1
+  512 df64-sums         6.6        7.7    2.39e-8    2.81e-7    1.30e-2          1
+  512 df64              9.6       10.2   2.66e-15   1.73e-14   5.95e-14          0
+ 2048 cpu             342.3            (rayon, f64)
+ 2048 f32              26.2       30.0    6.70e-8    4.11e-7    7.59e-2         13
+ 2048 df64-sums        60.1       64.9    2.40e-8    2.83e-7    7.27e-2          9
+ 2048 df64             87.0       88.6   2.66e-15   1.71e-14   7.24e-14          0
+ 4096 cpu            1413.6            (rayon, f64)
+ 4096 f32             103.4      113.0    6.70e-8    4.11e-7    1.84e-1         45
+ 4096 df64-sums       241.1      252.8    2.40e-8    2.83e-7    1.71e-1         31
+ 4096 df64            350.4      354.5   2.66e-15   1.72e-14   7.15e-14          0

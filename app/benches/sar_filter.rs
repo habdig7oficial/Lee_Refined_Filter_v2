@@ -4,7 +4,8 @@
 //!
 //! * `single_thread`: [`lib::sar_filter`], one core, $f_{64}$;
 //! * `cpu`: [`lib::sar_filter_par`], rayon tiles of [`lib::DEFAULT_BLOCK`], $f_{64}$;
-//! * `gpu`: [`lib::gpu::sar_filter_gpu`], native WGSL kernel on wgpu, $f_{32}$.
+//! * `gpu`: [`lib::gpu::sar_filter_gpu`], native WGSL kernel on wgpu, in the context's precision
+//!   (default df64, see `benches/precision.rs` for the cost of each).
 //!
 //! The input is the raw interferogram $z$ as `Complex<f32>` (what NumPy's `complex64` gives),
 //! so every timing **includes** computing $e^{j\psi}$, and for the GPU backends the upload and

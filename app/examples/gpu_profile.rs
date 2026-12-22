@@ -1,6 +1,7 @@
 //! Where the time of the GPU full filter goes (2048², vieira 9×9 adaptive, local coherence):
 //! `cargo run --release -p app --example gpu_profile --features lib/progress`.
 //! The per-phase lines come from `lib`'s `progress` feature; this prints the end-to-end time.
+//! `PRECISION=f32|df64-sums|df64` selects the GPU arithmetic (default: the library's, df64).
 use lib::gpu::{Gpu, Outputs, lee2020_filter_gpu, lee2020_filter_gpu_planes};
 use std::sync::atomic::AtomicBool;
 use lib::model::vieira::{ADAPTIVE9, DEFAULT_INDEX, FIXED9};
@@ -23,6 +24,9 @@ fn main() {
         })
         .collect();
     let gpu = Gpu::new().expect("no GPU");
+    if let Ok(p) = std::env::var("PRECISION") {
+        gpu.set_precision(lib::gpu::GpuPrecision::parse(&p).expect("PRECISION: f32, df64-sums or df64")).unwrap();
+    }
     let noise = NoiseConfig::new(4.0).build();
     // REVISE=0: no centre revision (the mmse pass without its rank counting)
     let opts = if std::env::var("REVISE").as_deref() == Ok("0") { lib::FilterOptions { revise: None, ..Default::default() } } else { Default::default() };

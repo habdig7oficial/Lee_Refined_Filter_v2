@@ -91,14 +91,14 @@ mod insar_phase_filter {
         fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
         fn sar_filter_par(&self, arr: &[Complex32], rows: usize, cols: usize, block: (usize, usize), idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
         #[cfg(feature = "gpu")]
-        fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
+        fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, idw: Option<IdwAngle>, precision: Option<lib::gpu::GpuPrecision>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled>;
         /// [`lib::lee2020_filter_cancellable`] (CPU; `parallel` selects rayon).
         #[allow(clippy::too_many_arguments)]
         fn lee2020_filter(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, parallel: bool, cancel: &AtomicBool) -> Result<Array2<Filtered>, Cancelled>;
         /// [`lib::gpu::lee2020_filter_gpu_cancellable`] (native WGSL kernel).
         #[cfg(feature = "gpu")]
         #[allow(clippy::too_many_arguments)]
-        fn lee2020_filter_gpu(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<lib::gpu::FilteredPlanes, Cancelled>;
+        fn lee2020_filter_gpu(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, gpu: &lib::gpu::Gpu, precision: lib::gpu::GpuPrecision, cancel: &AtomicBool) -> Result<lib::gpu::FilteredPlanes, Cancelled>;
     }
 
     /// `$call` on the window set itself, or wrapped in [`WithIdw`] when an IDW mode is given.
@@ -117,9 +117,9 @@ mod insar_phase_filter {
             with_idw!(self, idw, |m| lib::lee2020_filter_cancellable(m, arr, coherence, rows, cols, noise, opts, parallel, cancel))
         }
         #[cfg(feature = "gpu")]
-        fn lee2020_filter_gpu(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, gpu: &lib::gpu::Gpu, cancel: &AtomicBool) -> Result<lib::gpu::FilteredPlanes, Cancelled> {
+        fn lee2020_filter_gpu(&self, arr: &[Complex32], coherence: Option<&[f64]>, rows: usize, cols: usize, noise: &lib::noise::NoiseStats, opts: &lib::FilterOptions, idw: Option<IdwAngle>, gpu: &lib::gpu::Gpu, precision: lib::gpu::GpuPrecision, cancel: &AtomicBool) -> Result<lib::gpu::FilteredPlanes, Cancelled> {
             // planes straight from the GPU: no per-centre records on the host
-            with_idw!(self, idw, |m| lib::gpu::lee2020_filter_gpu_planes(m, arr, coherence, rows, cols, noise, opts, gpu, lib::gpu::Outputs::All, cancel))
+            with_idw!(self, idw, |m| lib::gpu::lee2020_filter_gpu_planes_with_precision(m, arr, coherence, rows, cols, noise, opts, gpu, lib::gpu::Outputs::All, Some(precision), cancel))
         }
         fn sar_filter(&self, arr: &[Complex32], rows: usize, cols: usize, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
             with_idw!(self, idw, |m| lib::sar_filter_cancellable(m, arr, rows, cols, cancel))
@@ -128,8 +128,8 @@ mod insar_phase_filter {
             with_idw!(self, idw, |m| lib::sar_filter_par_cancellable(m, arr, rows, cols, block, cancel))
         }
         #[cfg(feature = "gpu")]
-        fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, idw: Option<IdwAngle>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
-            with_idw!(self, idw, |m| lib::gpu::sar_filter_gpu_cancellable(m, arr, rows, cols, gpu, cancel))
+        fn sar_filter_gpu(&self, arr: &[Complex32], rows: usize, cols: usize, gpu: &lib::gpu::Gpu, idw: Option<IdwAngle>, precision: Option<lib::gpu::GpuPrecision>, cancel: &AtomicBool) -> Result<Array2<Selected>, Cancelled> {
+            with_idw!(self, idw, |m| lib::gpu::sar_filter_gpu_with_precision(m, arr, rows, cols, gpu, precision, cancel))
         }
     }
 
@@ -140,6 +140,45 @@ mod insar_phase_filter {
             Some("literal") => Ok(Some(IdwAngle::Literal)),
             Some("doubled") => Ok(Some(IdwAngle::Doubled)),
             Some(o) => Err(PyValueError::new_err(format!("idw must be \"literal\", \"doubled\" or None, got {o:?}"))),
+        }
+    }
+
+    /// The GPU arithmetic: `None` (the default, double-$f\_{32}$ `"df64"`) or `"f32"` / `"df64-sums"` / `"df64"`.
+    #[cfg(feature = "gpu")]
+    fn parse_precision(p: Option<&str>) -> PyResult<(lib::gpu::GpuPrecision, bool)> {
+        match p {
+            None => Ok((lib::gpu::GpuPrecision::default(), false)),
+            Some(s) => lib::gpu::GpuPrecision::parse(s)
+                .map(|p| (p, true))
+                .ok_or_else(|| PyValueError::new_err(format!("precision must be \"f32\", \"df64-sums\", \"df64\" or None, got {s:?}"))),
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    fn parse_precision(p: Option<&str>) -> PyResult<((), bool)> {
+        match p {
+            None | Some("f32" | "df64-sums" | "df64") => Ok(((), p.is_some())),
+            Some(s) => Err(PyValueError::new_err(format!("precision must be \"f32\", \"df64-sums\", \"df64\" or None, got {s:?}"))),
+        }
+    }
+
+    /// The precision the GPU `g` runs `requested` in: itself, or `"f32"` when df64 fails the
+    /// device's self-test (a `RuntimeWarning` for the default request, a `RuntimeError` for an
+    /// explicit one).
+    #[cfg(feature = "gpu")]
+    fn gpu_precision(py: Python<'_>, g: &lib::gpu::Gpu, (requested, explicit): (lib::gpu::GpuPrecision, bool), what: &str) -> PyResult<lib::gpu::GpuPrecision> {
+        if !requested.is_df64() {
+            return Ok(requested);
+        }
+        match py.detach(|| g.df64_check()) {
+            lib::gpu::Df64Check::Ok { .. } => Ok(requested),
+            lib::gpu::Df64Check::Failed(e) if explicit => {
+                Err(pyo3::exceptions::PyRuntimeError::new_err(format!("{what}: precision={:?} unavailable, double-f32 fails its self-test on this GPU: {e}", requested.name())))
+            }
+            lib::gpu::Df64Check::Failed(e) => {
+                let msg = std::ffi::CString::new(format!("{what}: double-f32 fails its self-test on this GPU ({e}); running in f32")).unwrap();
+                PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), &msg, 1)?;
+                Ok(lib::gpu::GpuPrecision::F32)
+            }
         }
     }
 
@@ -169,6 +208,12 @@ mod insar_phase_filter {
     #[cfg(not(feature = "gpu"))]
     fn gpu_kernel() -> Option<&'static ()> { None }
 
+    /// The precision type of the `gpu` feature (`()` without it).
+    #[cfg(feature = "gpu")]
+    type GpuPrec = lib::gpu::GpuPrecision;
+    #[cfg(not(feature = "gpu"))]
+    type GpuPrec = ();
+
     /// Outcome of [`run_with_fallback`].
     enum Run {
         /// Result and the device that produced it.
@@ -190,6 +235,7 @@ mod insar_phase_filter {
         block: (usize, usize),
         device: &str,
         idw: Option<IdwAngle>,
+        precision: Option<GpuPrec>,
         cancel: &AtomicBool,
     ) -> (Run, Vec<String>) {
         use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -199,7 +245,7 @@ mod insar_phase_filter {
             let r = match dev {
                 "gpu" => match gpu_kernel() {
                     #[cfg(feature = "gpu")]
-                    Some(g) => catch_unwind(AssertUnwindSafe(|| m.sar_filter_gpu(data, rows, cols, g, idw, cancel))).ok(),
+                    Some(g) => catch_unwind(AssertUnwindSafe(|| m.sar_filter_gpu(data, rows, cols, g, idw, precision, cancel))).ok(),
                     #[cfg(not(feature = "gpu"))]
                     Some(_) => None,
                     None => { why.push("gpu unavailable (module built without `gpu`, or no working adapter)".into()); continue; }
@@ -269,6 +315,7 @@ mod insar_phase_filter {
         block: (usize, usize),
         same: bool,
         idw: Option<IdwAngle>,
+        precision: Option<&str>,
     ) -> PyResult<SelectedArrays<'py>> {
         if !DEVICES.contains(&device) {
             return Err(PyValueError::new_err(format!("device must be one of {DEVICES:?}, got {device:?}")));
@@ -285,8 +332,16 @@ mod insar_phase_filter {
             (data, rows, cols)
         };
         // Runs on a worker thread without the GIL; Ctrl-C cancels it.
+        let requested = parse_precision(precision)?;
+        #[cfg(feature = "gpu")]
+        let prec = match gpu_kernel() {
+            Some(g) if device == "gpu" => Some(gpu_precision(py, g, requested, "sar_filter")?),
+            _ => None,
+        };
+        #[cfg(not(feature = "gpu"))]
+        let prec = { let _ = requested; None };
         let cancel = AtomicBool::new(false);
-        let (r, why) = interruptible(py, &cancel, || run_with_fallback(f, data, rows, cols, block, device, idw, &cancel))?;
+        let (r, why) = interruptible(py, &cancel, || run_with_fallback(f, data, rows, cols, block, device, idw, prec, &cancel))?;
         if let Run::Done(_, used) = &r && *used != device {
             let msg = std::ffi::CString::new(format!("sar_filter: {}; fell back to {used:?}", why.join("; "))).unwrap();
             PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyRuntimeWarning>(), &msg, 1)?;
@@ -486,7 +541,7 @@ mod insar_phase_filter {
             same: bool,
             idw: Option<&str>,
         ) -> PyResult<SelectedArrays<'py>> {
-            run_filter(py, self.inner.filter(), z, device, block, same, parse_idw(idw)?)
+            run_filter(py, self.inner.filter(), z, device, block, same, parse_idw(idw)?, None)
         }
 
         fn __repr__(&self) -> String {
@@ -585,13 +640,14 @@ mod insar_phase_filter {
     /// fails:
     ///
     /// * `"gpu"` (default): native WGSL kernel on wgpu (`lib::gpu`), $e^{j\psi}$ computed on the
-    ///   device, $f_{32}$; values within $\approx 10^{-5}$ of the CPU versions, decisions may differ
-    ///   only on numerical near-ties.
+    ///   device, in `precision` (see `lee2020_filter`): `None` / `"df64"` (default, double-$f_{32}$,
+    ///   values within $\approx 10^{-13}$ of the CPU), `"df64-sums"` or `"f32"` (values within
+    ///   $\approx 10^{-5}$, decisions may differ on numerical near-ties).
     /// * `"cpu"`: all cores (rayon) in tiles of `block` $= (b_h, b_w)$ centres, $f_{64}$,
     ///   bit-identical to `"single"`.
     /// * `"single"`: one thread, $f_{64}$.
     #[pyfunction]
-    #[pyo3(signature = (ptr, size = None, device = "gpu", block = lib::DEFAULT_BLOCK, same = false, model = "vieira", idw = None))]
+    #[pyo3(signature = (ptr, size = None, device = "gpu", block = lib::DEFAULT_BLOCK, same = false, model = "vieira", idw = None, precision = None))]
     #[allow(clippy::too_many_arguments)]
     fn sar_filter<'py>(
         py: Python<'py>,
@@ -602,9 +658,10 @@ mod insar_phase_filter {
         same: bool,
         model: &str,
         idw: Option<&str>,
+        precision: Option<&str>,
     ) -> PyResult<SelectedArrays<'py>> {
         let idw = parse_idw(idw)?;
-        run_filter(py, window_set(model, size, None)?, ptr, device, block, same, idw)
+        run_filter(py, window_set(model, size, None)?, ptr, device, block, same, idw, precision)
     }
 
     /// Default vieira window side: $9 \times 9$ (as accurate as the paper's windows and the
@@ -710,7 +767,7 @@ mod insar_phase_filter {
             same: bool,
             idw: Option<&str>,
         ) -> PyResult<SelectedArrays<'py>> {
-            run_filter(py, &LEE2020, z, device, block, same, parse_idw(idw)?)
+            run_filter(py, &LEE2020, z, device, block, same, parse_idw(idw)?, None)
         }
         fn __repr__(&self) -> String { "LeeWindows()".into() }
     }
@@ -804,20 +861,40 @@ mod insar_phase_filter {
     ///
     /// * `distribution`: `"lee"` (default, recommended; any real $L$) or `"gierull"` (integer
     ///   $L \ge 2$, non-integer $L$ rounded; **not recommended**, emits a `UserWarning`);
-    /// * `lookup`: `True` (default) precomputes a table once (a few ms, then about 27 ns per query,
-    ///   error $\le 10^{-6}$ rad); `False` computes every query directly (root search + integrals,
-    ///   about 160 µs each) as an exact reference;
+    /// * `lookup`: `True` (default) precomputes a table once (then about 27 ns per query);
+    ///   `False` computes every query directly (root search + integrals, about 160 µs each) as an
+    ///   exact reference;
+    /// * `table_size`: grid intervals $n$ of the table. `None` (default) picks per platform: 1024
+    ///   (error $\le 2.1 \cdot 10^{-10}$ rad, built in 20–40 ms) for the CPU and the double-$f\_{32}$
+    ///   GPU, 256 (error $\le 5.5 \cdot 10^{-8}$ rad, 6–11 ms) when `lee2020_filter` runs on the GPU
+    ///   in $f\_{32}$, which cannot resolve a finer table. The error falls as $n^{-4}$;
     /// * `xi`: sigma-range proportion (0.9); `normalized`: divide $\sigma\_v^2$ by $\xi$.
+    ///
+    /// The tables are built on first use (once per size) and then reused.
     #[pyclass(name = "NoiseStats", frozen)]
     struct PyNoiseStats {
-        inner: lib::noise::NoiseStats,
+        cfg: lib::noise::NoiseConfig,
+        /// The default table (CPU, double-$f\_{32}$ GPU) and the one for the $f\_{32}$ GPU.
+        full: std::sync::OnceLock<lib::noise::NoiseStats>,
+        gpu_f32: std::sync::OnceLock<lib::noise::NoiseStats>,
+    }
+
+    impl PyNoiseStats {
+        /// The statistics for the target: `gpu_f32` when they feed the $f\_{32}$ GPU.
+        fn stats(&self, gpu_f32: bool) -> &lib::noise::NoiseStats {
+            if gpu_f32 && self.cfg.lookup && self.cfg.table_size.is_none() {
+                self.gpu_f32.get_or_init(|| self.cfg.build_for(true))
+            } else {
+                self.full.get_or_init(|| self.cfg.build())
+            }
+        }
     }
 
     #[pymethods]
     impl PyNoiseStats {
         #[new]
-        #[pyo3(signature = (looks, distribution = "lee", lookup = true, xi = 0.9, normalized = false))]
-        fn new(py: Python<'_>, looks: f64, distribution: &str, lookup: bool, xi: f64, normalized: bool) -> PyResult<Self> {
+        #[pyo3(signature = (looks, distribution = "lee", lookup = true, xi = 0.9, normalized = false, table_size = None))]
+        fn new(py: Python<'_>, looks: f64, distribution: &str, lookup: bool, xi: f64, normalized: bool, table_size: Option<usize>) -> PyResult<Self> {
             use lib::noise::{Distribution, NoiseConfig};
             let d = match distribution {
                 "lee" => Distribution::Lee,
@@ -830,45 +907,55 @@ mod insar_phase_filter {
             if !(xi > 0.0 && xi <= 1.0) {
                 return Err(PyValueError::new_err(format!("xi must be in (0, 1], got {xi}")));
             }
-            let cfg = NoiseConfig::new(looks).distribution(d).lookup(lookup).xi(xi).normalized(normalized);
+            let mut cfg = NoiseConfig::new(looks).distribution(d).lookup(lookup).xi(xi).normalized(normalized);
+            if let Some(n) = table_size {
+                if n < 2 {
+                    return Err(PyValueError::new_err(format!("table_size must be at least 2, got {n}")));
+                }
+                cfg = cfg.table_size(n);
+            }
             for w in cfg.warnings() {
                 let msg = std::ffi::CString::new(w).unwrap();
                 PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyUserWarning>(), &msg, 1)?;
             }
-            Ok(Self { inner: py.detach(|| cfg.build()) })
+            Ok(Self { cfg, full: Default::default(), gpu_f32: Default::default() })
         }
 
         /// $\psi\_\xi$ at each coherence of `rho` (any shape).
         fn psi_xi<'py>(&self, py: Python<'py>, rho: numpy::PyReadonlyArrayDyn<f64>) -> Bound<'py, numpy::PyArrayDyn<f64>> {
             let r = rho.as_array().to_owned();
-            py.detach(|| r.mapv(|x| self.inner.psi_xi(x))).into_pyarray(py)
+            py.detach(|| r.mapv(|x| self.stats(false).psi_xi(x))).into_pyarray(py)
         }
 
         /// $\sigma\_v^2$ at each coherence of `rho` (any shape).
         fn sigma_v2<'py>(&self, py: Python<'py>, rho: numpy::PyReadonlyArrayDyn<f64>) -> Bound<'py, numpy::PyArrayDyn<f64>> {
             let r = rho.as_array().to_owned();
-            py.detach(|| r.mapv(|x| self.inner.sigma_v2(x))).into_pyarray(py)
+            py.detach(|| r.mapv(|x| self.stats(false).sigma_v2(x))).into_pyarray(py)
         }
 
+        /// The table size set (`None`: per platform, 1024 or 256).
+        #[getter]
+        fn table_size(&self) -> Option<usize> { self.cfg.table_size }
         #[getter]
         fn distribution(&self) -> &'static str {
-            match self.inner.config().distribution { lib::noise::Distribution::Lee => "lee", lib::noise::Distribution::Gierull => "gierull" }
+            match self.cfg.distribution { lib::noise::Distribution::Lee => "lee", lib::noise::Distribution::Gierull => "gierull" }
         }
         #[getter]
-        fn lookup(&self) -> bool { self.inner.config().lookup }
+        fn lookup(&self) -> bool { self.cfg.lookup }
         #[getter]
-        fn looks(&self) -> f64 { self.inner.config().looks }
+        fn looks(&self) -> f64 { self.cfg.looks }
         /// The $L$ the model uses ($\operatorname{round}(L)$ for Gierull).
         #[getter]
-        fn effective_looks(&self) -> f64 { self.inner.config().effective_looks() }
+        fn effective_looks(&self) -> f64 { self.cfg.effective_looks() }
         #[getter]
-        fn xi(&self) -> f64 { self.inner.config().xi }
+        fn xi(&self) -> f64 { self.cfg.xi }
         #[getter]
-        fn normalized(&self) -> bool { self.inner.config().normalized }
+        fn normalized(&self) -> bool { self.cfg.normalized }
 
         fn __repr__(&self) -> String {
-            let c = self.inner.config();
-            format!("NoiseStats(looks={}, distribution={:?}, lookup={}, xi={}, normalized={})",
+            let c = &self.cfg;
+            let n = c.table_size.map_or("None".to_string(), |n| n.to_string());
+            format!("NoiseStats(looks={}, distribution={:?}, lookup={}, xi={}, normalized={}, table_size={n})",
                 c.looks, self.distribution(), c.lookup, c.xi, c.normalized)
         }
     }
@@ -900,17 +987,24 @@ mod insar_phase_filter {
     ///   of the phasor sum), `"anchor"` (around $\varphi\_0$, linear mean), `"literal"` (unwrap around
     ///   $\varphi\_0$, range around the revised centre as Lee 2020 prints it) or `"centre"` (everything
     ///   around the revised centre);
-    /// * `device`: `"gpu"` (default), the native WGSL kernel from $z$ to $\hat\psi\_x$ in $f\_{32}$
-    ///   (about 5× the CPU; phase within $\approx 10^{-6}$ rad of the CPU, a centre may differ more
-    ///   where a near-tie flips), falling back to `"cpu"` with a `RuntimeWarning` when no GPU is
-    ///   available; or `"cpu"` (rayon) / `"single"`, identical results in $f\_{64}$;
+    /// * `device`: `"gpu"` (default), the native WGSL kernel from $z$ to $\hat\psi\_x$, falling back to
+    ///   `"cpu"` with a `RuntimeWarning` when no GPU is available; or `"cpu"` (rayon) / `"single"`,
+    ///   identical results in $f\_{64}$;
+    /// * `precision`: the GPU's arithmetic (`lib::gpu::GpuPrecision`; ignored on the CPU).
+    ///   `None` (default) = `"df64"`: double-$f\_{32}$ everywhere, phase within $\approx 10^{-13}$ rad
+    ///   of the CPU (median $3 \cdot 10^{-15}$), about 4× faster than `"cpu"` at 2048²;
+    ///   `"df64-sums"`: double-$f\_{32}$ sums and result, $f\_{32}$ per-point angles (median
+    ///   $2 \cdot 10^{-8}$); `"f32"`: about 3× faster than `"df64"`, median $7 \cdot 10^{-8}$ rad, a centre
+    ///   may differ more where a near-tie flips. Where double-$f\_{32}$ fails its self-test on the
+    ///   device, the default runs in `"f32"` with a `RuntimeWarning` and an explicit `"df64"` /
+    ///   `"df64-sums"` raises `RuntimeError`. Timings per device: `precision.md`;
     /// * `same`: pad symmetrically first so the output is $(R, C)$.
     ///
     /// Returns `(phase, b, rho, count)`: $\hat\psi\_x \in (-\pi, \pi]$, the MMSE weight $b$, the
     /// $\vert\rho\vert$ used and the number of window pixels in the sigma range, each of shape
     /// $(R - 2e, C - 2e)$ (or $(R, C)$ with `same=True`).
     #[pyfunction]
-    #[pyo3(signature = (z, noise, coherence = None, size = None, model = "vieira", idw = None, revise = Some(3), trim = None, centre = "revised", variant = "complex", device = "gpu", same = false, width = None, with_width = false))]
+    #[pyo3(signature = (z, noise, coherence = None, size = None, model = "vieira", idw = None, revise = Some(3), trim = None, centre = "revised", variant = "complex", device = "gpu", same = false, width = None, with_width = false, precision = None))]
     #[allow(clippy::too_many_arguments)]
     fn lee2020_filter<'py>(
         py: Python<'py>,
@@ -928,6 +1022,7 @@ mod insar_phase_filter {
         same: bool,
         width: Option<f64>,
         with_width: bool,
+        precision: Option<&str>,
     ) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
         use lib::model::mmse::{CentreValue, MmseVariant};
         let variant = match variant {
@@ -967,7 +1062,16 @@ mod insar_phase_filter {
             None => None,
         };
         let opts = lib::FilterOptions { revise, trim, centre, variant };
-        let stats = &noise.inner;
+        let noise: &PyNoiseStats = &noise; // Sync, unlike the PyRef
+        let requested = parse_precision(precision)?;
+        // the GPU's effective precision (before the worker thread: it may warn)
+        #[cfg(feature = "gpu")]
+        let prec = match gpu_kernel() {
+            Some(g) if device == "gpu" => Some(gpu_precision(py, g, requested, "lee2020_filter")?),
+            _ => None,
+        };
+        #[cfg(not(feature = "gpu"))]
+        let _ = requested;
         let (pz, pc);
         let (data, coh, rows, cols) = if same {
             let e = f.side() / 2;
@@ -987,16 +1091,21 @@ mod insar_phase_filter {
             if device == "gpu" {
                 match gpu_kernel() {
                     #[cfg(feature = "gpu")]
-                    Some(g) => match catch_unwind(AssertUnwindSafe(|| f.lee2020_filter_gpu(data, coh, rows, cols, stats, &opts, idw, g, &cancel))) {
-                        Ok(r) => return (r.map(Res::Gpu), None),
-                        Err(_) => why = Some("the gpu kernel failed"),
-                    },
+                    Some(g) => {
+                        let p = prec.unwrap_or_default();
+                        // the table for this target: 256 intervals for the f32 GPU unless set
+                        let stats = noise.stats(p == lib::gpu::GpuPrecision::F32);
+                        match catch_unwind(AssertUnwindSafe(|| f.lee2020_filter_gpu(data, coh, rows, cols, stats, &opts, idw, g, p, &cancel))) {
+                            Ok(r) => return (r.map(Res::Gpu), None),
+                            Err(_) => why = Some("the gpu kernel failed"),
+                        }
+                    }
                     #[cfg(not(feature = "gpu"))]
                     Some(_) => {}
                     None => why = Some("gpu unavailable (module built without `gpu`, or no working adapter)"),
                 }
             }
-            (f.lee2020_filter(data, coh, rows, cols, stats, &opts, idw, device != "single", &cancel).map(Res::Cpu), why)
+            (f.lee2020_filter(data, coh, rows, cols, noise.stats(false), &opts, idw, device != "single", &cancel).map(Res::Cpu), why)
         })?;
         if let Some(why) = why {
             let msg = std::ffi::CString::new(format!("lee2020_filter: {why}; fell back to \"cpu\"")).unwrap();
@@ -1019,11 +1128,12 @@ mod insar_phase_filter {
             #[cfg(feature = "gpu")]
             Res::Gpu(p) => {
                 use rayon::prelude::*;
-                // f32 planes widened to the float64 arrays of the CPU path
+                // f32 planes widened to the float64 arrays of the CPU path; the phase in df64
+                // modes as hi + lo
                 let shape = (p.rows, p.cols);
                 let wide = |x: &[f32]| Array2::from_shape_vec(shape, x.par_iter().map(|&v| v as f64).collect()).unwrap();
                 let mut v = vec![
-                    wide(&p.phase).into_pyarray(py).into_any(),
+                    Array2::from_shape_vec(shape, p.phase_f64()).unwrap().into_pyarray(py).into_any(),
                     wide(&p.b).into_pyarray(py).into_any(),
                     wide(&p.rho).into_pyarray(py).into_any(),
                     Array2::from_shape_vec(shape, p.count.clone()).unwrap().into_pyarray(py).into_any(),

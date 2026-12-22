@@ -23,17 +23,40 @@
 //! uniform in the coherence angle $\varphi$. It is dense near 1, where $\psi\_\xi$ falls steeply, and
 //! $\psi\_\xi$ is close to linear in $\varphi$ at both ends ($\propto \varphi$ near $\rho = 0$,
 //! $\propto \sqrt{1-\rho^2} = \cos\varphi$ near 1), which keeps the interpolation error small.
-//! (A first version used $\rho = \rho\_{max}\sin(\frac{\pi}{2}\frac{i}{n})$, which is flat at its last node:
-//! $\psi\_\xi$ then bends sharply over the last intervals and the error grew to $4\cdot10^{-6}$ rad.)
 //! A lookup maps $\vert\rho\vert$ back to the fractional index $t = n \arcsin\vert\rho\vert / \arcsin\rho\_{max}$ (no
-//! search) and interpolates with a monotone cubic Hermite (central slopes + Fritsch–Carlson limiter), so the table stays
-//! monotone like the true curves. $\vert\rho\vert > \rho\_{max}$ is clamped to $\rho\_{max}$. Two extra nodes are
-//! solved beyond each end (below 0 at negative $\rho$: the pdf formula is analytic in $\rho$, a
-//! negative $\rho$ being the same density shifted by $\pi$), so the end intervals in use have
-//! two-sided slopes.
+//! search) and interpolates with a monotone cubic Hermite (fourth-order central slopes + Fritsch–Carlson
+//! limiter, see `Pchip::new`), so the table stays monotone like the true curves.
+//! $\vert\rho\vert > \rho\_{max}$ is clamped to $\rho\_{max}$. Two extra nodes are solved beyond each end
+//! (below 0 at negative $\rho$: the pdf formula is analytic in $\rho$, a negative $\rho$ being the
+//! same density shifted by $\pi$), so the end intervals in use have two-sided slopes.
 //!
-//! Interpolation error (default $n = 256$, against direct solves at the interval midpoints):
-//! $\le 10^{-6}$ rad on $\psi\_\xi$ and relative $\le 10^{-5}$ on $\sigma\_v^2$ (`table_interpolation_error`).
+//! # Grid size
+//!
+//! The error of the interpolant falls as $n^{-4}$ (16× per doubling of $n$) down to the accuracy of
+//! the direct solves ($\approx 7 \cdot 10^{-13}$ rad). Worst case over 5 points per interval
+//! ($u = 0.2, \frac13, \frac12, \frac23, 0.8$), against direct solves, $\xi = 0.9$, the largest over Lee
+//! $L \in \\{1, 4, 16\\}$ and Gierull $L = 8$ (`table_error_vs_n`):
+//!
+//! | $n$ | $\max\vert\Delta\psi\_\xi\vert$ (rad) | $\max\vert\Delta\sigma\_v^2\vert / \sigma\_v^2$ | build (Lee, $L = 16$) |
+//! |---|---|---|---|
+//! | 256 ($f\_{32}$ GPU) | $5.5 \cdot 10^{-8}$ | $3.7 \cdot 10^{-8}$ | 10 ms |
+//! | 512 | $3.3 \cdot 10^{-9}$ | $2.5 \cdot 10^{-9}$ | 19 ms |
+//! | **1024** (default) | $2.1 \cdot 10^{-10}$ | $1.6 \cdot 10^{-10}$ | 38 ms |
+//! | 2048 | $1.3 \cdot 10^{-11}$ | $1.0 \cdot 10^{-11}$ | 78 ms |
+//! | 4096 | $8.7 \cdot 10^{-13}$ | $2.4 \cdot 10^{-12}$ | 147 ms |
+//!
+//! The largest errors are at large $L$ (the steepest $\psi\_\xi$); $L = 1$ is about 200× lower. The
+//! build time grows as $n$ and with $L$ ($L = 1$: 6–80 ms).
+//!
+//! History: the first tables had $n = 256$ and second-order slopes $\frac{y\_{i+1} - y\_{i-1}}{2}$, an
+//! $O(n^{-3})$ error that vanishes at the interval midpoints, where it was measured
+//! ($10^{-6}$ rad there; $\approx 4 \cdot 10^{-6}$ at $u \approx \frac13$ for $L = 16$). A grid
+//! $\rho = \rho\_{max}\sin(\frac{\pi}{2}\frac{i}{n})$, flat at its last node, was worse still.
+//!
+//! [`NoiseTable::DEFAULT_N`] $= 1024$ is the default of the CPU and of the GPU in double-$f\_{32}$;
+//! the GPU in plain $f\_{32}$ resolves only $\approx 2.4 \cdot 10^{-7}$ rad near $\pi$ (one ulp), so it
+//! defaults to [`NoiseTable::GPU_F32_N`] $= 256$, whose error is already below that
+//! ([`NoiseConfig::resolved_table_size`](super::NoiseConfig::resolved_table_size)).
 
 use super::{quad::integrate, PhaseModel};
 use core::f64::consts::PI;
@@ -107,12 +130,16 @@ struct Pchip {
 }
 
 impl Pchip {
-    /// Second-order central-difference slopes $d\_i = \frac{y\_{i+1} - y\_{i-1}}{2}$ (one-sided second
-    /// order at the ends), then the Fritsch–Carlson monotonicity limiter: $d\_i = 0$ at a local
-    /// extremum, and on each interval with secant $s\_i$, if $\alpha^2 + \beta^2 > 9$
+    /// Fourth-order central-difference slopes
+    /// $d\_i = \frac{-y\_{i+2} + 8 y\_{i+1} - 8 y\_{i-1} + y\_{i-2}}{12}$ (second order next to the ends,
+    /// one-sided second order at them), then the Fritsch–Carlson monotonicity limiter: $d\_i = 0$ at
+    /// a local extremum, and on each interval with secant $s\_i$, if $\alpha^2 + \beta^2 > 9$
     /// ($\alpha = d\_i/s\_i$, $\beta = d\_{i+1}/s\_i$) both slopes are scaled by $3/\sqrt{\alpha^2+\beta^2}$. The
-    /// result is monotone wherever the data are, and third-order accurate where the limiter is
-    /// inactive (the harmonic-mean slopes of classic PCHIP are only first order).
+    /// result is monotone wherever the data are, and fourth-order accurate where the limiter is
+    /// inactive: the Hermite cubic with exact slopes errs by $O(h^4)$, a slope error $\delta d$ adds
+    /// $h\_{10}(u)\,\delta d\_i + h\_{11}(u)\,\delta d\_{i+1}$, which is $O(h^3)$ for second-order slopes (largest
+    /// at $u \approx \frac13, \frac23$; it cancels at the midpoint) and $O(h^5)$ for fourth-order ones.
+    /// (The harmonic-mean slopes of classic PCHIP are only first order.)
     fn new(y: Vec<f64>) -> Self {
         let n = y.len();
         let s: Vec<f64> = y.windows(2).map(|w| w[1] - w[0]).collect();
@@ -123,7 +150,13 @@ impl Pchip {
             d[0] = (-3.0 * y[0] + 4.0 * y[1] - y[2]) / 2.0;
             d[n - 1] = (3.0 * y[n - 1] - 4.0 * y[n - 2] + y[n - 3]) / 2.0;
             for i in 1..n - 1 {
-                d[i] = if s[i - 1] * s[i] > 0.0 { (y[i + 1] - y[i - 1]) / 2.0 } else { 0.0 };
+                d[i] = if s[i - 1] * s[i] <= 0.0 {
+                    0.0
+                } else if i >= 2 && i + 2 < n {
+                    (-y[i + 2] + 8.0 * y[i + 1] - 8.0 * y[i - 1] + y[i - 2]) / 12.0
+                } else {
+                    (y[i + 1] - y[i - 1]) / 2.0
+                };
             }
             for i in 0..n - 1 {
                 if s[i] == 0.0 {
@@ -174,8 +207,10 @@ pub struct NoiseTable {
 }
 
 impl NoiseTable {
-    /// Default grid intervals $n$.
-    pub const DEFAULT_N: usize = 256;
+    /// Default grid intervals $n$ (CPU, GPU in double-$f\_{32}$); see [Grid size](self#grid-size).
+    pub const DEFAULT_N: usize = 1024;
+    /// Default grid intervals for the GPU in plain $f\_{32}$, which cannot resolve a finer table.
+    pub const GPU_F32_N: usize = 256;
     /// Largest tabulated coherence (lookups are clamped to it).
     pub const RHO_MAX: f64 = 0.999;
     /// Nodes solved beyond each end ($\rho \lt  0$ and $\rho > \rho\_{max}$), only to give the end
@@ -232,16 +267,27 @@ impl NoiseTable {
         (0..=self.n).map(|i| (phi_max * i as f64 / self.n as f64).sin()).collect()
     }
 
-    /// The table as the GPU kernel reads it: `(rho_max, scale, extra, data)` with
+    /// The table as the $f\_{32}$ GPU kernel reads it: `(rho_max, scale, extra, data)` with
     /// $t = \arcsin(\min(\vert\rho\vert, \rho\_{max}))\cdot\mathrm{scale} + \mathrm{extra}$ and `data` the
     /// node values and slopes of $\psi\_\xi$ then $\sigma\_v^2$, each `nodes` long, in $f\_{32}$:
-    /// `[psi_y, psi_d, sig_y, sig_d]`.
+    /// `[psi_y, psi_d, sig_y, sig_d]`. `rho_max` and `scale` as (hi, lo) pairs, lo $= 0$ here.
     #[cfg(feature = "gpu")]
-    pub(crate) fn gpu_data(&self) -> (f32, f32, f32, Vec<f32>) {
+    pub(crate) fn gpu_data(&self) -> ([f32; 2], [f32; 2], f32, Vec<f32>) {
         let data = [&self.psi.y, &self.psi.d, &self.sig.y, &self.sig.d].into_iter().flatten().map(|&v| v as f32).collect();
-        (self.rho_max as f32, (self.n as f64 / self.rho_max.asin()) as f32, Self::EXTRA as f32, data)
+        ([self.rho_max as f32, 0.0], [(self.n as f64 / self.rho_max.asin()) as f32, 0.0], Self::EXTRA as f32, data)
     }
 
+    /// [`gpu_data`](Self::gpu_data) for the df64 kernels: every value as its df64 pair
+    /// ([`split`](crate::gpu::df64::split)), `data` interleaved `[hi, lo, hi, lo, ...]`.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_data_df64(&self) -> ([f32; 2], [f32; 2], f32, Vec<f32>) {
+        use crate::gpu::df64::split;
+        let data = [&self.psi.y, &self.psi.d, &self.sig.y, &self.sig.d].into_iter().flatten().flat_map(|&v| split(v)).collect();
+        (split(self.rho_max), split(self.n as f64 / self.rho_max.asin()), Self::EXTRA as f32, data)
+    }
+
+    /// Grid intervals $n$.
+    pub fn intervals(&self) -> usize { self.n }
     pub fn name(&self) -> &str { &self.name }
     pub fn xi(&self) -> f64 { self.xi }
     pub fn normalized(&self) -> bool { self.normalized }

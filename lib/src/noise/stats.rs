@@ -15,8 +15,10 @@
 //! table no speed gain either. [`NoiseConfig::warnings`] reports this; the Python binding emits it
 //! as a `UserWarning`.
 //!
-//! The table's interpolation error is $\le 10^{-6}$ rad on $\psi\_\xi$ and $\le 10^{-5}$ relative on
-//! $\sigma\_v^2$ ([`NoiseTable`]); "direct" removes it at about 6000× the cost per query.
+//! The table's interpolation error with the default $n = 1024$ intervals is $\le 2.1 \cdot 10^{-10}$ rad
+//! on $\psi\_\xi$ and $\le 1.6 \cdot 10^{-10}$ relative on $\sigma\_v^2$ (it falls as $n^{-4}$, see
+//! [`NoiseTable`](super::table#grid-size)); [`NoiseConfig::table_size`] chooses $n$, and "direct"
+//! removes the error at about 6000× the cost per query.
 
 use super::{table, Gierull, Lee, NoiseTable, PhaseModel};
 
@@ -50,6 +52,9 @@ pub struct NoiseConfig {
     pub xi: f64,
     pub lookup: bool,
     pub normalized: bool,
+    /// Table grid intervals $n$; `None` picks per platform
+    /// ([`resolved_table_size`](Self::resolved_table_size)).
+    pub table_size: Option<usize>,
 }
 
 impl NoiseConfig {
@@ -60,7 +65,7 @@ impl NoiseConfig {
     /// If $L \le 0$ or not finite.
     pub fn new(looks: f64) -> Self {
         assert!(looks > 0.0 && looks.is_finite(), "the number of looks must be > 0, got {looks}");
-        Self { distribution: Distribution::Lee, looks, xi: 0.9, lookup: true, normalized: false }
+        Self { distribution: Distribution::Lee, looks, xi: 0.9, lookup: true, normalized: false, table_size: None }
     }
 
     pub fn distribution(mut self, d: Distribution) -> Self {
@@ -90,6 +95,26 @@ impl NoiseConfig {
     pub fn normalized(mut self, normalized: bool) -> Self {
         self.normalized = normalized;
         self
+    }
+
+    /// Grid intervals $n \ge 2$ of the lookup table (default: per platform, see
+    /// [`resolved_table_size`](Self::resolved_table_size)). The error falls as $n^{-4}$, the build
+    /// time grows as $n$.
+    ///
+    /// # Panics
+    ///
+    /// If $n \lt 2$.
+    pub fn table_size(mut self, n: usize) -> Self {
+        assert!(n >= 2, "the table needs at least 2 grid intervals, got {n}");
+        self.table_size = Some(n);
+        self
+    }
+
+    /// The table size used: the one set with [`table_size`](Self::table_size), else
+    /// [`NoiseTable::GPU_F32_N`] $= 256$ when the table is for the GPU in plain $f\_{32}$ (`gpu_f32`;
+    /// a finer table is below its resolution) and [`NoiseTable::DEFAULT_N`] $= 1024$ otherwise.
+    pub fn resolved_table_size(&self, gpu_f32: bool) -> usize {
+        self.table_size.unwrap_or(if gpu_f32 { NoiseTable::GPU_F32_N } else { NoiseTable::DEFAULT_N })
     }
 
     /// The number of looks the model actually uses: $L$ for Lee, $\operatorname{round}(L)$ (at least 2)
@@ -130,11 +155,18 @@ impl NoiseConfig {
         }
     }
 
-    /// Builds the statistics: a [`NoiseTable`] (a few ms) or the direct evaluator.
+    /// Builds the statistics: a [`NoiseTable`] (6–40 ms at the default size) or the direct
+    /// evaluator. Same as [`build_for(false)`](Self::build_for).
     pub fn build(&self) -> NoiseStats {
+        self.build_for(false)
+    }
+
+    /// [`build`](Self::build) with the table size for the target: `gpu_f32` is `true` when the
+    /// statistics feed the GPU in plain $f\_{32}$ ([`resolved_table_size`](Self::resolved_table_size)).
+    pub fn build_for(&self, gpu_f32: bool) -> NoiseStats {
         let model = self.model();
         let source = if self.lookup {
-            Source::Table(NoiseTable::build(&*model, self.xi, self.normalized))
+            Source::Table(NoiseTable::build_with(&*model, self.xi, self.normalized, self.resolved_table_size(gpu_f32)))
         } else {
             Source::Direct(model)
         };
@@ -193,7 +225,12 @@ impl NoiseStats {
     pub(crate) fn table(&self) -> std::borrow::Cow<'_, NoiseTable> {
         match &self.source {
             Source::Table(t) => std::borrow::Cow::Borrowed(t),
-            Source::Direct(m) => std::borrow::Cow::Owned(NoiseTable::build(&**m, self.config.xi, self.config.normalized)),
+            Source::Direct(m) => std::borrow::Cow::Owned(NoiseTable::build_with(
+                &**m,
+                self.config.xi,
+                self.config.normalized,
+                self.config.resolved_table_size(false),
+            )),
         }
     }
 }
@@ -223,7 +260,7 @@ mod tests {
             let (t, x) = (c.build(), c.lookup(false).build());
             for rho in [0.0, 0.2, 0.55, 0.9, 0.99, 0.999, 1.0] {
                 let (a, b) = (t.stats(rho), x.stats(rho));
-                assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-5 * b.1, "{d:?} rho={rho}: {a:?} vs {b:?}");
+                assert!((a.0 - b.0).abs() < 3e-10 && (a.1 - b.1).abs() < 3e-10 * b.1, "{d:?} rho={rho}: {a:?} vs {b:?}");
                 assert_eq!(x.psi_xi(rho), b.0);
             }
         }

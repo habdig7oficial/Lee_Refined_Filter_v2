@@ -52,13 +52,20 @@ pub fn e_pow_phase<T: Float, S>(arr: &ArrayBase<S, Ix2>) -> Array2<Complex<T>> w
     arr.mapv(|x| Complex::new(x.cos(), x.sin()))
 }
 
-/// $e^{j\psi}$ with $\psi = \arg z$, computed in `T` (as [`interferogram::gen_phase`] then
-/// [`e_pow_phase`]) and widened to $\mathbb{C}\_{64}$, the input of
-/// the coarse step ([`coarse::narrow_down`]).
+/// $e^{j\psi}$ with $\psi = \arg z$, the input of the coarse step ([`coarse::narrow_down`]):
+/// $z$ is widened to $\mathbb{C}\_{64}$ first (exact), then $\psi$, $\cos\psi$ and $\sin\psi$ are taken
+/// in $f\_{64}$, so an $f\_{32}$ input is not limited to $f\_{32}$ accuracy (it was before: $\approx 6 \cdot 10^{-8}$
+/// rad, which also capped the agreement of the double-$f\_{32}$ GPU with the CPU).
 #[inline]
 pub fn phasor<T: Float>(z: &Complex<T>) -> Complex64 {
-    let psi = z.arg();
-    Complex64::new(psi.cos().to_f64().unwrap(), psi.sin().to_f64().unwrap())
+    let psi = arg_f64(z);
+    Complex64::new(psi.cos(), psi.sin())
+}
+
+/// $\arg z$ in $f\_{64}$ for any `T` (the components are widened first, exactly).
+#[inline]
+pub fn arg_f64<T: Float>(z: &Complex<T>) -> f64 {
+    Complex64::new(z.re.to_f64().unwrap(), z.im.to_f64().unwrap()).arg()
 }
 
 /// Debug header (feature `progress`): window data and image size.
@@ -120,8 +127,9 @@ pub fn sar_filter_cancellable<T: Float, W: WindowSet>(
     #[cfg(feature = "progress")]
     let t0 = { report_header(window, rows, cols, "sequential"); std::time::Instant::now() };
 
-    let phase = crate::interferogram::gen_phase(arr, rows, cols);
-    let z = e_pow_phase(&phase).mapv(|v| Complex64::new(v.re.to_f64().unwrap(), v.im.to_f64().unwrap()));
+    assert_eq!(arr.len(), rows * cols, "Array dimensions do not match input lenght");
+    // e^{j psi} in f64 (`phasor`), as the parallel version
+    let z = Array2::from_shape_vec((rows, cols), arr.iter().map(phasor).collect()).unwrap();
     let coarse = coarse::narrow_down_all_cancellable(window, &z, cancel)?;
     let refined = refine::refine_all_cancellable(window, &coarse, cancel)?;
     let out = select::select_all_cancellable(window, &z, &coarse, &refined, cancel)?;
@@ -198,10 +206,10 @@ impl Default for FilterOptions {
     }
 }
 
-/// Phase $\psi = \arg z$ in $f\_{64}$ (sequential or rayon; same values).
+/// Phase $\psi = \arg z$ in $f\_{64}$ ([`arg_f64`]; sequential or rayon, same values).
 fn phase_f64<T: Float + Send + Sync>(arr: &[Complex<T>], rows: usize, cols: usize, par: bool) -> Array2<f64> {
     use rayon::prelude::*;
-    let f = |z: &Complex<T>| z.arg().to_f64().unwrap();
+    let f = arg_f64::<T>;
     let v: Vec<f64> = if par { arr.par_iter().map(f).collect() } else { arr.iter().map(f).collect() };
     Array2::from_shape_vec((rows, cols), v).expect("Array dimensions do not match input lenght")
 }
@@ -220,7 +228,7 @@ fn phase_f64<T: Float + Send + Sync>(arr: &[Complex<T>], rows: usize, cols: usiz
 /// Returns shape $(R - 2e, C - 2e)$ ([`Filtered`](model::mmse::Filtered): $\hat\psi\_x$, $b$,
 /// $\vert\rho\vert$, kept pixels); [`lee2020_filter_same`] pads first for an $(R, C)$ result.
 /// Sequential; [`lee2020_filter_par`] gives the same result in parallel, and
-/// `gpu::lee2020_filter_gpu` (feature `gpu`) the whole filter on the GPU in $f\_{32}$.
+/// `gpu::lee2020_filter_gpu` (feature `gpu`) the whole filter on the GPU (default df64, see its precision notes).
 ///
 /// # Panics
 ///
@@ -397,8 +405,8 @@ mod tests {
         let out = sar_filter(w, &z, rows, cols);
         assert_eq!(out.dim(), (rows - 2 * e, cols - 2 * e));
 
-        let psi = interferogram::gen_phase(&z, rows, cols);
-        let ez = e_pow_phase(&psi).mapv(|v| Complex64::new(v.re as f64, v.im as f64));
+        // the stages on e^{j psi} in f64, as sar_filter computes it (`phasor`)
+        let ez = Array2::from_shape_vec((rows, cols), z.iter().map(phasor).collect()).unwrap();
         let coarse = out.mapv(|s| s.coarse);
         let refined = w.refine_all(&coarse);
         assert_eq!(out.mapv(|s| s.refined), refined);
