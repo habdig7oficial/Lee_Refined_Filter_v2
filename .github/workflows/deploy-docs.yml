@@ -47,10 +47,13 @@ jobs:
           ASSETS_PREFIX: "target/doc"
         run: cargo run --release -p docs --bin noise
 
+      # Only the library: the Python binding's lib is also named `insar_phase_filter` (the module
+      # name maturin needs), and two crates of one name cannot be documented together. The `gpu`
+      # feature brings in the GPU module (kernels, precision modes).
       - name: Build documentation
         env:
           RUSTDOCFLAGS: "--html-in-header lib/katex-header.html"
-        run: cargo doc --no-deps
+        run: cargo doc --no-deps -p insar-phase-filter --features gpu
 
       - name: Create root index.html redirect
         run: |

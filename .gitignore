@@ -12,3 +12,5 @@ window*x*.png
 
 CLAUDE.md
 *.pyc
+# full-resolution previews written by binds/python/test/setup.py (200+ MB each, over GitHub's limit)
+binds/python/test/swiss_alps_*.png
