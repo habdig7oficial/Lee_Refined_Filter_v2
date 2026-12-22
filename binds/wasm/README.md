@@ -106,13 +106,16 @@ o.looks = 4;                            // number of looks L (noise model)
 o.device = gpu ? "gpu" : "cpu";
 // o.size = 11; o.model = "lee"; o.width = 3.0; o.revise = 0; o.variant = "anchor";
 // o.coherence = Float32Array of rows * cols |rho| values (else the local estimate is used)
-// o.outputs = "phase";                 // only the phase (GPU: 4 instead of 16 bytes read back per centre)
+// o.outputs = "phase";                 // only the phase (GPU: 4 instead of 16 bytes read back per centre, 8 / 20 in df64)
+// o.precision = "f32";                 // GPU arithmetic: undefined (= "df64"), "df64-sums", "f32" (see below)
 
 const r = await lee2020Filter(z, rows, cols, o);   // z: Float32Array, interleaved (re, im)
 r.rows, r.cols;                         // (rows - 2e) x (cols - 2e) centres, e = floor(N / 2)
 const phase = r.phase;                  // Float32Array, filtered phase in (-pi, pi]
+const phase64 = r.phase64;              // Float64Array, the same in full (df64 GPU or f64 CPU)
 r.b, r.rho, r.count, r.width;           // MMSE weight, coherence used, pixels in range, strip width (0: Omega)
 r.device;                               // "gpu" or "cpu": what actually ran
+r.precision;                            // "df64", "df64-sums", "f32" (GPU) or "f64" (CPU)
 ```
 
 - **Options:** `options` is required and only borrowed, so one `FilterOptions` can be reused and
@@ -121,8 +124,14 @@ r.device;                               // "gpu" or "cpu": what actually ran
   once into a variable. `r.phase[i]` inside a loop copies the whole plane for every element.
 - **`lee2020FilterSync(z, rows, cols, o)`:** the same as `lee2020Filter` without a promise, for
   `device = "cpu"` only (WebGPU must be awaited). It is meant for workers.
-- **Noise statistics:** the noise tables (sigma range and noise variance) are built once per number of looks
-  and then cached. Building one takes about 70 ms, which every call used to pay.
+- **Noise statistics:** the noise tables (sigma range and noise variance) are built once per
+  number of looks and table size, then cached. Building one takes several tens of ms, which every call used to pay.
+- **GPU precision:** by default the GPU carries every value as a pair of `f32` ("df64", about 48
+  bits), so `phase64` agrees with the CPU to about 1e-14 rad. On WebGPU this costs about 10× the
+  plain `f32` kernels on large images (2048²: 405 ms against 41 ms in Deno on an M3 Pro), against about 3× natively;
+  set `precision = "f32"` when about 1e-7 rad is enough. `df64Check()` reports the device's
+  self-test; if it fails, the default runs in `f32` (with a console warning) and an explicit
+  df64 request rejects. Details and measurements: `precision.md` at the repository root.
 
 Multi-threaded CPU, inside a worker:
 
@@ -147,6 +156,8 @@ const r = lee2020FilterSync(z, rows, cols, o);
 | `centre` | `"revised"` | `"revised"`, `"observed"` |
 | `coherence` | none | `Float32Array` of rows × cols values |
 | `outputs` | `"all"` | `"all"`, `"phase"` (the other arrays are empty) |
+| `precision` | `undefined` (df64, f32 if the self-test fails) | `"df64"`, `"df64-sums"`, `"f32"` (GPU only) |
+| `tableSize` | `undefined` (1024; 256 on the f32 GPU) | noise table intervals, at least 2 |
 
 ## Tests
 
@@ -154,7 +165,7 @@ Five checks, each covering what the others cannot reach:
 
 ```sh
 wasm-pack test --headless --firefox --release      # Rust tests in the browser (tests/web.rs)
-deno run --allow-read deno_check.js 2048           # WebGPU path, against the wasm CPU
+deno run --allow-read deno_check.js 2048 [out.json]  # WebGPU, every precision, against the wasm CPU (--allow-write for out.json)
 python3 browser_check.py 2048 [threads] [--sync]   # pkg-threads/ in headless Firefox
 deno run --allow-read h5_check.js [file.h5]        # demo: bands = whole image, HDF5 round trips
 python3 demo_check.py [file.h5 [--copy]]           # demo page end to end in headless Firefox

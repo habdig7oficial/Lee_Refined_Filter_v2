@@ -56,6 +56,8 @@ fn assert_same(r: &FilterResult, want: &Array2<Filtered>, what: &str) {
     assert_eq!((r.rows(), r.cols()), want.dim(), "{what}: shape");
     let f = |g: fn(&Filtered) -> f32| want.iter().map(g).collect::<Vec<f32>>();
     assert_eq!(r.phase().to_vec(), f(|x| x.phase as f32), "{what}: phase");
+    assert_eq!(r.phase64().to_vec(), want.iter().map(|x| x.phase).collect::<Vec<f64>>(), "{what}: phase64");
+    assert_eq!(r.precision(), "f64", "{what}: precision");
     assert_eq!(r.b().to_vec(), f(|x| x.b as f32), "{what}: b");
     assert_eq!(r.rho().to_vec(), f(|x| x.rho as f32), "{what}: rho");
     assert_eq!(r.width().to_vec(), f(|x| x.width as f32), "{what}: width");
@@ -189,6 +191,8 @@ async fn invalid_arguments_throw() {
         ("centre", Box::new(|o| o.centre = "middle".into())),
         ("outputs", Box::new(|o| o.outputs = "some".into())),
         ("coherence length", Box::new(|o| o.coherence = Some(vec![0.5; 10]))),
+        ("precision", Box::new(|o| o.precision = Some("f16".into()))),
+        ("tableSize 1", Box::new(|o| o.table_size = Some(1))),
     ];
     for (what, set) in cases {
         let mut o = opts("cpu");
@@ -208,9 +212,16 @@ async fn gpu_request_without_init_falls_back() {
     assert_eq!(r.device(), "cpu");
 }
 
-/// WebGPU agrees with the CPU as on native GPUs: phase within $10^{-3}$ rad except at near-ties
-/// (sigma-range boundary, window selection), at most 0.5 % of the centres, for each window set,
-/// a coherence raster and phase-only output. Skipped when the browser has no WebGPU.
+/// WebGPU agrees with the CPU as on native GPUs, for each window set, a coherence raster,
+/// phase-only output and each precision:
+///
+/// * `"f32"` and `"df64-sums"`: phase within $10^{-3}$ rad except at near-ties (sigma-range
+///   boundary, window selection), at most 0.5 % of the centres;
+/// * `"df64"` (the default): median $\vert\Delta\hat\psi\vert \lt 10^{-10}$ rad (`phase64`)
+///   and no centre off by more than $10^{-3}$.
+///
+/// Skipped when the browser has no WebGPU; a device that fails the df64 self-test runs the
+/// default in `"f32"` (checked against `precision`).
 #[wasm_bindgen_test]
 async fn gpu_matches_cpu() {
     if !init_gpu().await {
@@ -228,24 +239,41 @@ async fn gpu_matches_cpu() {
         ("coherence", Box::new(move |o| o.coherence = Some(coherence(64, 80)))),
         ("phase only", Box::new(|o| o.outputs = "phase".into())),
     ];
-    for (what, set) in configs {
-        let (mut og, mut oc) = (opts("gpu"), opts("cpu"));
-        set(&mut og);
-        set(&mut oc);
-        let g = lee2020_filter(z.clone(), rows, cols, Some(og)).await.unwrap();
-        let c = lee2020_filter(z.clone(), rows, cols, Some(oc)).await.unwrap();
-        assert_eq!(g.device(), "gpu");
-        let (pg, pc) = (g.phase().to_vec(), c.phase().to_vec());
-        let off = pg
-            .iter()
-            .zip(&pc)
-            .filter(|(a, b)| {
-                let d = (*a - *b).rem_euclid(std::f32::consts::TAU);
-                d.min(std::f32::consts::TAU - d) > 1e-3
-            })
-            .count();
-        log(&format!("gpu_matches_cpu {what}: {off} of {} centres differ by more than 1e-3 rad", pg.len()));
-        assert!(off * 200 <= pg.len(), "{what}: {off} of {} centres differ", pg.len());
+    for prec in [None, Some("df64-sums"), Some("f32")] {
+        for (what, set) in &configs {
+            let (mut og, mut oc) = (opts("gpu"), opts("cpu"));
+            set(&mut og);
+            set(&mut oc);
+            og.precision = prec.map(Into::into);
+            let g = match lee2020_filter(z.clone(), rows, cols, Some(og)).await {
+                Ok(g) => g,
+                Err(_) => {
+                    log(&format!("gpu_matches_cpu {prec:?}: df64 unavailable on this device, skipped"));
+                    continue;
+                }
+            };
+            let c = lee2020_filter(z.clone(), rows, cols, Some(oc)).await.unwrap();
+            assert_eq!(g.device(), "gpu");
+            let used = g.precision();
+            let (pg, pc) = (g.phase64().to_vec(), c.phase64().to_vec());
+            let mut d: Vec<f64> = pg
+                .iter()
+                .zip(&pc)
+                .map(|(a, b)| {
+                    let d = (a - b).rem_euclid(std::f64::consts::TAU);
+                    d.min(std::f64::consts::TAU - d)
+                })
+                .collect();
+            let off = d.iter().filter(|&&x| x > 1e-3).count();
+            d.sort_by(f64::total_cmp);
+            let median = d.get(d.len() / 2).copied().unwrap_or(0.0);
+            log(&format!("gpu_matches_cpu {what} [{used}]: median {median:.1e}, {off} of {} centres off by more than 1e-3 rad", pg.len()));
+            if used == "df64" {
+                assert!(median < 1e-10 && off == 0, "{what} [{used}]: median {median:e}, {off} off");
+            } else {
+                assert!(off * 200 <= pg.len(), "{what} [{used}]: {off} of {} centres differ", pg.len());
+            }
+        }
     }
 }
 

@@ -77,7 +77,7 @@ try {
   $("env").textContent = `Could not start: ${e.message}. Build the packages first (./build.sh), then serve with python3 serve.py.`;
   throw e;
 }
-if (!gpu) { $("device").value = "cpu"; $("device").options[0].disabled = true; }
+if (!gpu) { $("device").value = "cpu"; for (const o of $("device").options) o.disabled = o.value !== "cpu"; }
 for (const w of mod.supportedWidths()) $("width").add(new Option(`w = ${w}`, w));
 
 async function gpuFilter(z, rows, cols, coh, s) {
@@ -88,7 +88,7 @@ async function gpuFilter(z, rows, cols, coh, s) {
     o.outputs = "phase";
     o.coherence = coh ?? undefined;
     const r = await mod.lee2020Filter(z, rows, cols, o);
-    try { return { phase: r.phase, device: r.device }; } finally { r.free(); }
+    try { return { phase: r.phase, device: r.device, precision: r.precision }; } finally { r.free(); }
   } finally {
     o.free();
   }
@@ -363,7 +363,8 @@ $("run").onclick = async () => {
   const m = mode();
   const outKind = m === "copy" ? d.kind : $("out-kind").value;
   const coh = $("coherence").value || null;
-  const device = $("device").value;
+  // "gpu:<precision>" or "cpu"; the default df64 falls back to f32 on a GPU that fails its self-test
+  const [device, precision] = $("device").value.split(":");
   const used = new Set();
 
   setRunning(true);
@@ -389,7 +390,7 @@ $("run").onclick = async () => {
         variant: s.variant,
         centre: s.centre,
         revise: s.revise,
-        device: device === "gpu" ? "gpu (WebGPU, f32)" : "cpu (f64)",
+        device: device === "gpu" ? `gpu (WebGPU, ${precision})` : "cpu (f64)",
         edges: "symmetric padding by floor(size / 2): same shape as the input",
         invalid: "non-finite input samples are filtered as 0 and written as NaN",
       }),
@@ -403,8 +404,8 @@ $("run").onclick = async () => {
 
     const filter = async (z, rows, cols, c) => {
       if (device === "gpu") {
-        const r = await gpuFilter(z, rows, cols, c, s);
-        used.add(r.device);
+        const r = await gpuFilter(z, rows, cols, c, { ...s, precision: precision === "df64" ? undefined : precision });
+        used.add(`${r.device} (${r.precision})`);
         return r.phase;
       }
       used.add("cpu");
