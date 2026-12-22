@@ -10,6 +10,9 @@ cross-origin isolated). The numbers themselves are checked by h5_check.js.
 
 Usage: python3 demo_check.py [file.h5 [--copy]]    (after ./build.sh; needs geckodriver and h5ls)
        --copy: save the real file in "copy" mode (whole file in memory) instead of "dataset" mode
+       --pages DIR: serve DIR (the site the GitHub Pages workflow assembles) as GitHub Pages does,
+                    a plain static server without COOP / COEP / CSP headers, and open DIR/demo/www/
+                    (not cross-origin isolated: the CPU runs on one thread, from pkg/)
 Exit status 1 on failure; the browser console goes to demo_check.log.
 """
 import glob
@@ -98,7 +101,13 @@ def run_case(page, downloads, name, open_step, mode, expect):
 
 
 def main():
-    pos = [a for a in sys.argv[1:] if not a.startswith("--")]
+    args = sys.argv[1:]
+    pages = None
+    if "--pages" in args:
+        i = args.index("--pages")
+        pages = os.path.abspath(args[i + 1])
+        del args[i:i + 2]
+    pos = [a for a in args if not a.startswith("--")]
     real = pos[0] if pos else None
     real_mode = "copy" if "--copy" in sys.argv else "dataset"
     driver = find_driver()
@@ -108,7 +117,10 @@ def main():
     web, wd = free_port(), free_port()
     log_path = os.path.join(HERE, "demo_check.log")
     log = open(log_path, "w")
-    procs = [subprocess.Popen([sys.executable, os.path.join(HERE, "serve.py"), str(web)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+    server = ([sys.executable, "-m", "http.server", str(web), "--bind", "localhost", "--directory", pages] if pages
+              else [sys.executable, os.path.join(HERE, "serve.py"), str(web)])
+    page_url = f"http://localhost:{web}/demo/www/" if pages else f"http://localhost:{web}/www/"
+    procs = [subprocess.Popen(server, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
              subprocess.Popen([driver, "--port", str(wd)], stdout=log, stderr=subprocess.STDOUT)]
     results = []
     try:
@@ -120,7 +132,7 @@ def main():
         sid = call(wd, "POST", "/session", {"capabilities": {"alwaysMatch": {"browserName": "firefox", "moz:firefoxOptions": {"args": ["-headless"], "prefs": prefs}}}})["sessionId"]
         page = Page(wd, sid)
         try:
-            call(wd, "POST", f"/session/{sid}/url", {"url": f"http://localhost:{web}/www/"})
+            call(wd, "POST", f"/session/{sid}/url", {"url": page_url})
             env = page.wait("const t = document.getElementById('env').textContent; return t === 'loading…' ? null : t", 60, "the page to load")
             print(f"page: {env}")
             if env.startswith("Could not start"):
