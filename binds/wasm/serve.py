@@ -1,10 +1,15 @@
 """Static server for the demo with the headers that make the page cross-origin isolated
-(needed by the threaded build: SharedArrayBuffer). Usage: python3 serve.py [port], then open
+(needed by the threaded build: SharedArrayBuffer) and a Content-Security-Policy that keeps every
+request on this origin. Usage: python3 serve.py [port], then open
 http://localhost:8000/www/ in a WebGPU browser (Chrome / Edge 113+, Safari 26+, Firefox 141+)."""
 import functools
 import http.server
 import pathlib
 import sys
+
+
+CSP = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; "
+       "connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'")
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -14,6 +19,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         self.send_header("Cache-Control", "no-store")
+        # as the page's <meta> policy, but also binding the workers: no request leaves this origin
+        # (not for tests/browser/, whose page uses an inline script)
+        if not self.path.startswith("/tests/"):
+            self.send_header("Content-Security-Policy", CSP)
         super().end_headers()
 
 

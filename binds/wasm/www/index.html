@@ -3,178 +3,128 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Refined Lee filter — WebAssembly demo</title>
-<style>
-  :root { color-scheme: light dark; --fg: #191919; --muted: #666; --bg: #fff; --line: #ddd; }
-  @media (prefers-color-scheme: dark) { :root { --fg: #eee; --muted: #aaa; --bg: #161616; --line: #333; } }
-  body { font: 14px/1.4 system-ui, sans-serif; color: var(--fg); background: var(--bg); margin: 24px; max-width: 1200px; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  .muted { color: var(--muted); }
-  .controls { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: end; margin: 16px 0; }
-  label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
-  select, input, button { font: inherit; padding: 4px 6px; }
-  button { cursor: pointer; }
-  .views { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
-  figure { margin: 0; }
-  figcaption { font-size: 12px; color: var(--muted); margin-top: 4px; }
-  canvas { width: 100%; image-rendering: pixelated; border: 1px solid var(--line); }
-  table { border-collapse: collapse; margin-top: 16px; }
-  td, th { border-bottom: 1px solid var(--line); padding: 4px 12px 4px 0; text-align: left; font-variant-numeric: tabular-nums; }
-</style>
+<!-- Everything runs in this browser: no request may leave this origin (no CDN, no upload). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Refined Lee filter — HDF5 in the browser</title>
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
 </head>
 <body>
-<h1>Refined Lee filter (Lee et al., 2020) in the browser</h1>
-<div class="muted" id="env">loading…</div>
+<header>
+  <h1>Refined Lee InSAR phase filter</h1>
+  <p class="muted">Lee et al. (2020), compiled to WebAssembly. Open an HDF5 file, pick an interferogram, filter it and save the result.</p>
+  <p class="local" id="local">Your file stays on this computer. It is read and written inside this browser tab, and the page cannot send data anywhere.</p>
+  <p class="muted small" id="env">loading…</p>
+</header>
 
-<div class="controls">
-  <label>Input
-    <select id="source">
-      <option value="synthetic">synthetic noisy fringes</option>
-      <option value="file">.npy file (complex64, 2-D)</option>
-    </select>
+<main>
+<section id="s-open">
+  <h2><span class="n">1</span> Open</h2>
+  <label class="drop" id="drop">
+    <input type="file" id="file" accept=".h5,.hdf5,.he5,.hdf,.nc,.nc4">
+    <strong>Choose an HDF5 file</strong> or drop it here
+    <span class="muted small">.h5 / .hdf5 / .he5 / .nc4. Only the parts that are needed are read, so files of several GB work.</span>
   </label>
-  <label>Size (synthetic)
-    <select id="n"><option>256</option><option selected>512</option><option>1024</option><option>2048</option></select>
-  </label>
-  <label>Coherence |ρ| (synthetic)
-    <input id="rho" type="number" min="0.05" max="0.99" step="0.05" value="0.5">
-  </label>
-  <label>Looks L
-    <input id="looks" type="number" min="1" step="1" value="4">
-  </label>
-  <label>File <input id="file" type="file" accept=".npy" disabled></label>
-  <label>Window
-    <select id="win">
-      <option value="vieira:9" selected>vieira 9×9</option>
-      <option value="vieira:11">vieira 11×11</option>
-      <option value="lee:11">lee 11×11 (paper)</option>
-    </select>
-  </label>
-  <label>Strip width
-    <select id="width"><option value="">adaptive</option></select>
-  </label>
-  <label>Device
-    <select id="device"><option value="gpu">gpu (WebGPU)</option><option value="cpu">cpu</option></select>
-  </label>
-  <button id="run">Filter</button>
-</div>
+  <p class="small">No file at hand? <button type="button" class="link" id="example">Use a generated example</button></p>
+  <p id="file-info" class="muted small" hidden></p>
+</section>
 
-<div class="views">
-  <figure><canvas id="noisy"></canvas><figcaption>noisy phase ψ</figcaption></figure>
-  <figure><canvas id="filtered"></canvas><figcaption id="fcap">filtered phase</figcaption></figure>
-</div>
-<table id="times"><thead><tr><th>run</th><th>device</th><th>size</th><th>window</th><th>time</th></tr></thead><tbody></tbody></table>
+<section id="s-dataset" hidden>
+  <h2><span class="n">2</span> Dataset</h2>
+  <div class="row">
+    <input type="search" id="search" placeholder="Search datasets, e.g. interferogram" autocomplete="off" spellcheck="false">
+    <label class="inline small"><input type="checkbox" id="show-all"> show all datasets</label>
+  </div>
+  <p class="muted small" id="match-count"></p>
+  <div class="list" id="list" aria-label="Datasets"></div>
 
-<script type="module">
-// The main thread uses pkg/ (WebGPU, or the CPU on 1 thread). On a cross-origin-isolated page
-// (serve.py), CPU runs go to a worker holding pkg-threads/ (rayon on Web Workers): the threaded
-// build must not run on the main thread, which may not block.
-const mod = await import("../pkg/insar_phase_filter.js");
-await mod.default();
-let cpuWorker = null, threads = 1;
-if (self.crossOriginIsolated) {
-  try {
-    const w = new Worker(new URL("./cpu_worker.js", import.meta.url), { type: "module" });
-    threads = await new Promise((ok, fail) => {
-      w.onmessage = ({ data }) => data.ready ? ok(data.threads) : fail(data.error);
-      w.onerror = (e) => fail(e.message);
-    });
-    cpuWorker = w;
-  } catch (e) {
-    console.warn("pkg-threads unavailable, CPU on 1 thread:", e);
-  }
-}
-// one request at a time (the Run button is disabled while running)
-const cpuThreaded = (z, rows, cols, options) => new Promise((ok, fail) => {
-  cpuWorker.onmessage = ({ data }) => data.error ? fail(new Error(data.error)) : ok(data);
-  cpuWorker.postMessage({ z, rows, cols, options });
-});
-const gpu = await mod.initGpu();
-const $ = (id) => document.getElementById(id);
-$("env").textContent = `WebGPU: ${gpu ? mod.gpuAdapter() || "yes" : "unavailable"} · CPU: ${cpuWorker ? threads + " threads (worker)" : "1 thread"}`;
-if (!gpu) { $("device").value = "cpu"; $("device").options[0].disabled = true; }
-for (const w of mod.supportedWidths()) $("width").add(new Option(`w = ${w}`, w));
-$("source").onchange = () => { $("file").disabled = $("source").value !== "file"; };
+  <div id="picked" hidden>
+    <dl class="facts" id="facts"></dl>
+    <div class="controls">
+      <label>Coherence |ρ|
+        <select id="coherence"></select>
+      </label>
+      <label>Looks L
+        <input id="looks" type="number" min="0.1" step="any" value="1">
+      </label>
+      <span class="muted small" id="looks-hint"></span>
+    </div>
+  </div>
+</section>
 
-// Synthetic interferogram: smooth phase surface + circular-Gaussian speckle with coherence rho.
-function synthetic(n, rho, looks) {
-  let s = 1;
-  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return (s + 0.5) / 4294967296; };
-  const gauss = () => Math.sqrt(-2 * Math.log(rnd())) * Math.cos(2 * Math.PI * rnd());
-  const z = new Float32Array(2 * n * n);
-  const k = Math.sqrt((1 - rho) / rho);
-  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
-    const u = x / n - 0.5, v = y / n - 0.5;
-    const phi = 60 * (u * u + 0.6 * v * v) + 12 * Math.sin(3 * u + 2 * v);
-    let re = 0, im = 0;
-    for (let l = 0; l < looks; l++) { // multilook: average of L single-look samples
-      const nr = k * gauss(), ni = k * gauss();
-      re += Math.cos(phi) + nr * Math.SQRT1_2; im += Math.sin(phi) + ni * Math.SQRT1_2;
-    }
-    z[2 * (y * n + x)] = re / looks; z[2 * (y * n + x) + 1] = im / looks;
-  }
-  return { z, rows: n, cols: n };
-}
+<section id="s-filter" hidden>
+  <h2><span class="n">3</span> Filter</h2>
+  <div class="controls">
+    <label>Window
+      <select id="win">
+        <option value="vieira:9" selected>vieira 9×9</option>
+        <option value="vieira:11">vieira 11×11</option>
+        <option value="lee:11">lee 11×11 (paper)</option>
+      </select>
+    </label>
+    <label>Strip width
+      <select id="width"><option value="">adaptive</option></select>
+    </label>
+    <label>Device
+      <select id="device"><option value="gpu">GPU (WebGPU, f32)</option><option value="cpu">CPU (f64)</option></select>
+    </label>
+  </div>
+  <details>
+    <summary>Advanced</summary>
+    <div class="controls">
+      <label>MMSE variant
+        <select id="variant"><option>complex</option><option>anchor</option><option>literal</option><option>centre</option></select>
+      </label>
+      <label>Eq. 6 centre
+        <select id="centre"><option>revised</option><option>observed</option></select>
+      </label>
+      <label>Centre revision K
+        <select id="revise"><option value="0">none</option><option selected>3</option><option>5</option><option>7</option><option>9</option><option>11</option></select>
+      </label>
+    </div>
+  </details>
 
-// Minimal .npy reader: 2-D little-endian complex64, C order.
-async function readNpy(file) {
-  const buf = await file.arrayBuffer();
-  const dv = new DataView(buf);
-  const major = dv.getUint8(6);
-  const hlen = major === 1 ? dv.getUint16(8, true) : dv.getUint32(8, true);
-  const off = major === 1 ? 10 : 12;
-  const header = new TextDecoder().decode(new Uint8Array(buf, off, hlen));
-  if (!/'descr':\s*'<c8'/.test(header) || /'fortran_order':\s*True/.test(header)) throw new Error("need a C-order complex64 array");
-  const [rows, cols] = header.match(/'shape':\s*\((\d+),\s*(\d+)\)/).slice(1).map(Number);
-  return { z: new Float32Array(buf.slice(off + hlen, off + hlen + 8 * rows * cols)), rows, cols };
-}
+  <fieldset>
+    <legend>Output file</legend>
+    <label class="inline"><input type="radio" name="mode" value="copy" checked> the whole file, with this dataset filtered in place</label>
+    <label class="inline"><input type="radio" name="mode" value="dataset"> only the filtered dataset (same path, attributes kept)</label>
+    <div class="controls" id="kind-row">
+      <label>Stored as
+        <select id="out-kind"><option value="complex">complex64: input amplitude, filtered phase</option><option value="real">float32: filtered phase (rad)</option></select>
+      </label>
+      <label>Compression
+        <select id="deflate"><option value="0">none (fastest)</option><option value="1">deflate 1 (smaller, slower)</option><option value="4">deflate 4</option></select>
+      </label>
+    </div>
+    <p class="muted small" id="mem-note"></p>
+  </fieldset>
 
-// Cyclic colour map for phase in (-pi, pi] (phase wraps, so the map must too).
-function draw(canvas, phase, rows, cols) {
-  canvas.width = cols; canvas.height = rows;
-  const ctx = canvas.getContext("2d");
-  const img = ctx.createImageData(cols, rows);
-  for (let i = 0; i < rows * cols; i++) {
-    const t = (phase[i] + Math.PI) / (2 * Math.PI) * 2 * Math.PI;
-    img.data[4 * i] = 128 + 110 * Math.cos(t);
-    img.data[4 * i + 1] = 128 + 110 * Math.cos(t - 2.094);
-    img.data[4 * i + 2] = 128 + 110 * Math.cos(t + 2.094);
-    img.data[4 * i + 3] = 255;
-  }
-  ctx.putImageData(img, 0, 0);
-}
+  <div class="row">
+    <button type="button" id="run" class="primary">Filter</button>
+    <button type="button" id="cancel" hidden>Cancel</button>
+    <progress id="progress" max="1" value="0" hidden></progress>
+    <span class="small" id="status"></span>
+  </div>
+</section>
 
-let runs = 0;
-$("run").onclick = async () => {
-  $("run").disabled = true;
-  try {
-    const looks = Number($("looks").value);
-    const input = $("source").value === "file"
-      ? await readNpy($("file").files[0])
-      : synthetic(Number($("n").value), Number($("rho").value), looks);
-    const noisy = new Float32Array(input.rows * input.cols);
-    for (let i = 0; i < noisy.length; i++) noisy[i] = Math.atan2(input.z[2 * i + 1], input.z[2 * i]);
-    draw($("noisy"), noisy, input.rows, input.cols);
+<section id="s-view" hidden>
+  <div class="views">
+    <figure><canvas id="before"></canvas><figcaption id="before-cap">input phase</figcaption></figure>
+    <figure><canvas id="after"></canvas><figcaption id="after-cap">filtered phase</figcaption></figure>
+  </div>
+  <p class="muted small">Previews are decimated; the saved file has every sample. Colours wrap with the phase, from −π to π. Grey: no data.</p>
+</section>
 
-    const [model, size] = $("win").value.split(":");
-    const o = new mod.FilterOptions();
-    o.device = $("device").value; o.looks = looks; o.model = model; o.size = Number(size);
-    if ($("width").value && model === "vieira") o.width = Number($("width").value);
-    const t = performance.now();
-    const r = o.device === "cpu" && cpuWorker
-      ? await cpuThreaded(input.z, input.rows, input.cols, { looks, model, size: Number(size), width: o.width })
-      : await mod.lee2020Filter(input.z, input.rows, input.cols, o);
-    const ms = performance.now() - t;
-    draw($("filtered"), r.phase, r.rows, r.cols);
-    $("fcap").textContent = `filtered phase (${r.rows}×${r.cols} centres)`;
-    $("times").tBodies[0].insertRow(0).innerHTML =
-      `<td>${++runs}</td><td>${r.device}</td><td>${input.rows}×${input.cols}</td><td>${$("win").selectedOptions[0].text}, ${$("width").selectedOptions[0].text}</td><td>${ms.toFixed(0)} ms</td>`;
-  } catch (e) {
-    alert(e.message || e);
-  } finally {
-    $("run").disabled = false;
-  }
-};
-</script>
+<section id="s-save" hidden>
+  <h2><span class="n">4</span> Save</h2>
+  <div class="row">
+    <label class="grow">File name
+      <input type="text" id="out-name" spellcheck="false">
+    </label>
+    <button type="button" id="save" class="primary">Save</button>
+  </div>
+  <p class="muted small" id="save-info"></p>
+</section>
+</main>
 </body>
 </html>

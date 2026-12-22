@@ -28,9 +28,52 @@ both packages.
 ```sh
 cargo install wasm-pack                 # once
 rustup component add rust-src           # once, only for pkg-threads (std rebuilt with atomics)
-./build.sh                              # -> pkg/ and pkg-threads/
+./build.sh                              # -> pkg/, pkg-threads/ and www/vendor/h5wasm/
 python3 serve.py                        # http://localhost:8000/www/
 ```
+
+## Demo page (`www/`): filter an HDF5 file locally
+
+1. **Open:** choose or drop an `.h5` file, or generate an example.
+2. **Find the dataset:** search the datasets by path; the largest complex 2-D dataset named like an
+   interferogram is picked first. A coherence raster of the same shape (one named `coh…`) is used
+   when there is one. The number of looks is read from the file when it records it (NISAR:
+   `numberOfAzimuthLooks × numberOfRangeLooks`).
+3. **Filter:** on WebGPU or the CPU.
+4. **Save:** as `<file>_filtered.h5` by default; the name can be changed. The output is either the
+   whole file with the dataset filtered in place (same type), or only the filtered dataset at the
+   same path (complex64 or float32 phase, optionally deflated). Its settings are stored in the
+   attribute `lee2020_filter` (JSON).
+
+**Nothing leaves the computer.**
+- **HDF5 in the browser:** [h5wasm](https://github.com/usnistgov/h5wasm) (the HDF5 C library in
+  WebAssembly) runs in a worker (`h5_worker.js`). It reads the file through a read-only lazy
+  mount, so a multi-GB file is never loaded whole, and it builds the output in memory. The output
+  reaches the disk through the save dialog (Chrome / Edge) or a download.
+- **No other origin:** h5wasm is served from `www/vendor/` (fetched by `build.sh`, pinned). A
+  Content-Security-Policy (in the page and in `serve.py`'s headers, so the workers are covered too)
+  forbids every request to another origin.
+
+**Band processing** (`pipeline.js`):
+- **Shape:** the image is filtered in bands of whole chunk rows. Each band is padded symmetrically,
+  so the output has the input's shape, like the Python binding's `same=True`.
+- **Halo:** each band also needs **2e rows** above and below, not e. The IDW refinement (eqs. 8–11)
+  combines the coarse directions of the N × N neighbourhood, so a centre depends on a
+  (4e + 1) × (4e + 1) footprint. With a halo of e only, about 8 % of a band's centres differed.
+  With 2e the result equals filtering the whole image, bit for bit.
+- **Invalid samples:** non-finite samples are filtered as 0 and written back as NaN.
+
+**Measured** (NISAR RIFG `swiss_alps.h5`, 1.4 GB, 9120 × 10547 complex64, L = 30, coherence
+raster, Apple M3 Pro, 2026-12-22):
+
+| run | time |
+|---|---|
+| Deno, WebGPU, only the dataset (`h5_check.js`) | 10.3 s: read + inflate 5.9 s, filter 1.5 s, write 2.4 s |
+| the same with deflate 1 on the output | 29.7 s (22 s writing, for 688 instead of 756 MiB) |
+| headless Firefox, page, CPU 11 threads, only the dataset | 16.4 s |
+| headless Firefox, page, CPU 11 threads, whole file | 28.0 s (1.33 GB saved) |
+
+Whole-file mode holds the file in memory: about 2.5 × its size.
 
 - **`pkg/`** (npm `insar-phase-filter-wasm`) runs on any page, on the main thread or in a worker.
 - **`pkg-threads/`** (npm `insar-phase-filter-wasm-threads`) has three requirements:
@@ -107,13 +150,28 @@ const r = lee2020FilterSync(z, rows, cols, o);
 
 ## Tests
 
-Three checks, each covering what the others cannot reach:
+Five checks, each covering what the others cannot reach:
 
 ```sh
 wasm-pack test --headless --firefox --release      # Rust tests in the browser (tests/web.rs)
 deno run --allow-read deno_check.js 2048           # WebGPU path, against the wasm CPU
 python3 browser_check.py 2048 [threads] [--sync]   # pkg-threads/ in headless Firefox
+deno run --allow-read h5_check.js [file.h5]        # demo: bands = whole image, HDF5 round trips
+python3 demo_check.py [file.h5 [--copy]]           # demo page end to end in headless Firefox
 ```
+
+**`h5_check.js`** (Deno, same modules as the page's workers):
+- **Bands:** band-wise = whole padded image, bit for bit, for three window sets, chunk rows
+  that do not divide the image, NaN samples, a float64 coherence, a real phase input, and an image
+  smaller than the window.
+- **Output modes:** both round-trip through HDF5; "copy" keeps every other dataset and attribute.
+- **Real file:** with a file argument, the whole real product, timed.
+
+**`demo_check.py`** (headless Firefox, CPU):
+- **Steps:** opens the generated example (both output modes) and optionally a real file through the
+  file input, filters and saves.
+- **Saved file:** checked with `h5ls` / `h5dump`: the datasets and the `lee2020_filter` attribute.
+- **Output:** browser console in `demo_check.log`.
 
 **`tests/web.rs`** (8 tests):
 

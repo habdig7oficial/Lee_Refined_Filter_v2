@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds both WebAssembly packages (run from anywhere):
+# Builds both WebAssembly packages and fetches the demo's HDF5 library (run from anywhere):
 #   pkg/          single-threaded CPU + WebGPU, runs on any page;
 #   pkg-threads/  CPU on Web Workers (rayon) + WebGPU, needs a cross-origin-isolated page
 #                 (COOP: same-origin, COEP: require-corp; `serve.py` sets both).
-# Needs wasm-pack and, for pkg-threads, the nightly `rust-src` component (std is rebuilt with atomics).
+# Needs wasm-pack, npm and, for pkg-threads, the nightly `rust-src` component (std is rebuilt with atomics).
 set -e
 cd "$(dirname "$0")"
 rm -rf pkg pkg-threads   # wasm-pack does not remove files of earlier builds
@@ -32,4 +32,13 @@ done
 sed -i.bak 's|"name": "insar-phase-filter-wasm"|"name": "insar-phase-filter-wasm-threads"|' pkg-threads/package.json
 rm -f pkg-threads/package.json.bak
 grep -q '"name": "insar-phase-filter-wasm-threads"' pkg-threads/package.json
-echo "built pkg/ and pkg-threads/; serve with: python3 serve.py"
+# h5wasm (HDF5 compiled to WebAssembly, NIST license) for the demo page, pinned and served from
+# www/vendor/: the page loads nothing from other origins. npm verifies the package's integrity.
+H5WASM=0.11.1
+rm -rf www/vendor/h5wasm
+mkdir -p www/vendor/h5wasm
+tmp=$(mktemp -d)
+(cd "$tmp" && npm pack --silent "h5wasm@$H5WASM" >/dev/null && tar -xzf "h5wasm-$H5WASM.tgz")
+cp "$tmp"/package/dist/esm/hdf5_hl.js "$tmp"/package/dist/esm/hdf5_util.js "$tmp"/package/LICENSE.txt www/vendor/h5wasm/
+rm -rf "$tmp"
+echo "built pkg/, pkg-threads/ and www/vendor/h5wasm/; serve with: python3 serve.py"
