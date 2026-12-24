@@ -71,6 +71,9 @@ def run_case(page, downloads, name, open_step, mode, expect):
     """Opens, filters and saves one file; returns (ok, message)."""
     for f in os.listdir(downloads):
         os.remove(os.path.join(downloads, f))
+    # hide the filter step first: after an earlier case it is still shown (with its "done" status)
+    # until the new file is open, and the wait below must not pass on that old state
+    page.js("document.getElementById('s-filter').hidden = true; document.getElementById('status').textContent = ''")
     open_step()
     page.wait("return !document.getElementById('s-filter').hidden && document.getElementById('facts').children.length > 0", 120, "the dataset to be picked")
     picked = page.js("return [document.getElementById('facts').children[1].textContent, document.getElementById('coherence').value, document.getElementById('looks').value, document.getElementById('device').value]")
@@ -81,6 +84,18 @@ def run_case(page, downloads, name, open_step, mode, expect):
     secs = time.time() - t
     if not status.startswith("done"):
         return False, f"{name}: {status}"
+    # the before / after comparison replaces the two figures, at the previews' size, and the slider
+    # moves the divider
+    cmp = page.js("""const $ = (id) => document.getElementById(id), r = $('cmp');
+        r.value = 250; r.dispatchEvent(new Event('input'));
+        return [!$('compare').hidden, $('views').hidden, $('cmp-after').width === $('after').width && $('cmp-after').width > 0,
+                $('cmp-stage').style.getPropertyValue('--pos')];""")
+    if cmp[:3] != [True, True, True] or cmp[3] != "25.00%":
+        return False, f"{name}: before / after comparison not shown or not moving ({cmp})"
+    if os.environ.get("DEMO_SCREENSHOT"):
+        import base64
+        with open(os.environ["DEMO_SCREENSHOT"], "wb") as f:  # Firefox's full-page screenshot
+            f.write(base64.b64decode(call(page.wd, "GET", f"/session/{page.sid}/moz/screenshot/full")))
     info = page.js("return document.getElementById('save-info').textContent")
     out_name = page.js("return document.getElementById('out-name').value")
     page.click("#save")

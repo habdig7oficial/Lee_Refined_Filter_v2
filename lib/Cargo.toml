@@ -21,6 +21,9 @@ wgpu = { version = "30.0.2", optional = true }
 default = []
 ## Native WGSL kernels of the `gpu` module through `wgpu` (Metal / Vulkan / DX12; WebGPU on wasm).
 gpu = ["dep:wgpu"]
+## Benchmark only: `gpu::GpuAblation` switches GPU optimizations off for the leave-one-out
+## ablation of the article (`experiments/gpu_ablation`). Off in every normal build.
+ablation = ["gpu"]
 ## Debug only: `sar_filter` prints the window data and the remaining rows / pixels to stderr.
 progress = []
 

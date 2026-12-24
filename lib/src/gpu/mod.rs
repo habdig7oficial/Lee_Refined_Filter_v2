@@ -261,9 +261,16 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(feature = "ablation")]
+use std::sync::atomic::AtomicU16;
 
 pub mod df64;
 pub use df64::{Df64Check, GpuPrecision};
+mod ablation;
+#[cfg(feature = "ablation")]
+pub use ablation::GpuAblation;
+#[cfg(not(feature = "ablation"))]
+use ablation::GpuAblation;
 
 use ndarray::Array2;
 use num_complex::Complex;
@@ -436,6 +443,9 @@ pub struct Gpu {
     df64: std::sync::Mutex<Option<Df64Check>>,
     /// df64 `phasor` and `max_rows` per (mode, fma), compiled on first use.
     df_base: std::sync::Mutex<Vec<((u8, bool), [wgpu::ComputePipeline; 2])>>,
+    /// Optimizations switched off for the leave-one-out benchmark ([`GpuAblation`] bits).
+    #[cfg(feature = "ablation")]
+    ablation: AtomicU16,
 }
 
 impl std::fmt::Debug for Gpu {
@@ -489,7 +499,7 @@ impl Gpu {
         };
         let (phasor, max_rows) = (pipeline("phasor"), pipeline("max_rows"));
         let max_buffer = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        Ok(Self { device, queue, phasor, set_gen: Default::default(), max_rows, pool: Default::default(), mmse: Default::default(), max_buffer, adapter: adapter.get_info().name, precision: AtomicU8::new(GpuPrecision::default().code()), explicit: AtomicBool::new(false), df64: Default::default(), df_base: Default::default() })
+        Ok(Self { device, queue, phasor, set_gen: Default::default(), max_rows, pool: Default::default(), mmse: Default::default(), max_buffer, adapter: adapter.get_info().name, precision: AtomicU8::new(GpuPrecision::default().code()), explicit: AtomicBool::new(false), df64: Default::default(), df_base: Default::default(), #[cfg(feature = "ablation")] ablation: AtomicU16::new(0) })
     }
 
     /// A buffer of at least `size` bytes with exactly `usage`: the smallest fitting one of the
@@ -498,6 +508,9 @@ impl Gpu {
     /// with [`Self::give`] when the call ends.
     fn take(&self, label: &'static str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
         let size = size.max(4).next_multiple_of(4);
+        if self.abl().off(GpuAblation::G22A) {
+            return self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
+        }
         let mut pool = self.pool.lock().unwrap();
         let best = (0..pool.len()).filter(|&i| pool[i].usage() == usage && pool[i].size() >= size).min_by_key(|&i| pool[i].size());
         match best {
@@ -508,7 +521,27 @@ impl Gpu {
 
     /// Returns buffers from [`Self::take`] to the pool.
     fn give(&self, bufs: impl IntoIterator<Item = wgpu::Buffer>) {
+        if self.abl().off(GpuAblation::G22A) {
+            return; // no pool: the buffers are dropped
+        }
         self.pool.lock().unwrap().extend(bufs);
+    }
+
+    /// The optimizations switched off ([`GpuAblation`]); always none without feature `ablation`,
+    /// where the checks below are constant and compile away.
+    #[inline]
+    fn abl(&self) -> GpuAblation {
+        #[cfg(feature = "ablation")]
+        return GpuAblation(self.ablation.load(Ordering::Relaxed));
+        #[cfg(not(feature = "ablation"))]
+        GpuAblation::NONE
+    }
+
+    /// Switches GPU optimizations off for the following calls (leave-one-out benchmark only;
+    /// [`GpuAblation::NONE`] restores the library). Pipelines are cached per setting.
+    #[cfg(feature = "ablation")]
+    pub fn set_ablation(&self, a: GpuAblation) {
+        self.ablation.store(a.0, Ordering::Relaxed);
     }
 
     /// Frees the buffers kept for reuse (up to a few hundred MB after a large image).
@@ -643,7 +676,8 @@ impl Gpu {
     /// `coarse_step` and `refine_select` for the window set of `lists` (side $2e + 1$), compiled
     /// with its atoms and IDW weights on first use and cached.
     fn set_pipelines(&self, lists: &Lists, e: usize, prec: GpuPrecision, fma: bool) -> [wgpu::ComputePipeline; 2] {
-        let key: Vec<i32> = [prec.code() as i32, fma as i32, e as i32]
+        let abl = self.abl();
+        let key: Vec<i32> = [prec.code() as i32, fma as i32, e as i32, abl.0 as i32]
             .into_iter()
             .chain(lists.atom_start.iter().map(|&v| v as i32))
             .chain(lists.atoms.iter().copied())
@@ -658,15 +692,31 @@ impl Gpu {
             format!("{}{}{}", &src[..a], code, &src[b..])
         };
         if prec.is_df64() {
-            let src = splice(SHADER_DF, "    // BEGIN atoms", "    // END atoms", &coarse_atoms_df(lists));
-            let src = splice(&src, "    // BEGIN idw", "    // END idw", &refine_idw_df(lists, e));
+            let mut src = SHADER_DF.to_string();
+            if !abl.off(GpuAblation::G23A) {
+                src = splice(&src, "    // BEGIN atoms", "    // END atoms", &coarse_atoms_df(lists));
+            }
+            if !abl.off(GpuAblation::G23B) {
+                src = splice(&src, "    // BEGIN idw", "    // END idw", &refine_idw_df(lists, e));
+            }
+            if abl.off(GpuAblation::G13) {
+                src = ablation::direct_max(&src, true);
+            }
             let v = self.compile("select_df64.wgsl (window set)", df_source(&src, prec, fma), &["coarse_step", "refine_select"]);
             let p = [v[0].clone(), v[1].clone()];
             cache.push((key, p.clone()));
             return p;
         }
-        let src = splice(SHADER, "    // BEGIN atoms", "    // END atoms", &coarse_atoms(lists));
-        let src = splice(&src, "    // BEGIN idw", "    // END idw", &refine_idw(lists, e));
+        let mut src = SHADER.to_string();
+        if !abl.off(GpuAblation::G23A) {
+            src = splice(&src, "    // BEGIN atoms", "    // END atoms", &coarse_atoms(lists));
+        }
+        if !abl.off(GpuAblation::G23B) {
+            src = splice(&src, "    // BEGIN idw", "    // END idw", &refine_idw(lists, e));
+        }
+        if abl.off(GpuAblation::G13) {
+            src = ablation::direct_max(&src, false);
+        }
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("select.wgsl (window set)"), source: wgpu::ShaderSource::Wgsl(src.into()) });
         let pipeline = |entry: &str| {
             self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -688,7 +738,8 @@ impl Gpu {
     /// ($K \le 5$) and the strips as constant offsets (`mmse_points`) on first use and cached.
     fn mmse_pipeline(&self, k: usize, mlist: &[i32], mstart: &[u32], m: usize, prec: GpuPrecision, fma: bool) -> (wgpu::ComputePipeline, wgpu::ComputePipeline) {
         assert!(KREVS.contains(&k), "unsupported revision side");
-        let key: Vec<i32> = [prec.code() as i32, fma as i32, k as i32, mstart.len() as i32].into_iter().chain(mstart.iter().map(|&v| v as i32)).chain(mlist.iter().copied()).collect();
+        let abl = self.abl();
+        let key: Vec<i32> = [prec.code() as i32, fma as i32, k as i32, mstart.len() as i32, abl.0 as i32].into_iter().chain(mstart.iter().map(|&v| v as i32)).chain(mlist.iter().copied()).collect();
         let mut cache = self.mmse.lock().unwrap();
         if let Some((_, p)) = cache.iter().find(|(kk, _)| *kk == key) {
             return p.clone();
@@ -696,7 +747,7 @@ impl Gpu {
         if prec.is_df64() {
             // the generic strip loop (no `mmse_points`): see the module docs
             let mut src = MMSE_SHADER_DF.replace("__KREV__", &k.to_string()).replace("__NREV__", &(k * k).max(1).to_string());
-            if k == 3 || k == 5 {
+            if (k == 3 || k == 5) && !abl.off(GpuAblation::G23C) {
                 let (a, b) = (src.find("// BEGIN revise").unwrap(), src.find("// END revise").unwrap());
                 src.replace_range(a..b, &revise_network_df(k, prec == GpuPrecision::Df64Full));
             }
@@ -706,12 +757,12 @@ impl Gpu {
             return p;
         }
         let mut src = MMSE_SHADER.replace("__KREV__", &k.to_string()).replace("__NREV__", &(k * k).max(1).to_string());
-        if k == 3 || k == 5 {
+        if (k == 3 || k == 5) && !abl.off(GpuAblation::G23C) {
             let (a, b) = (src.find("// BEGIN revise").unwrap(), src.find("// END revise").unwrap());
             src.replace_range(a..b, &revise_network(k));
         }
         let (a, b) = (src.find("    // BEGIN points").unwrap(), src.find("    // END points").unwrap());
-        if let Some(code) = mmse_points(mlist, mstart, m) {
+        if let Some(code) = mmse_points(mlist, mstart, m).filter(|_| !abl.off(GpuAblation::G24A)) {
             src.replace_range(a..b, &code);
         }
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("mmse.wgsl"), source: wgpu::ShaderSource::Wgsl(src.into()) });
@@ -1253,7 +1304,8 @@ where
     // evenly, so that with two in flight one band's upload / readback overlaps the other's passes.
     // The selection alone keeps the largest bands: its time is the host's widening into
     // `Selected`, and splitting it made it slower (2048², 27.3 → 29.5 ms).
-    let target = if mmse.is_some() { OVERLAP_ROWS } else { usize::MAX };
+    let abl = gpu.abl();
+    let target = if mmse.is_some() && !abl.off(GpuAblation::G24B) { OVERLAP_ROWS } else { usize::MAX };
     let n_bands = out_r.div_ceil(band.max(1)).max(out_r.div_ceil(target));
     let band = out_r.div_ceil(n_bands);
     for r0 in (0..out_r).step_by(band.max(1)) {
@@ -1295,12 +1347,23 @@ where
         let zb = gpu.take("z", z_size, U::STORAGE | U::COPY_DST);
         gpu.queue.write_buffer(&zb, 0, z_band);
         let u_size = sz.u * n_in as u64;
-        let u = gpu.take("u", u_size, U::STORAGE);
+        // ablation G3: phasors (and df64 phases) computed on the host and uploaded
+        let host_u = if abl.off(GpuAblation::G3) { U::COPY_DST } else { U::empty() };
+        let u = gpu.take("u", u_size, U::STORAGE | host_u);
         // df64: the phases psi = arg z (8-byte dummy, unbound, in f32)
         let psi_size = if df { sz.psi * n_in as u64 } else { 8 };
-        let psib = gpu.take("psi", psi_size, U::STORAGE);
+        let psib = gpu.take("psi", psi_size, U::STORAGE | host_u);
+        if abl.off(GpuAblation::G3) {
+            let (hu, hpsi) = ablation::host_phasors(&arr[cr0 * cols..cr0 * cols + n_in], df);
+            gpu.queue.write_buffer(&u, 0, &hu);
+            if df {
+                gpu.queue.write_buffer(&psib, 0, &hpsi);
+            }
+        }
         let cb_size = sz.coarse * (coarse_rows * out_c) as u64;
-        let cb = gpu.take("coarse", cb_size, U::STORAGE);
+        // ablation G16: the coarse map goes to the host and back
+        let round_trip = if abl.off(GpuAblation::G16) { U::COPY_SRC | U::COPY_DST } else { U::empty() };
+        let cb = gpu.take("coarse", cb_size, U::STORAGE | round_trip);
         let ob_size = sz.out * (h * out_c) as u64;
         let ob = gpu.take("out", ob_size, U::STORAGE | U::COPY_SRC);
         let out_size = rec * (h * out_c) as u64;
@@ -1321,7 +1384,12 @@ where
             dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &p.get_bind_group_layout(0), entries: &entries })
         };
         let bg_phasor = if df { bind(&phasor_p, &[(0, &params), (1, &zb), (2, &u), (17, &psi)]) } else { bind(&phasor_p, &[(0, &params), (1, &zb), (2, &u)]) };
-        let bg_coarse = bind(&coarse_p, &[(0, &params), (2, &u), (8, &cb)]);
+        // ablation G23a: the generic atom loop reads the atom lists (the generated sums do not)
+        let atom_bufs = abl.off(GpuAblation::G23A).then(|| (whole(&storage("atoms", &words(&lists.atoms))), whole(&storage("atom_start", &bytes(&lists.atom_start)))));
+        let bg_coarse = match &atom_bufs {
+            Some((a, s)) => bind(&coarse_p, &[(0, &params), (2, &u), (3, a), (7, s), (8, &cb)]),
+            None => bind(&coarse_p, &[(0, &params), (2, &u), (8, &cb)]),
+        };
         let rm_size = sz.rmax * (coarse_rows * out_c) as u64;
         let rmb = gpu.take("rmax", rm_size, U::STORAGE);
         let rm = sized(&rmb, rm_size);
@@ -1353,6 +1421,32 @@ where
             (&m.pipeline, bg, fb, coh, frb, bg_fringe)
         });
 
+        // ablation G16: phasor and coarse step first, then the coarse map read back and uploaded
+        // again before the rest of the band (the form before the map was kept on the device)
+        let pre_done = abl.off(GpuAblation::G16);
+        if pre_done {
+            let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("phasor+coarse"), timestamp_writes: None });
+                let groups = (n_in as u32).div_ceil(PHASOR_WG);
+                let gx = groups.min(MAX_GROUPS);
+                if !abl.off(GpuAblation::G3) {
+                    cp.set_pipeline(&phasor_p);
+                    cp.set_bind_group(0, &bg_phasor, &[]);
+                    cp.dispatch_workgroups(gx, groups.div_ceil(gx), 1);
+                }
+                cp.set_pipeline(&coarse_p);
+                cp.set_bind_group(0, &bg_coarse, &[]);
+                cp.dispatch_workgroups((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG), 1);
+            }
+            let back = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("coarse readback"), size: cb_size.next_multiple_of(4), usage: U::MAP_READ | U::COPY_DST, mapped_at_creation: false });
+            enc.copy_buffer_to_buffer(&cb.0, 0, &back, 0, cb_size.next_multiple_of(4));
+            let idx = gpu.queue.submit([enc.finish()]);
+            MapDone::start(dev, &back, idx).await;
+            let map = back.get_mapped_range(..).unwrap().to_vec();
+            back.unmap();
+            gpu.queue.write_buffer(&cb.0, 0, &map);
+        }
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         // debug: a start / end timestamp per pass (k = 0..4) when the device has them
         #[cfg(feature = "progress")]
@@ -1377,9 +1471,15 @@ where
         let groups = (n_in as u32).div_ceil(PHASOR_WG);
         let gx = groups.min(MAX_GROUPS);
         let centres = ((out_c as u32).div_ceil(SELECT_WG), (h as u32).div_ceil(SELECT_WG));
-        pass("phasor", &phasor_p, &bg_phasor, (gx, groups.div_ceil(gx)));
-        pass("coarse", &coarse_p, &bg_coarse, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
-        pass("max_rows", &max_p, &bg_max, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
+        if !pre_done && !abl.off(GpuAblation::G3) {
+            pass("phasor", &phasor_p, &bg_phasor, (gx, groups.div_ceil(gx)));
+        }
+        if !pre_done {
+            pass("coarse", &coarse_p, &bg_coarse, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
+        }
+        if !abl.off(GpuAblation::G13) {
+            pass("max_rows", &max_p, &bg_max, ((out_c as u32).div_ceil(SELECT_WG), (coarse_rows as u32).div_ceil(SELECT_WG)));
+        }
         pass("refine_select", &select_p, &bg_select, centres);
         if let Some((p, bg, _, _, _, bgf)) = &mmse_pass {
             if let Some((pf, bgf)) = bgf {
@@ -1415,6 +1515,12 @@ where
         };
         if let Some(prev) = pending.replace(done) {
             prev.finish(gpu, &mut sink, #[cfg(feature = "progress")] &mut tm).await;
+        }
+        // ablation G24b: no pipelining, each band read back before the next is submitted
+        if abl.off(GpuAblation::G24B)
+            && let Some(cur) = pending.take()
+        {
+            cur.finish(gpu, &mut sink, #[cfg(feature = "progress")] &mut tm).await;
         }
     }
     if let Some(prev) = pending.take() {
@@ -2045,6 +2151,45 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Feature `ablation`: every GPU optimization switched off on its own ([`GpuAblation`])
+    /// reproduces the library's result in $f\_{32}$ and df64, bit for bit, except the switches of
+    /// [`GpuAblation::ROUNDING`] (G3, G23c), which stay within rounding. 600 rows: two bands, so the band
+    /// pipelining (G24b) and the per-band coarse round trip (G16) are exercised.
+    #[cfg(feature = "ablation")]
+    #[test]
+    fn ablation_switches_keep_the_result() {
+        let Some(g) = gpu() else { return };
+        let (rows, cols) = (600, 160);
+        let z = crate::testutil::noisy_fringes(rows, cols, 51);
+        let noise = crate::noise::NoiseConfig::new(4.0).build();
+        let o = FilterOptions::default();
+        for prec in [GpuPrecision::F32, GpuPrecision::Df64Full] {
+            let run = |a: GpuAblation| {
+                g.set_ablation(a);
+                let p = lee2020_filter_gpu_planes_with_precision(&*WINDOW11X11, &z, None, rows, cols, &noise, &o, g, Outputs::PhaseOnly, Some(prec), &AtomicBool::new(false)).unwrap();
+                p.phase_f64()
+            };
+            let base = run(GpuAblation::NONE);
+            for (id, bit, _) in GpuAblation::ITEMS {
+                let v = run(GpuAblation::only(bit));
+                assert_eq!(v.len(), base.len());
+                let max = v.iter().zip(&base).map(|(a, b)| {
+                    let x = a - b;
+                    (x - std::f64::consts::TAU * (x / std::f64::consts::TAU).round()).abs()
+                }).fold(0.0f64, f64::max);
+                if GpuAblation::ROUNDING & bit != 0 {
+                    // host phasors, or the trimmed sum in window instead of sorted order: rounding only
+                    let tol = if prec.is_df64() { 1e-9 } else { 1e-3 };
+                    assert!(max < tol, "{id} {prec:?}: max |dpsi| {max:e}");
+                } else {
+                    assert!(v.iter().zip(&base).all(|(a, b)| a.to_bits() == b.to_bits()), "{id} {prec:?}: max |dpsi| {max:e}, not bit-identical");
+                }
+                eprintln!("{id:5} {prec:?}: max |dpsi| {max:.3e}");
+            }
+            g.set_ablation(GpuAblation::NONE);
         }
     }
 

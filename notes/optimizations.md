@@ -668,6 +668,44 @@ time, `refine_select` and `mmse` 4–5×. In `df64` the CPU's $\arg z$ became th
 CPU now computes $\arg z$, $\cos$ and $\sin$ in $f_{64}$ for $f_{32}$ input as well (before, an
 $f_{32}$ `atan2` capped the agreement at $1.6 \cdot 10^{-8}$).
 
+## 30. GPU switches for the leave-one-out ablation (feature `ablation`, 2026-12-23)
+
+`gpu::ablation::GpuAblation` (cargo feature `ablation`, off by default; normal builds compile as
+before) puts back, one bit each, the form an optimization replaced, in both the $f_{32}$ and the
+df64 shaders. `Gpu::set_ablation` selects them; the bits are part of every pipeline cache key. The
+test `ablation_switches_keep_the_result` checks that each switch reproduces the final output
+(bit-identical, except the switches that change summation order: G3, G23a in df64, G23c).
+
+Measured with `experiments/gpu_ablation` on 20 LiCSAR Sentinel-1 crops of 2048² (10 flat,
+10 mountainous; vieira 11×11, phase only, Apple M3 Pro). Cost = $t_\text{without}/t_\text{final}$,
+geometric mean over the scenes [smallest, largest scene]:
+
+| id | switched off = | f32 | df64 | precision (worst scene) |
+|---|---|---|---|---|
+| G3 | phasors computed on the host, uploaded | 1.11 [1.09, 1.28] | 1.77 [1.63, 1.94] | df64 $2 \cdot 10^{-12}$; f32: +220 centres off df64 (near-tie flips, below) |
+| G16 | coarse map read back and uploaded again | 1.42 [1.39, 1.52] | 1.30 [1.27, 1.34] | bit-identical |
+| G23a | generic loop over the atom lists | 1.17 [1.15, 1.20] | 1.05 [1.02, 1.05] | f32 bit-identical; df64 $1.3 \cdot 10^{-13}$ |
+| G23c | rank counting instead of the network | 1.09 [1.08, 1.11] | 1.07 [1.07, 1.08] | $4.8 \cdot 10^{-7}$ / $2.8 \cdot 10^{-14}$ |
+| G13 | direct N×N max in `refine_select` | 1.07 [1.06, 1.09] | 1.06 [1.04, 1.07] | bit-identical |
+| G22a | fresh buffers every call | 1.06 [1.04, 1.15] | 1.05 [1.03, 1.06] | bit-identical |
+| G23b | IDW loop over the table | 1.06 [1.04, 1.08] | **0.97** [0.95, 0.98] | f32: −4 centres off df64 |
+| G24b | each band read back before the next | 1.05 [1.04, 1.08] | 1.05 [1.03, 1.09] | bit-identical |
+| G24a | generic MMSE window loop | **0.45** [0.42, 0.54] | n/a | bit-identical |
+
+- **G24a is a regression on real data:** the $f_{32}$ filter is 2.2× faster *without* the
+  compiled MMSE strips on every scene. The `switch first` over the window's first strip diverges
+  when neighbouring threads select different windows, the same effect that made §27 revert the
+  other strip switches; on the synthetic fringes of §24 it was a gain. Candidate for removal.
+- **G23b in df64** is 3 % slower than the table loop.
+- **The $f_{32}$ precision costs are selection flips, not rounding** (`gpu_ablation --equiv-only`,
+  `src/bin/g3_flips.rs`). Where the candidate windows are almost equally homogeneous (coherent,
+  smooth phase: Western Siberia, median local coherence 0.96), their $h$ differ below $f_{32}$
+  resolution and the last bit of the input decides the winner. The final $f_{32}$ filter already puts
+  73 368 of 83 M centres (0.09 %) more than $10^{-3}$ rad from the df64 result; most flips move
+  0.05 rad, the few at phase steps (neighbour step ≈ 2.8 rad) up to 1.9 rad. Device phasors (G3)
+  add 220 such centres over the 20 scenes (host $f_{32}$ phasors are within 1.5 ulp); the unrolled
+  IDW (G23b) removes 4. df64 keeps every switch at $\le 2 \cdot 10^{-12}$ rad and has none.
+
 ## Current timings
 
 End to end at 2048² (Criterion), including the IDW refinement (Step 1):
