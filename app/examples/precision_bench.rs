@@ -62,7 +62,7 @@ fn main() {
     let mut rows = Vec::new();
     for l in [1.0, 4.0, 16.0] {
         for n in [256usize, 1024, 4096] {
-            let ms = best(3, || drop(std::hint::black_box(NoiseTable::build_with(&Lee::new(l), 0.9, false, n))));
+            let ms = best(3, || drop(std::hint::black_box({ #[allow(deprecated)] NoiseTable::build_with(&Lee::new(l), 0.9, false, n) })));
             eprintln!("table L = {l:>4}, n = {n:>5}: {ms:7.1} ms");
             rows.push(format!("    {{\"looks\": {l}, \"n\": {n}, \"ms\": {ms:.3}}}"));
         }

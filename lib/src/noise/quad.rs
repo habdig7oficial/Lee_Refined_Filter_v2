@@ -7,7 +7,20 @@
 //!
 //! $$\sum \vert K\_{15} - G\_7 \vert \le \max(\varepsilon\_{abs},\ \varepsilon\_{rel} \vert I \vert)$$
 //!
-//! or the panel limit is reached. The interval starts split into 16 panels: Kronrod nodes do
+//! or the panel limit is reached. The panel error is QUADPACK's (`qk15`) rescaled estimate rather
+//! than the raw difference, which overstates the error of $K\_{15}$ by orders of magnitude for
+//! smooth integrands:
+//!
+//! $$e = I\_{asc}\min\Big(1, \big(200\,\vert K\_{15} - G\_7\vert / I\_{asc}\big)^{3/2}\Big), \qquad
+//!   e \ge 50\,\varepsilon\_{64}\,I\_{abs},$$
+//!
+//! with $I\_{abs} = \int\vert f\vert$ and $I\_{asc} = \int\vert f - \bar f\vert$ on the panel (both by $K\_{15}$).
+//! The floor at the rounding level stops the bisection there: with the raw difference, a
+//! tolerance near $\varepsilon\_{64}$ was never met, the panel limit was reached (100× the time)
+//! and the rounding of 1000 panel sums made the result *less* accurate. Panel sums are added with
+//! Neumaier's compensated summation.
+//!
+//! The interval starts split into 16 panels: Kronrod nodes do
 //! not include the endpoints, and a narrow peak on a panel boundary (the pdfs peak at
 //! $\psi = 0$, an endpoint of $\int\_0^{\psi}$) would otherwise be invisible to the first panel.
 //! The phase pdfs are smooth (analytic) but sharply peaked for
@@ -43,20 +56,61 @@ const WG: [f64; 4] = [
     0.417959183673469387755102040816327,
 ];
 
-/// $(K\_{15}, \vert K\_{15} - G\_7\vert)$ on $[a, b]$.
+/// $(K\_{15}, e)$ on $[a, b]$, with QUADPACK's error estimate $e$ (see the [module docs](self)).
 fn gk15(f: &impl Fn(f64) -> f64, a: f64, b: f64) -> (f64, f64) {
     let (c, h) = (0.5 * (a + b), 0.5 * (b - a));
     let fc = f(c);
-    let (mut k, mut g) = (WGK[7] * fc, WG[3] * fc);
+    let mut fv = [(0.0, 0.0); 7];
+    let (mut k, mut g, mut kabs) = (WGK[7] * fc, WG[3] * fc, WGK[7] * fc.abs());
     for i in 0..7 {
         let d = h * XGK[i];
-        let s = f(c - d) + f(c + d);
-        k += WGK[i] * s;
+        let (f1, f2) = (f(c - d), f(c + d));
+        fv[i] = (f1, f2);
+        k += WGK[i] * (f1 + f2);
+        kabs += WGK[i] * (f1.abs() + f2.abs());
         if i % 2 == 1 {
-            g += WG[i / 2] * s;
+            g += WG[i / 2] * (f1 + f2);
         }
     }
-    (k * h, ((k - g) * h).abs())
+    let mean = 0.5 * k;
+    let mut asc = WGK[7] * (fc - mean).abs();
+    for i in 0..7 {
+        asc += WGK[i] * ((fv[i].0 - mean).abs() + (fv[i].1 - mean).abs());
+    }
+    let (res, resabs, resasc) = (k * h, kabs * h.abs(), asc * h.abs());
+    let mut err = ((k - g) * h).abs();
+    if resasc != 0.0 && err != 0.0 {
+        err = resasc * (200.0 * err / resasc).powf(1.5).min(1.0);
+    }
+    if resabs > f64::MIN_POSITIVE / (50.0 * f64::EPSILON) {
+        err = err.max(50.0 * f64::EPSILON * resabs);
+    }
+    (res, err)
+}
+
+/// Neumaier's compensated sum.
+/// [`sum`] of a slice (Neumaier's compensated sum).
+pub(crate) fn neumaier(v: &[f64]) -> f64 {
+    sum(v.iter().copied())
+}
+
+fn sum(v: impl Iterator<Item = f64>) -> f64 {
+    let (mut s, mut c) = (0.0f64, 0.0f64);
+    for x in v {
+        let t = s + x;
+        c += if s.abs() >= x.abs() { (s - t) + x } else { (x - t) + s };
+        s = t;
+    }
+    s + c
+}
+
+/// $\int\_a^b f$ by the fixed composite rule: $K\_{15}$ on `panels` equal panels, compensated sum.
+/// An independent check of [`integrate`] (no adaptivity, no error estimate).
+pub fn integrate_uniform(f: impl Fn(f64) -> f64, a: f64, b: f64, panels: usize) -> f64 {
+    sum((0..panels).map(|i| {
+        let (pa, pb) = (a + (b - a) * i as f64 / panels as f64, a + (b - a) * (i + 1) as f64 / panels as f64);
+        gk15(&f, pa, pb).0
+    }))
 }
 
 /// $\int\_a^b f$ to $\max(\varepsilon\_{abs}, \varepsilon\_{rel}\vert I\vert)$, with at most 1000 panels.
@@ -85,8 +139,8 @@ pub fn integrate(f: impl Fn(f64) -> f64, a: f64, b: f64, eps_abs: f64, eps_rel: 
         panels.push((pa, mid, r1, e1));
         panels.push((mid, pb, r2, e2));
     }
-    // re-sum to avoid the drift of the running updates
-    let total = panels.iter().map(|p| p.2).sum();
+    // re-sum (compensated) to avoid the drift of the running updates
+    let total = sum(panels.iter().map(|p| p.2));
     let err = panels.iter().map(|p| p.3).sum();
     (total, err)
 }

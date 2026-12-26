@@ -89,6 +89,8 @@ The self-test passes with `fma` here too, so the Dekker split is not the cause. 
 
 ## Noise lookup table
 
+*This section describes the PCHIP table, now deprecated; the default Chebyshev table is described [below](#chebyshev-table-default-since-2026-12-24).*
+
 The table's size $n$ is configurable (`NoiseConfig::table_size`, Python `table_size=`, WASM `tableSize`). By default it is 1024, and 256 for the `f32` GPU, whose own rounding (about $6 \cdot 10^{-8}$) hides anything finer. The slopes are now fourth-order central differences, so the error falls as $n^{-4}$. Worst case over $\vert\rho\vert$ (dense samples inside the intervals) and build time:
 
 | $n$ | $\psi_\xi$ (rad) | $\sigma_v^2$ (rel.) | build, $L = 1$ | $L = 4$ | $L = 16$ |
@@ -123,9 +125,73 @@ At 512² the differences are between −9 % and +5.5 % in both directions, which
 
 Natively that is negligible. In the browser, the first call for each new $L$ now waits about 210 ms longer than before, unless it runs on the f32 GPU, which keeps $n = 256$. Later calls reuse the cached table. A browser caller who wants a fast first call can set `tableSize = 256`: its error, $5.5 \cdot 10^{-8}$ rad, is still below what the f32 GPU itself rounds to.
 
+### Chebyshev table (default since 2026-12-24)
+
+The PCHIP table above is now **deprecated**, kept for benchmarks (`interpolation = "pchip"`). The default is a piecewise Chebyshev table: degree 16 on adaptive intervals in $\varphi$, on the scaled curves $\psi_\xi/\sqrt{1-\vert\rho\vert^2}$ and $\sigma_v^2/\psi_\xi^2$. Its error equals that of an $f_{64}$ direct solve (details in [`optimizations.md` §31](optimizations.md)). `table_size` has no effect on it.
+
+| $L$ | 1 | 4 | 16 | 80 | 128 | 1000 |
+|---|---|---|---|---|---|---|
+| max rel. error vs direct | $4 \cdot 10^{-15}$ | $4 \cdot 10^{-15}$ | $4 \cdot 10^{-15}$ | $5 \cdot 10^{-15}$ | $5 \cdot 10^{-15}$ | $7 \cdot 10^{-14}$ |
+| intervals | 7 | 9 | 11 | 16 | 16 | 20 |
+
+Cost against PCHIP 1024. Timings are from 10 threads; a single-threaded benchmark was running on the 11th core, so they are somewhat noisy.
+
+| | Chebyshev | PCHIP 256 | PCHIP 1024 |
+|---|---|---|---|
+| build, $L = 4$ (native) | 8.3 ms (embedded: 0.035 ms) | 9.3 ms | 35.9 ms |
+| lookup, from another crate | 40.2 ns | | 34.8 ns |
+| 512², CPU / f32 / df64 | 22.61 / 5.59 / 7.91 ms | 22.39 / 5.75 / 7.77 ms | 22.63 / 5.48 / 8.16 ms |
+| 2048², CPU / f32 / df64 | 357.4 / 27.10 / 90.58 ms | 354.7 / 27.25 / 88.20 ms | 353.7 / 27.10 / 87.60 ms |
+
+The filter times differ by at most 3.4 %, in both directions, which is within the noise. The f32 GPU reads the same Chebyshev table: it is small enough, and the shader rounds anyway.
+
+`precision_bench 512 2048` with the Chebyshev table: 2048² CPU 358.3 ms; f32 27.9 ms (median $6.2 \cdot 10^{-8}$); df64-sums 63.0 ms; df64 89.7 ms, median $2.7 \cdot 10^{-15}$, p99 $1.6 \cdot 10^{-14}$. The df64 maximum is $4.5 \cdot 10^{-8}$ (before: $7 \cdot 10^{-14}$). It comes from a single pixel where a near-tie in the $\sigma$-range test went the other way, and no pixel is off by more than $10^{-3}$.
+
+### Real scenes, GPU df64 (Full), old against new table
+
+Whole images, uncropped (`CPU=0 real_data <scene> 99999`, Metal, M3 Pro). Old is commit 63a5bf5 (PCHIP $n = 1024$); new is the Chebyshev table. The two were run alternately, twice each; the table gives the best of 5 warm calls in either round. The noise statistics are built outside the timing.
+
+| scene | outputs, coherence | old | new | difference |
+|---|---|---|---|---|
+| Sentinel-1 Alps 2688×3888, $L = 80$ | phase, raster | 251.1 ms | 257.1 ms | +2.4 % |
+| | all, raster | 255.4 ms | 262.9 ms | +2.9 % |
+| | phase, local | 231.5 ms | 239.0 ms | +3.2 % |
+| NISAR swiss_alps 9120×10547, $L = 30$ | phase, raster | 2534.6 ms | 2582.9 ms | +1.9 % |
+| | all, raster | 2624.9 ms | 2680.4 ms | +2.1 % |
+| | phase, local | 2206.4 ms | 2287.4 ms | +3.7 % |
+| noise statistics, once | | 45–67 ms (build) | 0.1–1.8 ms (embedded) | |
+
+All 12 pairs are slower, so the 2–4 % is real, unlike the ±3 % at 2048² above, where both signs occurred. It is the df64 lookup: a df64 $\arcsin$ and two degree-16 Horner sums instead of one cubic.
+
+### Precomputed tables, and the page cost in WebAssembly
+
+The Chebyshev tables for Lee, $\xi = 0.9$, $L = 1..32$, 36, 40, 45, 48, 50, 60, 64, 80, 90, 100, 120, 128 are embedded in the library (feature `precomputed-tables`, on by default; `precomputedLooks()` in wasm lists them). Other $L$, $\xi$ or models build at run time.
+
+Single-threaded wasm package, before and after:
+
+| `insar_phase_filter_bg.wasm` | raw | gzip | brotli |
+|---|---|---|---|
+| before (HEAD, PCHIP) | 1 083 368 B | 290 442 B | 177 215 B |
+| Chebyshev, tables off | 1 141 560 B | 312 481 B | 193 590 B |
+| Chebyshev, tables embedded (shipped) | 1 302 336 B | 412 957 B | 279 242 B |
+
+GitHub Pages serves gzip, so the page downloads 122 KB more. `WebAssembly.compile` plus `init` stayed at ≈ 0.9 ms + 2.7 ms in Deno for all three builds.
+
+First filter call (512², Deno, best of 3); the table build is included:
+
+| first call | before | tables off | embedded |
+|---|---|---|---|
+| $L = 4$ | 291 ms | 86 ms | 7 ms (mostly first-call warm-up) |
+| $L = 16$ | 363 ms | 101 ms | 0.08 ms |
+| $L = 128$ | 720 ms | 204 ms | 0.01 ms |
+| $L = 4.5$ (not embedded) | 287 ms | 76 ms | 79 ms |
+
+Page ready in headless Firefox (`demo_check.py --pages`, 3 runs): 207–221 ms before against 213–229 ms with the tables, i.e. +5 ms (≈ 2 %). The example's first filter went from 1.3 s to 1.1 s. **The gate (+10 % or +100 ms on page ready) was not reached, so the tables stay embedded in the .wasm** rather than being fetched lazily.
+
 ## Conclusions
 
 - **df64 is worth its default natively.** On Metal it costs 3.3×, the result agrees with the CPU to $3 \cdot 10^{-15}$ rad (median), every near-tie is decided as on the CPU, and it is still about 4× faster than the rayon CPU.
 - **On WebGPU it costs 10×** on the same hardware for a reason not yet found. The binding keeps df64 as the default, for consistency with the native and Python APIs, but the demo and the docs point to `f32` for speed.
 - **`df64-sums` is a weak middle point.** It costs two thirds of full df64 and barely improves on `f32`, because its error is set by its per-point $f_{32}$ angles ($2.4 \cdot 10^{-8}$ against $7 \cdot 10^{-8}$, and still 9 near-tie differences at 2048²). It is kept for comparison.
 - **The finer table is free at run time** on every architecture (within ±1.5 % at 2048², i.e. noise). Natively its build costs 18 ms more per noise setting. In single-threaded wasm it costs 210 ms more, once per $L$.
+- **The Chebyshev table is as precise as a per-pixel $f_{64}$ solve** ($\le 5 \cdot 10^{-15}$ for $L \le 128$) at the lookup cost of PCHIP; on the GPU in df64 the whole filter is 2–4 % slower on full real scenes. The tables precomputed for the common $L$ remove the build entirely: the first wasm call for those $L$ is 0.3–0.7 s faster, for 122 KB more gzip download and +5 ms page ready.

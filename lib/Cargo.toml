@@ -18,7 +18,10 @@ rayon = "1.12"
 wgpu = { version = "30.0.2", optional = true }
 
 [features]
-default = []
+default = ["precomputed-tables"]
+## Embedded Chebyshev noise tables for Lee, xi = 0.9 and common L (`noise::precomputed`, ≈ 200 KB):
+## `NoiseConfig::build` reads them instead of solving ≈ 500 points (5–45 ms native, ~10× in wasm).
+precomputed-tables = []
 ## Native WGSL kernels of the `gpu` module through `wgpu` (Metal / Vulkan / DX12; WebGPU on wasm).
 gpu = ["dep:wgpu"]
 ## Benchmark only: `gpu::GpuAblation` switches GPU optimizations off for the leave-one-out

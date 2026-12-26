@@ -2,6 +2,7 @@
 mod insar_phase_filter {
     use pyo3::prelude::*;
     use pyo3::exceptions::{PyIndexError, PyValueError};
+    use pyo3::PyTypeInfo;
     use numpy::{PyReadonlyArray2, PyArray2, IntoPyArray, PyArrayMethods, PyUntypedArrayMethods};
     use num_complex::{Complex32, Complex64, Complex};
     use numpy::ndarray::{Array2, ArrayView2};
@@ -816,9 +817,25 @@ mod insar_phase_filter {
         Ok(lib::noise::table::kl_distance(&*a, &*b, rho))
     }
 
+    const PCHIP_DEPRECATED: &str = "PCHIP interpolation is deprecated: its error is ~2e-10 at n = 1024, against ~5e-15 for the Chebyshev default; kept for comparisons";
+
+    fn parse_interpolation(s: &str) -> PyResult<lib::noise::Interpolation> {
+        lib::noise::Interpolation::parse(s).ok_or_else(|| PyValueError::new_err(format!("interpolation must be \"chebyshev\" or \"pchip\", got {s:?}")))
+    }
+
+    fn warn(py: Python<'_>, kind: Bound<'_, pyo3::types::PyType>, msg: &str) -> PyResult<()> {
+        let msg = std::ffi::CString::new(msg).unwrap();
+        PyErr::warn(py, &kind, &msg, 1)
+    }
+
     /// $\psi_\xi(\vert\rho\vert)$ and $\sigma_v^2(\vert\rho\vert)$ tables for one model, $L$ and $\xi$
     /// (`lib::noise::NoiseTable`). `normalized=True` divides $\sigma_v^2$ by $\xi$ (variance of
     /// the truncated distribution); the default is the papers' printed formula.
+    ///
+    /// `interpolation="chebyshev"` (default): adaptive piecewise Chebyshev, as accurate as the
+    /// direct solve (about 5e-15 relative). `"pchip"` is **deprecated** (error about 2e-10 with
+    /// `table_size=1024`, the default for it) and emits a `DeprecationWarning`; `table_size` only
+    /// applies to it.
     #[pyclass(name = "NoiseTable", frozen)]
     struct PyNoiseTable {
         inner: lib::noise::NoiseTable,
@@ -827,15 +844,40 @@ mod insar_phase_filter {
     #[pymethods]
     impl PyNoiseTable {
         #[new]
-        #[pyo3(signature = (model = "lee", looks = 8.0, xi = 0.9, normalized = false))]
-        fn new(py: Python<'_>, model: &str, looks: f64, xi: f64, normalized: bool) -> PyResult<Self> {
+        #[pyo3(signature = (model = "lee", looks = 8.0, xi = 0.9, normalized = false, interpolation = "chebyshev", table_size = None))]
+        fn new(py: Python<'_>, model: &str, looks: f64, xi: f64, normalized: bool, interpolation: &str, table_size: Option<usize>) -> PyResult<Self> {
             if !(xi > 0.0 && xi <= 1.0) {
                 return Err(PyValueError::new_err(format!("xi must be in (0, 1], got {xi}")));
             }
+            let interp = parse_interpolation(interpolation)?;
             let m = noise_model(model, looks)?;
-            let inner = py.detach(|| lib::noise::NoiseTable::build(&*m, xi, normalized));
+            let inner = match interp {
+                lib::noise::Interpolation::Chebyshev => {
+                    if table_size.is_some() {
+                        warn(py, pyo3::exceptions::PyUserWarning::type_object(py), "table_size is ignored: it sets the grid of the deprecated PCHIP table")?;
+                    }
+                    py.detach(|| lib::noise::NoiseTable::build(&*m, xi, normalized))
+                }
+                lib::noise::Interpolation::Pchip => {
+                    warn(py, pyo3::exceptions::PyDeprecationWarning::type_object(py), PCHIP_DEPRECATED)?;
+                    let n = table_size.unwrap_or(lib::noise::NoiseTable::DEFAULT_N);
+                    if n < 2 {
+                        return Err(PyValueError::new_err(format!("table_size must be at least 2, got {n}")));
+                    }
+                    #[allow(deprecated)]
+                    py.detach(|| lib::noise::NoiseTable::build_with(&*m, xi, normalized, n))
+                }
+            };
             Ok(Self { inner })
         }
+
+        /// `"chebyshev"` or `"pchip"`.
+        #[getter]
+        fn interpolation(&self) -> &'static str { self.inner.interpolation().name() }
+
+        /// Pieces of the table: Chebyshev intervals or PCHIP grid intervals.
+        #[getter]
+        fn intervals(&self) -> usize { self.inner.intervals() }
 
         /// $\psi_\xi$ at each coherence of `rho` (any shape).
         fn psi_xi<'py>(&self, py: Python<'py>, rho: numpy::PyReadonlyArrayDyn<f64>) -> Bound<'py, numpy::PyArrayDyn<f64>> {
@@ -847,12 +889,19 @@ mod insar_phase_filter {
             rho.as_array().mapv(|r| self.inner.sigma_v2(r)).into_pyarray(py)
         }
 
-        /// The tabulated coherences.
+        /// The coherences where the table changes piece (PCHIP nodes, or Chebyshev interval ends).
         #[getter]
         fn rho_grid(&self) -> Vec<f64> { self.inner.rho_grid() }
 
         fn __repr__(&self) -> String {
-            format!("NoiseTable({}, xi={}, normalized={})", self.inner.name(), self.inner.xi(), self.inner.normalized())
+            format!(
+                "NoiseTable({}, xi={}, normalized={}, interpolation={:?}, intervals={})",
+                self.inner.name(),
+                self.inner.xi(),
+                self.inner.normalized(),
+                self.inner.interpolation().name(),
+                self.inner.intervals()
+            )
         }
     }
 
@@ -861,13 +910,17 @@ mod insar_phase_filter {
     ///
     /// * `distribution`: `"lee"` (default, recommended; any real $L$) or `"gierull"` (integer
     ///   $L \ge 2$, non-integer $L$ rounded; **not recommended**, emits a `UserWarning`);
-    /// * `lookup`: `True` (default) precomputes a table once (then about 27 ns per query);
-    ///   `False` computes every query directly (root search + integrals, about 160 µs each) as an
-    ///   exact reference;
-    /// * `table_size`: grid intervals $n$ of the table. `None` (default) picks per platform: 1024
-    ///   (error $\le 2.1 \cdot 10^{-10}$ rad, built in 20–40 ms) for the CPU and the double-$f\_{32}$
-    ///   GPU, 256 (error $\le 5.5 \cdot 10^{-8}$ rad, 6–11 ms) when `lee2020_filter` runs on the GPU
-    ///   in $f\_{32}$, which cannot resolve a finer table. The error falls as $n^{-4}$;
+    /// * `lookup`: `True` (default) uses a table (about 40 ns per query); `False` computes every
+    ///   query directly (root search + integrals, about 160 µs each) as the reference;
+    /// * `interpolation`: `"chebyshev"` (default): adaptive piecewise Chebyshev, equal to the direct
+    ///   solve to its rounding level (about 5e-15 relative for $L \le 128$), built in 5–45 ms, or read
+    ///   from the embedded tables for Lee, $\xi = 0.9$ and common $L$ (1–32, 36, 40, 45, 48, 50, 60, 64,
+    ///   80, 90, 100, 120, 128). `"pchip"`: **deprecated** (emits a `DeprecationWarning`), kept for
+    ///   comparisons;
+    /// * `table_size`: grid intervals $n$ of a PCHIP table (ignored, with a warning, for Chebyshev).
+    ///   `None` (default) picks per platform: 1024 (error $\le 2.1 \cdot 10^{-10}$ rad) for the CPU and
+    ///   the double-$f\_{32}$ GPU, 256 (error $\le 5.5 \cdot 10^{-8}$ rad) when `lee2020_filter` runs on
+    ///   the GPU in $f\_{32}$. The error falls as $n^{-4}$;
     /// * `xi`: sigma-range proportion (0.9); `normalized`: divide $\sigma\_v^2$ by $\xi$.
     ///
     /// The tables are built on first use (once per size) and then reused.
@@ -882,7 +935,8 @@ mod insar_phase_filter {
     impl PyNoiseStats {
         /// The statistics for the target: `gpu_f32` when they feed the $f\_{32}$ GPU.
         fn stats(&self, gpu_f32: bool) -> &lib::noise::NoiseStats {
-            if gpu_f32 && self.cfg.lookup && self.cfg.table_size.is_none() {
+            // only a PCHIP table depends on the target
+            if gpu_f32 && self.cfg.lookup && self.cfg.table_size.is_none() && self.cfg.interpolation == lib::noise::Interpolation::Pchip {
                 self.gpu_f32.get_or_init(|| self.cfg.build_for(true))
             } else {
                 self.full.get_or_init(|| self.cfg.build())
@@ -893,8 +947,9 @@ mod insar_phase_filter {
     #[pymethods]
     impl PyNoiseStats {
         #[new]
-        #[pyo3(signature = (looks, distribution = "lee", lookup = true, xi = 0.9, normalized = false, table_size = None))]
-        fn new(py: Python<'_>, looks: f64, distribution: &str, lookup: bool, xi: f64, normalized: bool, table_size: Option<usize>) -> PyResult<Self> {
+        #[pyo3(signature = (looks, distribution = "lee", lookup = true, xi = 0.9, normalized = false, table_size = None, interpolation = "chebyshev"))]
+        #[allow(clippy::too_many_arguments)]
+        fn new(py: Python<'_>, looks: f64, distribution: &str, lookup: bool, xi: f64, normalized: bool, table_size: Option<usize>, interpolation: &str) -> PyResult<Self> {
             use lib::noise::{Distribution, NoiseConfig};
             let d = match distribution {
                 "lee" => Distribution::Lee,
@@ -907,7 +962,7 @@ mod insar_phase_filter {
             if !(xi > 0.0 && xi <= 1.0) {
                 return Err(PyValueError::new_err(format!("xi must be in (0, 1], got {xi}")));
             }
-            let mut cfg = NoiseConfig::new(looks).distribution(d).lookup(lookup).xi(xi).normalized(normalized);
+            let mut cfg = NoiseConfig::new(looks).distribution(d).lookup(lookup).xi(xi).normalized(normalized).interpolation(parse_interpolation(interpolation)?);
             if let Some(n) = table_size {
                 if n < 2 {
                     return Err(PyValueError::new_err(format!("table_size must be at least 2, got {n}")));
@@ -915,8 +970,12 @@ mod insar_phase_filter {
                 cfg = cfg.table_size(n);
             }
             for w in cfg.warnings() {
-                let msg = std::ffi::CString::new(w).unwrap();
-                PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyUserWarning>(), &msg, 1)?;
+                let kind = if w.starts_with("PCHIP interpolation is deprecated") {
+                    pyo3::exceptions::PyDeprecationWarning::type_object(py)
+                } else {
+                    pyo3::exceptions::PyUserWarning::type_object(py)
+                };
+                warn(py, kind, &w)?;
             }
             Ok(Self { cfg, full: Default::default(), gpu_f32: Default::default() })
         }
@@ -933,9 +992,12 @@ mod insar_phase_filter {
             py.detach(|| r.mapv(|x| self.stats(false).sigma_v2(x))).into_pyarray(py)
         }
 
-        /// The table size set (`None`: per platform, 1024 or 256).
+        /// The PCHIP table size set (`None`: per platform, 1024 or 256).
         #[getter]
         fn table_size(&self) -> Option<usize> { self.cfg.table_size }
+        /// `"chebyshev"` or `"pchip"`.
+        #[getter]
+        fn interpolation(&self) -> &'static str { self.cfg.interpolation.name() }
         #[getter]
         fn distribution(&self) -> &'static str {
             match self.cfg.distribution { lib::noise::Distribution::Lee => "lee", lib::noise::Distribution::Gierull => "gierull" }
@@ -955,8 +1017,8 @@ mod insar_phase_filter {
         fn __repr__(&self) -> String {
             let c = &self.cfg;
             let n = c.table_size.map_or("None".to_string(), |n| n.to_string());
-            format!("NoiseStats(looks={}, distribution={:?}, lookup={}, xi={}, normalized={}, table_size={n})",
-                c.looks, self.distribution(), c.lookup, c.xi, c.normalized)
+            format!("NoiseStats(looks={}, distribution={:?}, lookup={}, xi={}, normalized={}, table_size={n}, interpolation={:?})",
+                c.looks, self.distribution(), c.lookup, c.xi, c.normalized, c.interpolation.name())
         }
     }
 

@@ -40,13 +40,13 @@ class Page:
     def js(self, script, *args):
         return call(self.wd, "POST", f"/session/{self.sid}/execute/sync", {"script": script, "args": list(args)})
 
-    def wait(self, script, timeout, what):
+    def wait(self, script, timeout, what, poll=0.25):
         end = time.time() + timeout
         while time.time() < end:
             v = self.js(script)
             if v:
                 return v
-            time.sleep(0.25)
+            time.sleep(poll)
         raise RuntimeError(f"timed out waiting for {what}; status: {self.js('return document.getElementById(\"status\").textContent')!r}")
 
     def element(self, css):
@@ -147,9 +147,14 @@ def main():
         sid = call(wd, "POST", "/session", {"capabilities": {"alwaysMatch": {"browserName": "firefox", "moz:firefoxOptions": {"args": ["-headless"], "prefs": prefs}}}})["sessionId"]
         page = Page(wd, sid)
         try:
+            t_load = time.time()
             call(wd, "POST", f"/session/{sid}/url", {"url": page_url})
-            env = page.wait("const t = document.getElementById('env').textContent; return t === 'loading…' ? null : t", 60, "the page to load")
-            print(f"page: {env}")
+            env = page.wait("const t = document.getElementById('env').textContent; return t === 'loading…' ? null : t", 60, "the page to load", 0.02)
+            # navigation to "ready" (the wasm fetched, compiled and initialised), and the .wasm's
+            # transfer from the page's Resource Timing
+            ready = 1e3 * (time.time() - t_load)
+            wasm = page.js("const e = performance.getEntriesByType('resource').find((r) => r.name.endsWith('_bg.wasm')); return e ? [e.encodedBodySize, e.duration] : null")
+            print(f"page: {env} (ready in {ready:.0f} ms" + (f"; .wasm {wasm[0] / 1024:.0f} KiB in {wasm[1]:.0f} ms)" if wasm else ")"))
             if env.startswith("Could not start"):
                 sys.exit("FAIL")
             example = "/science/interferogram/wrappedInterferogram"

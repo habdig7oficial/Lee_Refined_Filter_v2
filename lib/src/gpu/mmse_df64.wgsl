@@ -39,9 +39,9 @@ struct Params {
 
 struct MParams {
     rho_max: f32,
-    scale: f32,     // t = asin(rho) * scale + extra
+    scale: f32,     // PCHIP: t = asin(rho) * scale + extra; Chebyshev: cell = asin(rho) * scale
     extra: f32,
-    nodes: u32,     // nodes per table array
+    nodes: u32,     // PCHIP: nodes per table array; Chebyshev: cells of the index
     variant: u32,   // 0 centre, 1 literal, 2 anchor, 3 complex (MmseVariant)
     revised: u32,   // 1: eq. 6 on the revised centre
     trim: u32,
@@ -53,7 +53,7 @@ struct MParams {
     n_k: u32,
     rule_off: u32,  // offset in `table` (in f32) of [psi edges, k edges (df64 pairs), cells]
     planes: u32,    // output planes: 2 (phase hi, lo) or 5 (phase hi, b, rho, count | width, phase lo)
-    _p1: u32,
+    nint: u32,      // Chebyshev intervals (0 for PCHIP)
     rho_max_lo: f32,
     scale_lo: f32,
     _p2: f32,
@@ -75,7 +75,9 @@ struct Out {
 @group(0) @binding(11) var<storage, read> mlist: array<vec2<i32>>;
 @group(0) @binding(15) var<storage, read> mstart: array<u32>;
 @group(0) @binding(12) var<storage, read> coh: array<vec2<f32>>;
-// noise table [psi_y, psi_d, sig_y, sig_d] (nodes df64 pairs each), then the rule at rule_off
+// noise table, then the rule at rule_off. PCHIP: [psi_y, psi_d, sig_y, sig_d] (nodes df64 pairs
+// each). Chebyshev (as in mmse.wgsl, every value a df64 pair): the interval of each cell, (midpoint,
+// 2 / width) per interval, the CHEB_D + 1 monomial coefficients of g then of r per interval.
 @group(0) @binding(13) var<storage, read> table: array<f32>;
 @group(0) @binding(14) var<storage, read_write> fout: array<u32>;
 @group(0) @binding(16) var<storage, read_write> fr: array<vec4<f32>>;
@@ -86,6 +88,8 @@ fn df_zero() -> u32 {
 }
 
 const PI: f32 = 3.14159265358979323846;
+const CHEB: bool = __CHEB__;
+const CHEB_D: u32 = __CHEBD__u;
 
 fn wrap(x: f32) -> f32 {
     return x - 2.0 * PI * round(x / (2.0 * PI));
@@ -121,6 +125,57 @@ fn table_eval(k: u32, t_in: vec2<f32>) -> vec2<f32> {
     f = df_add(f, df_mul(h10, tab(d + i)));
     f = df_add(f, df_mul(h01, tab(y + i + 1u)));
     return df_add(f, df_mul(h11, tab(d + i + 1u)));
+}
+
+// (g, r) as df64 (xy, zw): the two polynomials with the CHEB_D + 1 df64 monomial coefficients
+// from pair o and the next CHEB_D + 1, by Horner's rule.
+fn poly2(o: u32, x: vec2<f32>) -> vec4<f32> {
+    let o2 = o + CHEB_D + 1u;
+    var g = tab(o + CHEB_D);
+    var r = tab(o2 + CHEB_D);
+    for (var n = CHEB_D; n >= 1u; n = n - 1u) {
+        g = df_add(df_mul(g, x), tab(o + n - 1u));
+        r = df_add(df_mul(r, x), tab(o2 + n - 1u));
+    }
+    return vec4<f32>(g, r);
+}
+
+// (psi_xi, sigma_v^2) as df64 (xy, zw) at |rho|, clamped to rho_max, as NoiseTable::stats on the
+// CPU. phi = asin |rho| in df64 (FULL) or f32 (sums only, as the PCHIP t of that mode).
+fn noise_stats(rho_in: vec2<f32>) -> vec4<f32> {
+    let rmax = vec2<f32>(M.rho_max, M.rho_max_lo);
+    var r: vec2<f32>;
+    var phi: vec2<f32>;
+    if (FULL) {
+        r = df_min(df_abs(rho_in), rmax);
+        phi = df_asin(r);
+    } else {
+        r = df(min(abs(rho_in.x), M.rho_max));
+        phi = df(asin(r.x));
+    }
+    if (CHEB) {
+        let i = min(u32(phi.x * M.scale), M.nodes - 1u);
+        let j = u32(table[2u * i]);
+        let e = M.nodes + 2u * j;
+        var x = df_mul(df_sub(phi, tab(e)), tab(e + 1u));
+        if (x.x > 1.0) {
+            x = df(1.0);
+        }
+        if (x.x < -1.0) {
+            x = df(-1.0);
+        }
+        let o = M.nodes + 2u * M.nint + 2u * j * (CHEB_D + 1u);
+        let gr = poly2(o, x);
+        let p = df_mul(gr.xy, df_sqrt(df_mul(df_add_f(-r, 1.0), df_add_f(r, 1.0))));
+        return vec4<f32>(p, df_mul(gr.zw, df_sqr(p)));
+    }
+    var t: vec2<f32>;
+    if (FULL) {
+        t = df_add_f(df_mul(phi, vec2<f32>(M.scale, M.scale_lo)), M.extra);
+    } else {
+        t = df(phi.x * M.scale + M.extra);
+    }
+    return vec4<f32>(table_eval(0u, t), table_eval(1u, t));
 }
 
 // Local fringe rate k = |(arg Sx, arg Sy)| from the row sums of `fringe_rows` (see mmse.wgsl).
@@ -311,15 +366,9 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
     if (M.has_coh == 1u) {
         rho = coh[u32(base)];
     }
-    let rmax = vec2<f32>(M.rho_max, M.rho_max_lo);
-    var t: vec2<f32>;
-    if (FULL) {
-        t = df_add_f(df_mul(df_asin(df_min(df_abs(rho), rmax)), vec2<f32>(M.scale, M.scale_lo)), M.extra);
-    } else {
-        t = df(asin(min(abs(rho.x), M.rho_max)) * M.scale + M.extra);
-    }
-    let psi_xi = table_eval(0u, t);
-    let sigma_v2 = table_eval(1u, t);
+    let st = noise_stats(rho);
+    let psi_xi = st.xy;
+    let sigma_v2 = st.zw;
 
     // anchor phi_0 = arg of the 3 x 3 phasor sum (anchor3)
     var s3 = vec4<f32>(0.0, 0.0, 0.0, 0.0);

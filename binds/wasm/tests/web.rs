@@ -193,12 +193,35 @@ async fn invalid_arguments_throw() {
         ("coherence length", Box::new(|o| o.coherence = Some(vec![0.5; 10]))),
         ("precision", Box::new(|o| o.precision = Some("f16".into()))),
         ("tableSize 1", Box::new(|o| o.table_size = Some(1))),
+        ("interpolation", Box::new(|o| o.interpolation = Some("linear".into()))),
     ];
     for (what, set) in cases {
         let mut o = opts("cpu");
         set(&mut o);
         assert!(lee2020_filter(z.clone(), rows, cols, Some(o)).await.is_err(), "{what} accepted");
     }
+}
+
+/// `interpolation`: the Chebyshev default (embedded for L = 4, built for L = 4.5) and the
+/// deprecated PCHIP give the library's results with the matching tables; the embedded L list.
+#[wasm_bindgen_test]
+async fn interpolation_option() {
+    use lib::noise::{Interpolation, NoiseConfig};
+    let (rows, cols) = (30, 34);
+    let z = image(rows, cols);
+    let zc = complex(&z);
+    let base = lib::FilterOptions::default();
+    for (looks, interp, name) in [(4.0, Interpolation::Chebyshev, None), (4.5, Interpolation::Chebyshev, Some("chebyshev")), (4.0, Interpolation::Pchip, Some("pchip"))] {
+        let noise = NoiseConfig::new(looks).interpolation(interp).build();
+        let want = lib::lee2020_filter(&ADAPTIVE9, &zc, None, rows, cols, &noise, &base);
+        let mut o = opts("cpu");
+        o.looks = looks;
+        o.interpolation = name.map(Into::into);
+        let r = lee2020_filter(z.clone(), rows, cols, Some(o)).await.unwrap();
+        assert_same(&r, &want, &format!("L = {looks} {interp:?}"));
+    }
+    let l = insar_phase_filter::precomputed_looks();
+    assert!(l.len() == 44 && l.contains(&4.0) && l.contains(&128.0) && !l.contains(&4.5), "{l:?}");
 }
 
 /// `device = "gpu"` without a successful `initGpu()` falls back to the CPU (warning on the console).

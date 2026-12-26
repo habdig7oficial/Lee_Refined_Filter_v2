@@ -12,7 +12,8 @@
 //!
 //! It also times the rayon CPU filter once on the largest crop. Times run from the host's
 //! complex64 slice to the planes in host memory; reading the file is not included.
-//! `WIN=fixed` uses the fixed $w = 3$ strips instead of the adaptive width. Results:
+//! `WIN=fixed` uses the fixed $w = 3$ strips instead of the adaptive width; `CPU=0` skips the
+//! CPU timing. A crop larger than the image (e.g. 99999) times the whole image only. Results:
 //! `optimizations.md` §27.
 use lib::gpu::{Gpu, Outputs, lee2020_filter_gpu_planes};
 use lib::model::vieira::{ADAPTIVE9, DEFAULT_INDEX, FIXED9};
@@ -58,7 +59,9 @@ fn main() {
     eprintln!("{prefix}: {rows} x {cols} ({:.1} Mpx), L = {looks}, coherence raster: {}, read in {:.1} s",
         (rows * cols) as f64 / 1e6, coh.is_some(), t.elapsed().as_secs_f64());
 
+    let t = Instant::now();
     let noise = NoiseConfig::new(looks).build();
+    eprintln!("noise statistics for L = {looks}: {:.3} ms", 1e3 * t.elapsed().as_secs_f64());
     // WIN=fixed: the fixed w = 3 strips instead of the adaptive width
     if std::env::var("WIN").as_deref() == Ok("fixed") {
         run(&FIXED9[DEFAULT_INDEX], &z, coh.as_deref(), rows, cols, &noise, &crops);
@@ -111,6 +114,9 @@ fn run<W: WindowSet>(w: &W, z: &[Complex<f32>], coh: Option<&[f64]>, rows: usize
         }
     }
 
+    if std::env::var("CPU").as_deref() == Ok("0") {
+        return;
+    }
     if let Some((name, r0, c0, h, wd)) = sizes.iter().rev().nth(1).or(sizes.last()) {
         let zs = crop(z, cols, *r0, *c0, *h, *wd);
         let cs = coh.map(|c| crop(c, cols, *r0, *c0, *h, *wd));

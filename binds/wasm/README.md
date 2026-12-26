@@ -137,8 +137,11 @@ r.precision;                            // "df64", "df64-sums", "f32" (GPU) or "
   once into a variable. `r.phase[i]` inside a loop copies the whole plane for every element.
 - **`lee2020FilterSync(z, rows, cols, o)`:** the same as `lee2020Filter` without a promise, for
   `device = "cpu"` only (WebGPU must be awaited). It is meant for workers.
-- **Noise statistics:** the noise tables (sigma range and noise variance) are built once per
-  number of looks and table size, then cached. Building one takes several tens of ms, which every call used to pay.
+- **Noise statistics:** the sigma range and noise variance come from a Chebyshev table, as
+  accurate as an f64 solve per pixel (about 5e-15). Tables for the common numbers of looks
+  (`precomputedLooks()`: 1–32, 36, 40, 45, 48, 50, 60, 64, 80, 90, 100, 120, 128) are embedded in
+  the .wasm, so they cost nothing. Any other L is built on its first call (about 80 ms) and then
+  cached. The embedded tables add about 100 KB gzipped; the build feature `precomputed-tables` drops them.
 - **GPU precision:** by default the GPU carries every value as a pair of `f32` ("df64", about 48
   bits), so `phase64` agrees with the CPU to about 1e-14 rad. On WebGPU this costs about 10× the
   plain `f32` kernels on large images (2048²: 405 ms against 41 ms in Deno on an M3 Pro), against about 3× natively;
@@ -170,7 +173,8 @@ const r = lee2020FilterSync(z, rows, cols, o);
 | `coherence` | none | `Float32Array` of rows × cols values |
 | `outputs` | `"all"` | `"all"`, `"phase"` (the other arrays are empty) |
 | `precision` | `undefined` (df64, f32 if the self-test fails) | `"df64"`, `"df64-sums"`, `"f32"` (GPU only) |
-| `tableSize` | `undefined` (1024; 256 on the f32 GPU) | noise table intervals, at least 2 |
+| `interpolation` | `"chebyshev"` | `"chebyshev"` (f64-accurate), `"pchip"` (deprecated, logs a warning) |
+| `tableSize` | `undefined` (1024; 256 on the f32 GPU) | PCHIP table intervals, at least 2; ignored (with a warning) for Chebyshev |
 
 ## Tests
 

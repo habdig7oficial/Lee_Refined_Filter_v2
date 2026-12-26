@@ -285,22 +285,42 @@ def test_sar_filter_precision():
 
 
 def test_table_size():
-    """`table_size`: explicit grid, or None (1024 on the CPU / df64 GPU, 256 on the f32 GPU); a
-    finer table changes psi_xi by at most its interpolation error."""
+    """`table_size` sets the grid of the deprecated PCHIP table: explicit, or None (1024 on the
+    CPU / df64 GPU, 256 on the f32 GPU); a finer table changes psi_xi by at most its interpolation
+    error. With the Chebyshev default it is ignored, with a warning."""
     rho = np.linspace(0.0, 0.99, 500)
-    fine = filter.NoiseStats(4.0, table_size=4096)
-    default = filter.NoiseStats(4.0)
-    coarse = filter.NoiseStats(4.0, table_size=256)
-    assert default.table_size is None and fine.table_size == 4096
+    with pytest.warns(DeprecationWarning, match="deprecated"):
+        fine = filter.NoiseStats(4.0, table_size=4096, interpolation="pchip")
+        default = filter.NoiseStats(4.0, interpolation="pchip")
+        coarse = filter.NoiseStats(4.0, table_size=256, interpolation="pchip")
+    assert default.table_size is None and fine.table_size == 4096 and fine.interpolation == "pchip"
     assert np.abs(default.psi_xi(rho) - fine.psi_xi(rho)).max() < 3e-10
     assert np.abs(coarse.psi_xi(rho) - fine.psi_xi(rho)).max() < 1e-7
     assert "table_size=4096" in repr(fine)
     with pytest.raises(ValueError, match="table_size"):
         filter.NoiseStats(4.0, table_size=1)
-    # the f32 GPU uses the 256 table by default: same result as an explicit 256 table
+    with pytest.warns(UserWarning, match="ignored"):
+        filter.NoiseStats(4.0, table_size=512)
+    with pytest.raises(ValueError, match="interpolation"):
+        filter.NoiseStats(4.0, interpolation="linear")
+    # the f32 GPU uses the 256 PCHIP table by default: same result as an explicit 256 table
     if _gpu_available():
         z = image(40, 48, 15)
         a = filter.lee2020_filter(z, default, device="gpu", precision="f32")
         b = filter.lee2020_filter(z, coarse, device="gpu", precision="f32")
         for x, y in zip(a, b):
             np.testing.assert_array_equal(x, y)
+
+
+def test_chebyshev_matches_direct():
+    """The default (Chebyshev) table equals the direct solve to its rounding level, for embedded
+    (L = 4) and built (L = 4.5) tables."""
+    import warnings
+    rho = np.linspace(0.0, 0.999, 300)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for looks in (4.0, 4.5):
+            t, d = filter.NoiseStats(looks), filter.NoiseStats(looks, lookup=False)
+            assert t.interpolation == "chebyshev"
+            np.testing.assert_allclose(t.psi_xi(rho), d.psi_xi(rho), rtol=2e-14, atol=0)
+            np.testing.assert_allclose(t.sigma_v2(rho), d.sigma_v2(rho), rtol=2e-14, atol=0)

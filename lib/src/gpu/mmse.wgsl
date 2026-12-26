@@ -9,7 +9,8 @@
 // difference of f64 phases. The final phase is arg A + (relative result), wrapped.
 //
 // `__KREV__` / `__NREV__` are replaced by the host with the side K of the centre revision (0: none)
-// and max(K^2, 1), so the rank array has a compile-time size.
+// and max(K^2, 1), so the rank array has a compile-time size; `__CHEB__` / `__CHEBD__` with the
+// noise table's interpolation (true: Chebyshev of degree CHEB_D, false: PCHIP).
 
 struct Params {
     rows: u32,
@@ -32,9 +33,9 @@ struct Params {
 // MMSE settings, the noise-table mapping and the strip-width rule.
 struct MParams {
     rho_max: f32,   // largest tabulated coherence
-    scale: f32,     // t = asin(rho) * scale + extra
+    scale: f32,     // PCHIP: t = asin(rho) * scale + extra; Chebyshev: cell = asin(rho) * scale
     extra: f32,
-    nodes: u32,     // nodes per table array
+    nodes: u32,     // PCHIP: nodes per table array; Chebyshev: cells of the index
     variant: u32,   // 0 centre, 1 literal, 2 anchor, 3 complex (MmseVariant)
     revised: u32,   // 1: eq. 6 on the revised centre (CentreValue::Revised)
     trim: u32,      // revision trim t
@@ -46,7 +47,7 @@ struct MParams {
     n_k: u32,       // fringe-rate edges (0: the rule does not read k)
     rule_off: u32,  // offset in `table` of [psi edges, k edges, cells]
     planes: u32,    // output planes: 1 (phase only) or 4 (phase, b, rho, count | width index)
-    _p1: u32,
+    nint: u32,      // Chebyshev intervals (0 for PCHIP)
 };
 
 // the selection record of `refine_select` (select.wgsl)
@@ -74,7 +75,9 @@ struct FOut {
 @group(0) @binding(11) var<storage, read> mlist: array<vec2<i32>>;
 @group(0) @binding(15) var<storage, read> mstart: array<u32>;
 @group(0) @binding(12) var<storage, read> coh: array<f32>;
-// noise table [psi_y, psi_d, sig_y, sig_d] (nodes each), then the rule at rule_off
+// noise table, then the rule at rule_off. PCHIP: [psi_y, psi_d, sig_y, sig_d] (nodes each).
+// Chebyshev: the interval of each cell (nodes), (midpoint, 2 / width) per interval, then per
+// interval the CHEB_D + 1 monomial coefficients (in the local x) of g, then of r (NoiseTable::stats).
 @group(0) @binding(13) var<storage, read> table: array<f32>;
 // planar output: plane k of the band at [k * out_r * out_c, (k + 1) * out_r * out_c), M.planes planes
 @group(0) @binding(14) var<storage, read_write> fout: array<u32>;
@@ -83,6 +86,8 @@ struct FOut {
 
 const PI: f32 = 3.14159265358979323846;
 const KREV: u32 = __KREV__u;
+const CHEB: bool = __CHEB__;
+const CHEB_D: u32 = __CHEBD__u;
 const NREV: u32 = __NREV__u; // max(K^2, 1), substituted with KREV
 
 fn wrap(x: f32) -> f32 {
@@ -116,6 +121,35 @@ fn table_eval(k: u32, t_in: f32) -> f32 {
     let h01 = s * s * (3.0 - 2.0 * s);
     let h11 = s * s * (s - 1.0);
     return h00 * table[y + i] + h10 * table[d + i] + h01 * table[y + i + 1u] + h11 * table[d + i + 1u];
+}
+
+// (g, r) = the two polynomials sum_k a_k x^k with the CHEB_D + 1 monomial coefficients at
+// table[o..] and the next CHEB_D + 1, by Horner's rule (one fma per degree and function).
+fn poly2(o: u32, x: f32) -> vec2<f32> {
+    let o2 = o + CHEB_D + 1u;
+    var p = vec2<f32>(table[o + CHEB_D], table[o2 + CHEB_D]);
+    for (var n = CHEB_D; n >= 1u; n = n - 1u) {
+        p = p * x + vec2<f32>(table[o + n - 1u], table[o2 + n - 1u]);
+    }
+    return p;
+}
+
+// (psi_xi, sigma_v^2) at |rho|, clamped to rho_max, as NoiseTable::stats on the CPU.
+fn noise_stats(rho_in: f32) -> vec2<f32> {
+    let r = min(abs(rho_in), M.rho_max);
+    let phi = asin(r);
+    if (CHEB) {
+        let i = min(u32(phi * M.scale), M.nodes - 1u);
+        let j = u32(table[i]);
+        let e = M.nodes + 2u * j;
+        let x = clamp((phi - table[e]) * table[e + 1u], -1.0, 1.0);
+        let o = M.nodes + 2u * M.nint + 2u * j * (CHEB_D + 1u);
+        let gr = poly2(o, x);
+        let p = gr.x * sqrt((1.0 - r) * (1.0 + r));
+        return vec2<f32>(p, gr.y * p * p);
+    }
+    let t = phi * M.scale + M.extra;
+    return vec2<f32>(table_eval(0u, t), table_eval(1u, t));
 }
 
 // Local fringe rate k = |(arg Sx, arg Sy)|, Sx / Sy the sums of u[x+1] conj(u[x]) / u[y+1] conj(u[y])
@@ -261,9 +295,9 @@ fn mmse(@builtin(global_invocation_id) g: vec3<u32>) {
     if (M.has_coh == 1u) {
         rho = coh[u32(base)];
     }
-    let t = asin(min(abs(rho), M.rho_max)) * M.scale + M.extra;
-    let psi_xi = table_eval(0u, t);
-    let sigma_v2 = table_eval(1u, t);
+    let st = noise_stats(rho);
+    let psi_xi = st.x;
+    let sigma_v2 = st.y;
 
     // Anchor phasor A = e^{j phi_0} from the 3 x 3 sum; phi_0 = arg of that sum.
     var s3 = vec2<f32>(0.0, 0.0);

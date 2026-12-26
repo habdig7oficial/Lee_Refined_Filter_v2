@@ -82,6 +82,7 @@
 pub mod gierull;
 pub mod lee;
 pub mod quad;
+pub mod precomputed;
 pub mod stats;
 pub mod table;
 #[cfg(test)]
@@ -90,12 +91,21 @@ mod tests;
 pub use gierull::Gierull;
 pub use lee::Lee;
 pub use stats::{Distribution, NoiseConfig, NoiseStats};
-pub use table::NoiseTable;
+pub use table::{Interpolation, NoiseTable};
 
 /// A pdf of the multilook interferometric phase difference, $\theta = 0$.
 pub trait PhaseModel: Send + Sync {
     /// $f(\psi; \vert\rho\vert, L)$, $\psi \in [-\pi, \pi]$, $\vert\rho\vert \in [0, 1)$.
     fn pdf(&self, psi: f64, rho: f64) -> f64;
+    /// Even part about $\frac{\pi}{2}$, $f\_e(\psi) = \frac12\big(f(\psi) + f(\pi - \psi)\big)$, $\psi \in [0, \frac{\pi}{2}]$:
+    /// the total mass is $2\int\_0^\pi f = 4\int\_0^{\pi/2} f\_e$
+    /// ([`total_mass`](table::total_mass)). The pdfs here are $f = f\_o + f\_e$ with $f\_o$ odd in
+    /// $\beta = \vert\rho\vert\cos\psi$, and for $\beta \lt 0$ (the tail $\psi \gt \frac{\pi}{2}$) $f$ is the small
+    /// difference of the two: a model can give $f\_e$ from its positive terms alone, so the
+    /// mass does not inherit that cancellation. Default: the definition.
+    fn pdf_even(&self, psi: f64, rho: f64) -> f64 {
+        0.5 * (self.pdf(psi, rho) + self.pdf(core::f64::consts::PI - psi, rho))
+    }
     /// Number of looks $L$.
     fn looks(&self) -> f64;
     /// Short name for reports.
@@ -106,4 +116,29 @@ pub trait PhaseModel: Send + Sync {
 #[inline]
 pub(crate) fn ln_gamma(x: f64) -> f64 {
     x.ln_gamma().0
+}
+
+/// $D(x) = \ln\dfrac{\Gamma(x + \frac12)}{\Gamma(x)}$, $x > 0$, accurate to a few ulp **of $D$**.
+///
+/// The difference `ln_gamma(x + 0.5) - ln_gamma(x)` loses $\epsilon\\,\vert\ln\Gamma(x)\vert$:
+/// $\approx 10^{-13}$ at $x = 128$, $D \approx 2.4$, a $5 \cdot 10^{-14}$ relative bias on every value of the
+/// Lee pdf (checked against a 60-digit mpmath reference). Instead, for $x \ge 20$ the
+/// asymptotic series (from the Bernoulli-polynomial form of Stirling,
+/// $B\_n(\frac12) = (2^{1-n} - 1)B\_n$)
+///
+/// $$D(x) \sim \tfrac12\ln x - \frac{1}{8x} + \frac{1}{192x^3} - \frac{1}{640x^5}
+///   {}+ \frac{17}{14336x^7} - \frac{31}{18432x^9} + \frac{691}{180224x^{11}},$$
+///
+/// whose next term is below $10^{-17}$ there; below 20 the recurrence
+/// $D(x) = D(x + n) - \ln\prod\_{k=0}^{n-1}\frac{x + k + \frac12}{x + k}$.
+pub(crate) fn ln_gamma_half_ratio(x: f64) -> f64 {
+    assert!(x > 0.0, "ln_gamma_half_ratio needs x > 0, got {x}");
+    let (mut y, mut prod) = (x, 1.0f64);
+    while y < 20.0 {
+        prod *= (y + 0.5) / y;
+        y += 1.0;
+    }
+    let u = 1.0 / (y * y);
+    let s = (((((691.0 / 180224.0 * u - 31.0 / 18432.0) * u + 17.0 / 14336.0) * u - 1.0 / 640.0) * u + 1.0 / 192.0) * u - 0.125) / y;
+    0.5 * y.ln() + s - prod.ln()
 }

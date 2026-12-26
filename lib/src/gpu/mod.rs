@@ -736,17 +736,21 @@ impl Gpu {
     /// The MMSE pipelines (`mmse`, `fringe_rows`) for revision side `k` (0: none) and the MMSE
     /// point lists `mlist` / `mstart`, compiled with `__KREV__` $= K$, the revision network
     /// ($K \le 5$) and the strips as constant offsets (`mmse_points`) on first use and cached.
-    fn mmse_pipeline(&self, k: usize, mlist: &[i32], mstart: &[u32], m: usize, prec: GpuPrecision, fma: bool) -> (wgpu::ComputePipeline, wgpu::ComputePipeline) {
+    ///
+    /// `cheb` is the degree of a Chebyshev noise table, `None` for PCHIP (`__CHEB__` / `__CHEBD__`).
+    #[allow(clippy::too_many_arguments)]
+    fn mmse_pipeline(&self, k: usize, mlist: &[i32], mstart: &[u32], m: usize, prec: GpuPrecision, fma: bool, cheb: Option<usize>) -> (wgpu::ComputePipeline, wgpu::ComputePipeline) {
         assert!(KREVS.contains(&k), "unsupported revision side");
         let abl = self.abl();
-        let key: Vec<i32> = [prec.code() as i32, fma as i32, k as i32, mstart.len() as i32, abl.0 as i32].into_iter().chain(mstart.iter().map(|&v| v as i32)).chain(mlist.iter().copied()).collect();
+        let cheb_d = cheb.map_or(-1, |d| d as i32);
+        let key: Vec<i32> = [prec.code() as i32, fma as i32, k as i32, cheb_d, mstart.len() as i32, abl.0 as i32].into_iter().chain(mstart.iter().map(|&v| v as i32)).chain(mlist.iter().copied()).collect();
         let mut cache = self.mmse.lock().unwrap();
         if let Some((_, p)) = cache.iter().find(|(kk, _)| *kk == key) {
             return p.clone();
         }
         if prec.is_df64() {
             // the generic strip loop (no `mmse_points`): see the module docs
-            let mut src = MMSE_SHADER_DF.replace("__KREV__", &k.to_string()).replace("__NREV__", &(k * k).max(1).to_string());
+            let mut src = cheb_source(MMSE_SHADER_DF, cheb).replace("__KREV__", &k.to_string()).replace("__NREV__", &(k * k).max(1).to_string());
             if (k == 3 || k == 5) && !abl.off(GpuAblation::G23C) {
                 let (a, b) = (src.find("// BEGIN revise").unwrap(), src.find("// END revise").unwrap());
                 src.replace_range(a..b, &revise_network_df(k, prec == GpuPrecision::Df64Full));
@@ -756,7 +760,7 @@ impl Gpu {
             cache.push((key, p.clone()));
             return p;
         }
-        let mut src = MMSE_SHADER.replace("__KREV__", &k.to_string()).replace("__NREV__", &(k * k).max(1).to_string());
+        let mut src = cheb_source(MMSE_SHADER, cheb).replace("__KREV__", &k.to_string()).replace("__NREV__", &(k * k).max(1).to_string());
         if (k == 3 || k == 5) && !abl.off(GpuAblation::G23C) {
             let (a, b) = (src.find("// BEGIN revise").unwrap(), src.find("// END revise").unwrap());
             src.replace_range(a..b, &revise_network(k));
@@ -938,6 +942,52 @@ fn revise_network(k: usize) -> String {
 
 /// A df64 shader: the library ([`df64::library`], `fma` for TwoProd) followed by `src` with
 /// `__FULL__` set for `prec`.
+/// The MMSE source with the noise-table constants: `CHEB` and its degree `CHEB_D` (1 for PCHIP,
+/// where the Chebyshev code is dead).
+fn cheb_source(src: &str, cheb: Option<usize>) -> String {
+    src.replace("__CHEBD__", &cheb.unwrap_or(1).to_string()).replace("__CHEB__", if cheb.is_some() { "true" } else { "false" })
+}
+
+/// The noise table as `table` of the MMSE shaders reads it, with its `MParams` fields:
+/// `(rho_max, scale, extra, nodes, nint, data, degree)`, `rho_max` and `scale` as (hi, lo) pairs.
+///
+/// Chebyshev ([`NoiseTable::stats`](crate::noise::NoiseTable::stats)): `nodes` cells of the index
+/// (the interval of each), $(\frac{a + b}{2}, \frac{2}{b - a})$ per interval, then per interval the
+/// monomial coefficients (in $u$) of $g$ and of $r$, the latter divided by $\xi$ for a normalised table;
+/// `scale` $=$ cells$/\varphi\_{max}$. PCHIP: `NoiseTable::gpu_data`. In df64 every value is a pair.
+#[allow(clippy::type_complexity)]
+fn noise_table_data(table: &crate::noise::NoiseTable, df: bool) -> ([f32; 2], [f32; 2], f32, u32, u32, Vec<f32>, Option<usize>) {
+    let push = |v: &mut Vec<f32>, x: f64| {
+        if df {
+            v.extend(df64::split(x));
+        } else {
+            v.push(x as f32);
+        }
+    };
+    let pair = |x: f64| if df { df64::split(x) } else { [x as f32, 0.0] };
+    if let Some(c) = table.cheb() {
+        let mut v = Vec::new();
+        for &j in &c.cell {
+            push(&mut v, j as f64);
+        }
+        for &(m, s) in &c.map {
+            push(&mut v, m);
+            push(&mut v, s);
+        }
+        let rs = if table.normalized() { 1.0 / table.xi() } else { 1.0 };
+        for (i, &x) in c.p.iter().enumerate() {
+            // function index (0: g, 1: r) of coefficient i
+            push(&mut v, if (i / (c.d + 1)) % c.k == 1 { x * rs } else { x });
+        }
+        let fine = c.fine();
+        return (pair(table.rho_max()), pair(fine as f64 / c.x_max), 0.0, fine as u32, c.intervals() as u32, v, Some(c.d));
+    }
+    let (rho_max, scale, extra, data) = if df { table.gpu_data_df64() } else { table.gpu_data() }.expect("a PCHIP table");
+    // f32: 4 arrays of `nodes`; df64: 4 arrays of `nodes` (hi, lo) pairs
+    let nodes = (data.len() / if df { 8 } else { 4 }) as u32;
+    (rho_max, scale, extra, nodes, 0, data, None)
+}
+
 fn df_source(src: &str, prec: GpuPrecision, fma: bool) -> String {
     let full = if prec == GpuPrecision::Df64Full { "true" } else { "false" };
     format!("{}\n{}", df64::library(fma), src.replace("__FULL__", full))
@@ -1831,9 +1881,7 @@ where
     let (prec, fma) = gpu.resolve(prec).await;
     let df = prec.is_df64();
     let table = noise.table();
-    let (rho_max, scale, extra, mut data) = if df { table.gpu_data_df64() } else { table.gpu_data() };
-    // f32: 4 arrays of `nodes`; df64: 4 arrays of `nodes` (hi, lo) pairs
-    let nodes = (data.len() / if df { 8 } else { 4 }) as u32;
+    let (rho_max, scale, extra, nodes, nint, mut data, cheb) = noise_table_data(&table, df);
     let variant = match opts.variant {
         MmseVariant::Centre => 0u32,
         MmseVariant::Literal => 1,
@@ -1872,13 +1920,13 @@ where
     let mut mparams: Vec<u8> = [rho_max[0], scale[0], extra].iter().flat_map(|x| x.to_ne_bytes()).collect();
     let flags = [
         nodes, variant, (opts.centre == CentreValue::Revised) as u32, trim as u32, coherence.is_some() as u32,
-        omega_len, m as u32, rule.is_some() as u32, n_psi, n_k, rule_off, planes, 0,
+        omega_len, m as u32, rule.is_some() as u32, n_psi, n_k, rule_off, planes, nint,
     ];
     mparams.extend(flags.iter().flat_map(|x| x.to_ne_bytes()));
     if df {
         mparams.extend([rho_max[1], scale[1], 0.0, 0.0].iter().flat_map(|x| x.to_ne_bytes()));
     }
-    let pipes = gpu.mmse_pipeline(k, &mlist, &mstart, m, prec, fma);
+    let pipes = gpu.mmse_pipeline(k, &mlist, &mstart, m, prec, fma, cheb);
     let host = MmseHost {
         pipeline: pipes.0,
         fringe: rule.filter(|r| r.uses_fringe_rate()).map(|_| pipes.1),

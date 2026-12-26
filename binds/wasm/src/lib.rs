@@ -40,7 +40,7 @@ use lib::{
         vieira::{ADAPTIVE9, ADAPTIVE11, FIXED9, FIXED11, STRIP_WIDTHS},
         windows::WindowSet,
     },
-    noise::NoiseConfig,
+    noise::{Interpolation, NoiseConfig},
 };
 use ndarray::Array2;
 use num_complex::Complex;
@@ -52,25 +52,40 @@ pub use wasm_bindgen_rayon::init_thread_pool;
 thread_local! {
     /// The WebGPU context, created once by [`init_gpu`] (WebGPU objects live on one thread).
     static GPU: RefCell<Option<Rc<Gpu>>> = const { RefCell::new(None) };
-    /// Noise tables by number of looks $L$ (bits of the `f64`) and table size $n$. Building one
-    /// integrates the noise model on its grid (several tens of ms in single-threaded wasm, more
-    /// than the whole filter of a small image on the GPU), so it is done once per $(L, n)$.
-    static NOISE: RefCell<Vec<((u64, usize), Rc<lib::noise::NoiseStats>)>> = const { RefCell::new(Vec::new()) };
+    /// Noise tables by number of looks $L$ (bits of the `f64`), interpolation and PCHIP size $n$
+    /// (0 for Chebyshev). For Lee with $\xi = 0.9$ and a common $L$ the Chebyshev table is read
+    /// from the library's embedded tables (microseconds); otherwise building one solves the noise
+    /// model at ≈ 500 points (tens to hundreds of ms in single-threaded wasm, more than the whole
+    /// filter of a small image on the GPU), so it is done once per key.
+    static NOISE: RefCell<Vec<((u64, Interpolation, usize), Rc<lib::noise::NoiseStats>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The noise statistics for `looks` on a table of `n` intervals, built on first use and cached
-/// ([`NOISE`]).
-fn noise_for(looks: f64, n: usize) -> Rc<lib::noise::NoiseStats> {
-    let key = (looks.to_bits(), n);
+/// The noise statistics of `cfg` for the target (`gpu_f32`: the GPU in plain f32, which only
+/// changes the default PCHIP size), built or read on first use and cached ([`NOISE`]). The
+/// configuration's warnings (deprecated PCHIP, ignored `tableSize`) go to the console once.
+fn noise_for(cfg: &NoiseConfig, gpu_f32: bool) -> Rc<lib::noise::NoiseStats> {
+    let n = if cfg.interpolation == Interpolation::Pchip { cfg.resolved_table_size(gpu_f32) } else { 0 };
+    let key = (cfg.looks.to_bits(), cfg.interpolation, n);
     NOISE.with(|c| {
         let mut c = c.borrow_mut();
         if let Some((_, s)) = c.iter().find(|(k, _)| *k == key) {
             return s.clone();
         }
-        let s = Rc::new(NoiseConfig::new(looks).table_size(n).build());
+        for w in cfg.warnings() {
+            web_log(&format!("insar_phase_filter: {w}"));
+        }
+        let s = Rc::new(cfg.build_for(gpu_f32));
         c.push((key, s.clone()));
         s
     })
+}
+
+/// The numbers of looks whose noise table is embedded in this build (Lee, $\xi = 0.9$): the first
+/// filter call for one of them reads its table instead of building it. Empty when built without
+/// the `precomputed-tables` feature.
+#[wasm_bindgen(js_name = precomputedLooks)]
+pub fn precomputed_looks() -> Vec<f64> {
+    if lib::noise::precomputed::data().is_empty() { Vec::new() } else { lib::noise::precomputed::LOOKS.to_vec() }
 }
 
 /// Installs a panic hook that prints Rust panics to the browser console.
@@ -173,8 +188,14 @@ pub struct FilterOptions {
     /// the CPU.
     #[wasm_bindgen(getter_with_clone)]
     pub precision: Option<String>,
-    /// Intervals $n$ of the noise lookup table; `undefined` (default): 1024, or 256 when the GPU
-    /// runs in `"f32"` (whose rounding, about $6 \times 10^{-8}$, hides the finer table).
+    /// Noise-table interpolation: `"chebyshev"` (`undefined`, default: as accurate as solving per
+    /// pixel, about $5 \times 10^{-15}$ relative; embedded for common $L$) or `"pchip"`
+    /// (**deprecated**, error about $2 \times 10^{-10}$; logs a console warning; kept for comparisons).
+    #[wasm_bindgen(getter_with_clone)]
+    pub interpolation: Option<String>,
+    /// Intervals $n$ of a PCHIP noise table; `undefined` (default): 1024, or 256 when the GPU runs
+    /// in `"f32"` (whose rounding, about $6 \times 10^{-8}$, hides the finer table). Ignored, with a
+    /// console warning, by the Chebyshev table.
     #[wasm_bindgen(js_name = tableSize)]
     pub table_size: Option<usize>,
 }
@@ -195,6 +216,7 @@ impl FilterOptions {
             coherence: None,
             outputs: "all".into(),
             precision: None,
+            interpolation: None,
             table_size: None,
         }
     }
@@ -387,7 +409,11 @@ pub async fn lee2020_filter_async(z: Vec<f32>, rows: usize, cols: usize, options
         return Err(JsError::new("tableSize must be at least 2"));
     }
     let coh: Option<Vec<f64>> = o.coherence.as_ref().map(|c| c.iter().map(|&v| v as f64).collect());
-    let job = Job { z: &z, coh: coh.as_deref(), rows, cols, looks: o.looks, table_size: o.table_size, precision, opts: &opts, device, outputs };
+    let interpolation = match o.interpolation.as_deref() {
+        None => Interpolation::Chebyshev,
+        Some(s) => Interpolation::parse(s).ok_or_else(|| JsError::new(&format!("interpolation must be chebyshev / pchip, got {s:?}")))?,
+    };
+    let job = Job { z: &z, coh: coh.as_deref(), rows, cols, looks: o.looks, interpolation, table_size: o.table_size, precision, opts: &opts, device, outputs };
     match (o.model.as_str(), o.size, width) {
         ("vieira", 9, None) => job.run(&ADAPTIVE9).await,
         ("vieira", 11, None) => job.run(&ADAPTIVE11).await,
@@ -406,6 +432,7 @@ struct Job<'a> {
     rows: usize,
     cols: usize,
     looks: f64,
+    interpolation: Interpolation,
     table_size: Option<usize>,
     precision: Option<GpuPrecision>,
     opts: &'a LibOptions,
@@ -425,7 +452,7 @@ impl Job<'_> {
         } else {
             None
         };
-        let cfg = NoiseConfig::new(self.looks);
+        let cfg = NoiseConfig::new(self.looks).interpolation(self.interpolation);
         let cfg = match self.table_size {
             Some(n) => cfg.table_size(n),
             None => cfg,
@@ -449,14 +476,14 @@ impl Job<'_> {
                         p
                     }
                 };
-                let noise = noise_for(self.looks, cfg.resolved_table_size(prec == GpuPrecision::F32));
+                let noise = noise_for(&cfg, prec == GpuPrecision::F32);
                 let p = lib::gpu::lee2020_filter_gpu_async_with_precision(w, self.z, self.coh, self.rows, self.cols, &noise, self.opts, &g, self.outputs, Some(prec)).await;
                 let phase = p.phase_f64();
                 let name = p.precision.name();
                 Ok(FilterResult::new(p, "gpu", name, phase))
             }
             None => {
-                let noise = noise_for(self.looks, cfg.resolved_table_size(false));
+                let noise = noise_for(&cfg, false);
                 let out: Array2<Filtered> = lib::lee2020_filter_cancellable(
                     w, self.z, self.coh, self.rows, self.cols, &noise, self.opts, cfg!(feature = "threads"), &AtomicBool::new(false),
                 )

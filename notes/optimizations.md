@@ -635,6 +635,8 @@ the rayon CPU on real data.
 
 ## 28. Finer noise table
 
+*Superseded as the default by the Chebyshev table of §31; PCHIP is now deprecated.*
+
 The table's size $n$ is now a setting (`NoiseConfig::table_size`, Python `table_size=`, WASM
 `tableSize`). By default it is 1024, and 256 (`table::GPU_F32_N`) when the table feeds the
 plain $f_{32}$ GPU, whose own rounding (about $6 \cdot 10^{-8}$) would hide the finer grid.
@@ -705,6 +707,79 @@ geometric mean over the scenes [smallest, largest scene]:
   0.05 rad, the few at phase steps (neighbour step ≈ 2.8 rad) up to 1.9 rad. Device phasors (G3)
   add 220 such centres over the 20 scenes (host $f_{32}$ phasors are within 1.5 ulp); the unrolled
   IDW (G23b) removes 4. df64 keeps every switch at $\le 2 \cdot 10^{-12}$ rad and has none.
+
+## 31. f64-accurate noise tables, precomputed for common $L$ (2026-12-24)
+
+The PCHIP table (§28) was 6000× cheaper than solving per pixel but less precise:
+$2 \cdot 10^{-10}$ rad at $n = 1024$, against a direct solve that was itself only good to
+$\approx 10^{-13}$. Three changes now make the default table as accurate as an $f_{64}$ solve.
+
+**1. The direct solve itself.** The fourth difference of $\psi_\xi(\rho)$ at step $10^{-5}$
+(`solve_smoothness`) measures the point-to-point noise. At $L = 128$ it was $3 \cdot 10^{-13}$, and
+tightening the quadrature from $10^{-12}$ to $10^{-15}$ changed nothing, at 100× the cost: the
+quadrature agreed with a uniform 2048-panel rule to $10^{-15}$. The noise came from the **pdf's
+rounding**, found by comparing against 40-digit mpmath. Each fix removed one source:
+
+| change | $\Delta^4\psi_\xi/\psi_\xi$, $L = 128$ |
+|---|---|
+| before | $2 \cdot 10^{-14}$ – $3 \cdot 10^{-13}$ |
+| roots and moments relative to the computed total mass (cancels any $\psi$-independent factor error) | $\le 1.5 \cdot 10^{-13}$ |
+| $w = (1-\vert\rho\vert^2)(1+q)$, so that $L\ln(1-\vert\rho\vert^2)$ ($\approx -500$) cancels analytically in the dominant term | $\le 7.5 \cdot 10^{-14}$ |
+| connection form where the direct form adds two logs of size $\approx 90$ | $\le 5.4 \cdot 10^{-14}$ |
+| mass from the even part $B\,{}_2F_1(L,1;\frac12;\beta^2)$ (the $\beta < 0$ tail cancels pointwise) | bias $2.4 \cdot 10^{-15}$ left |
+| $\ln(1-\vert\rho\vert^2)$ from an exact $\vert\rho\vert^2 = h + l$ (Dekker), $\ln\Gamma(L+\frac12)-\ln\Gamma(L)$ by its own series | $\le 1.2 \cdot 10^{-14}$ |
+
+At the end, $\approx 10^{-15}$ of noise is left for $L \le 128$, 20–40× less than before. Against mpmath
+the pdf is within $1.5 \cdot 10^{-15}$ where it matters, $\psi_\xi$ and $\sigma_v^2$ within $10^{-14}$, and the
+mass is 1 to 8 ulp (tests `lee_matches_mpmath`, `total_mass_is_one`). The same fixes make the
+direct mode exact to a few ulp.
+
+**2. Chebyshev instead of PCHIP** (`Interpolation::Chebyshev`, the default). The table holds the smooth
+$O(1)$ curves $g = \psi_\xi/\sqrt{1-\vert\rho\vert^2}$ and $r = \sigma_v^2/\psi_\xi^2$ in $\varphi = \arcsin\vert\rho\vert$, with
+adaptive dyadic intervals of degree 16. The steep factor $\sqrt{1-\vert\rho\vert^2}$ is recomputed from the
+input at lookup. Per $L$ it uses 7–20 intervals and ≈ 120–550 solves. The error against direct
+solves is $\le 5 \cdot 10^{-15}$ for $L \le 128$ and $7 \cdot 10^{-14}$ at $L = 1000$, which is the solves' own noise.
+Four findings along the way:
+
+- Uniform intervals failed at large $L$ ($5 \cdot 10^{-4}$ at $L = 1000$ with 64).
+- The adaptive split must stop once the coefficient tail stops shrinking (rounding noise), or it
+  runs to its depth limit.
+- That plateau stop must only apply near the noise level ($< 10^{-10}$). Otherwise an interval
+  not yet resolved is taken for noise: with $d = 8$, $L = 1000$ came out $10^{-2}$ off.
+- **Lookup speed.** Clenshaw's recurrence is a dependency chain of $2 \times 16$ operations: 33 ns
+  per lookup in-crate, and the CPU filter, which looks up twice per centre, got 7 % slower.
+  Interleaving the two chains gained little. Converting each piece once to the monomial basis on
+  $[-1, 1]$ (well conditioned: the coefficients fall like $4^{-k}$), evaluating by Estrin's
+  scheme (5 levels), and replacing the division by a stored inverse half-width brought it to
+  20 ns (PCHIP: 18 ns). The GPU uses Horner on the same coefficients (one fma per degree).
+
+**3. Precomputed tables** (`noise::precomputed`, feature `precomputed-tables`, on by default
+and in the wasm binding). The tables for Lee, $\xi = 0.9$, $L = 1..32$, 36, 40, 45, 48, 50, 60, 64, 80,
+90, 100, 120 and 128 are embedded with `include_bytes!`: 160 KB, 98 KB gzipped.
+`NoiseConfig::build` reads one in 35 µs instead of building it. The generator
+`app/examples/noise_tables.rs` builds the file with the library's own code (`--write`) and
+`--check` verifies it; all 44 tables are bit-identical to a fresh build. The test
+`precomputed_matches_runtime` guards against a stale file.
+
+Costs. Native timings are from 10 threads, with a single-threaded benchmark of the user's running
+on the 11th core, so they are somewhat noisy.
+
+| | PCHIP 1024 | Chebyshev |
+|---|---|---|
+| max error vs direct ($L = 4$) | $7.9 \cdot 10^{-11}$ | $5.0 \cdot 10^{-15}$ |
+| build, $L = 4$, native / wasm | 35 ms / 281 ms | 8 ms / 86 ms; embedded: 0.035 ms / < 0.1 ms |
+| lookup (from another crate) | 35 ns | 40 ns |
+| filter 2048², CPU / GPU f32 / GPU df64 | 354 / 27.1 / 87.6 ms | 357 / 27.1 / 90.6 ms |
+
+The wasm page cost is in [`precision.md`](precision.md#precomputed-tables-and-the-page-cost-in-webassembly).
+In short, the page is ready 5 ms later (213–229 ms against 207–221 ms; well under the gate of
+10 % or 100 ms), and the first filter call for an embedded $L$ is 290–720 ms faster. The tables
+therefore stay in the .wasm and are not fetched lazily.
+
+PCHIP stays available, deprecated (`Interpolation::Pchip`, `NoiseTable::build_with` with
+`#[deprecated]`, a Python `DeprecationWarning`, a console warning in wasm), for benchmarks and to
+reproduce earlier results. `table_size` now only applies to it, and is ignored with a warning
+otherwise.
 
 ## Current timings
 

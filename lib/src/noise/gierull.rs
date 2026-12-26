@@ -81,8 +81,8 @@ impl PhaseModel for Gierull {
         let [lg_l, lg_p, lg_m] = self.lg;
         let b = rho * psi.cos();
         let z = b * b;
-        let ls = (1.0 - z).ln();
-        let p = l * (1.0 - rho * rho).ln() - lg_l;
+        let ls = super::lee::ln_one_minus_beta_sq(psi, rho);
+        let p = l * super::lee::ln_one_minus_sq(rho) - lg_l;
         let s1 = 0.5 * b * (p + lg_p - (l + 0.5) * ls).exp() / PI.sqrt();
         let s2 = 0.5 * (p + lg_m - l * ls).exp() / PI.powf(1.5);
         let s3 = b * b.asin() * (p + lg_m + (l - 0.5).ln() - (l + 0.5) * ls).exp() / PI.powf(1.5);

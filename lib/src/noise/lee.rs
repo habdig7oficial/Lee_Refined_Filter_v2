@@ -47,8 +47,33 @@
 //! Checked against SciPy's `hyp2f1` and against [`Gierull`](super::Gierull) for integer $L$;
 //! where SciPy's direct formula cancels (e.g. $\psi = 3$, $\vert\rho\vert = 0.95$, $L = 40$: SciPy
 //! $4.9\cdot10^{-17}$, true $\approx 8\cdot10^{-44}$) this form is the accurate one.
+//!
+//! # Rounding, term by term
+//!
+//! The exponents of both terms hold logarithms of size $L\vert\ln(1 - \vert\rho\vert^2)\vert$ ($\approx 500$ at $L = 128$,
+//! $\vert\rho\vert = 0.99$), and $\exp$ turns an absolute error $\delta$ of an exponent into a relative error
+//! $\delta$ of the value. Each piece is therefore formed so that no large logarithm carries an
+//! avoidable rounding (`Parts`), checked against 40-digit mpmath (`lee_matches_mpmath`: $\le 10^{-14}$,
+//! mostly $\le 2 \cdot 10^{-15}$, where the pdf is not negligible):
+//!
+//! * $\ln\frac{\Gamma(L+\frac12)}{\Gamma(L)}$ by its own asymptotic series (`ln_gamma_half_ratio`), not as a
+//!   difference of two $\ln\Gamma \approx 490$ ($5 \cdot 10^{-14}$ bias on every value at $L = 128$);
+//! * $\ln(1 - \vert\rho\vert^2)$ from an exact $\vert\rho\vert^2 = h + l$ (`two_square`): $\operatorname{log1p}(-h) - l/(1 - h)$, a few ulp
+//!   of the logarithm (`ln_1p(-x) + ln_1p(x)` cancels for small $\vert\rho\vert$);
+//! * $w = 1 - \beta^2 = (1 - \vert\rho\vert^2)(1 + q)$, $q = (\vert\rho\vert\sin\psi)^2/(1 - \vert\rho\vert^2)$, so in
+//!   $A\\,w^{-L-\frac12} \propto (1 - \vert\rho\vert^2)^L w^{-L-\frac12}$ the factor $L\ln(1 - \vert\rho\vert^2)$ cancels analytically and
+//!   the exponent keeps $-(L+\frac12)\ln(1 + q)$, small near the peak;
+//! * the second term of the direct form, $\exp\big(L\ln(1 - \vert\rho\vert^2) + \ln{}\_2F\_1\big)$, adds two logarithms of
+//!   opposite sign and size up to 90 at $\vert\rho\vert \approx 0.7$, $L = 128$: where $L\vert\ln(1 - \vert\rho\vert^2)\vert > 8$ and
+//!   $\beta^2 \ge 0.1$ the connection form is taken instead (no such sum; also faster there).
+//!
+//! What remains is $\psi$-independent: a relative error of the common factor, which the
+//! solves cancel by working relative to the computed total mass ([`total_mass`](super::table::total_mass)), and the
+//! tail $\beta \lt 0$ at moderate $L\beta^2$, where the direct form still cancels (relative
+//! $10^{-12}$ – $10^{-11}$ at $f \approx 10^{-4}$, $L = 128$, $\vert\rho\vert = 0.2$): the mass is taken from the even part
+//! [`pdf_even`](PhaseModel::pdf_even) $= B\\,{}\_2F\_1(L, 1; \frac12; \beta^2)$, positive terms only, so that tail does not enter.
 
-use super::{ln_gamma, PhaseModel};
+use super::{ln_gamma_half_ratio, PhaseModel};
 use core::f64::consts::PI;
 
 /// Lee et al. (1994) multilook phase pdf, real $L > 0$.
@@ -65,7 +90,7 @@ impl Lee {
     /// If $L \le 0$ or not finite.
     pub fn new(looks: f64) -> Self {
         assert!(looks > 0.0 && looks.is_finite(), "the number of looks must be > 0, got {looks}");
-        Self { looks, lg_ratio: ln_gamma(looks + 0.5) - ln_gamma(looks) }
+        Self { looks, lg_ratio: ln_gamma_half_ratio(looks) }
     }
 }
 
@@ -110,40 +135,157 @@ pub fn hyp2f1_connection(l: f64, w: f64) -> f64 {
     s
 }
 
-impl Lee {
-    /// $(\ln A, \ln B)$ of the [module docs](self).
-    #[inline]
-    fn ln_ab(&self, rho: f64) -> (f64, f64) {
-        let l = self.looks;
-        let ln1r = (1.0 - rho * rho).ln();
-        (self.lg_ratio + l * ln1r - (2.0 * PI.sqrt()).ln(), l * ln1r - (2.0 * PI).ln())
+/// The pieces of one pdf evaluation at $(\psi, \vert\rho\vert)$, with every logarithm formed so that
+/// the large ones never meet as a difference.
+///
+/// With $s = \vert\rho\vert\sin\psi$ and $q = s^2/(1 - \vert\rho\vert^2)$,
+///
+/// $$w = 1 - \beta^2 = (1 - \vert\rho\vert^2)(1 + q), \qquad \ln w = \ln(1 - \vert\rho\vert^2) + \ln(1 + q),$$
+///
+/// so in $A\\,w^{-L-\frac12}$, $A \propto (1 - \vert\rho\vert^2)^L$, the factor $L\ln(1 - \vert\rho\vert^2)$ (about $-500$
+/// at $L = 128$, $\vert\rho\vert = 0.99$) cancels **analytically**, leaving
+/// $-\frac12\ln(1 - \vert\rho\vert^2) - (L + \frac12)\ln(1 + q)$. Both logarithms come from `ln_1p`
+/// ([`ln_one_minus_sq`]) and are accurate to a few ulp of themselves; the difference form
+/// $L\big(\ln(1 - \vert\rho\vert^2) - \ln w\big)$ had an absolute error $\approx 2L\epsilon$, which is $\rho$- and
+/// $\psi$-dependent noise of $6 \cdot 10^{-14}$ in the pdf at $L = 128$.
+struct Parts {
+    /// $\beta = \vert\rho\vert\cos\psi$
+    b: f64,
+    /// $w = 1 - \beta^2$, formed as $(1 - \vert\rho\vert^2) + s^2$: two non-negative terms, where $1 - \beta^2$ would
+    /// cancel near $\vert\rho\vert = 1$, $\psi = 0$. The argument of the connection series.
+    w: f64,
+    /// $\ln(1 - \vert\rho\vert^2)$
+    ln1r: f64,
+    /// $\ln(1 + q)$
+    lq: f64,
+}
+
+impl Parts {
+    fn new(psi: f64, rho: f64) -> Self {
+        let (sn, cs) = psi.sin_cos();
+        let s = rho * sn;
+        let one_r = one_minus_sq(rho);
+        Self { b: rho * cs, w: one_r + s * s, ln1r: ln_one_minus_sq(rho), lq: (s * s / one_r).ln_1p() }
     }
 
+    #[cfg(test)]
+    /// From $\beta$ alone ($s^2 = \vert\rho\vert^2 - \beta^2$): for tests of one branch at a given $\beta$.
+    fn from_beta(b: f64, rho: f64) -> Self {
+        let one_r = one_minus_sq(rho);
+        let s2 = (rho - b.abs()) * (rho + b.abs());
+        Self { b, w: one_r + s2, ln1r: ln_one_minus_sq(rho), lq: (s2 / one_r).ln_1p() }
+    }
+
+    #[inline]
+    fn ln_w(&self) -> f64 {
+        self.ln1r + self.lq
+    }
+}
+
+impl Lee {
+    #[cfg(test)]
     /// The direct form $A\beta(1-\beta^2)^{-L-\frac12} + B\\,{}\_2F\_1(L, 1; \frac12; \beta^2)$.
     pub(crate) fn pdf_direct(&self, b: f64, rho: f64) -> f64 {
-        let (l, (ln_a, ln_b)) = (self.looks, self.ln_ab(rho));
-        let w = 1.0 - b * b;
-        let t0 = if b == 0.0 { 0.0 } else { b.signum() * (ln_a + b.abs().ln() - (l + 0.5) * w.ln()).exp() };
-        t0 + (ln_b + ln_hyp2f1_l1_half(l, b * b)).exp()
+        self.direct(&Parts::from_beta(b, rho))
     }
 
+    /// [`pdf_direct`](Self::pdf_direct) from the [`Parts`]: the first term as
+    /// $\exp\big(\ln\frac{\Gamma(L+\frac12)}{2\sqrt\pi\Gamma(L)} + \ln\vert\beta\vert - \frac12\ln(1 - \vert\rho\vert^2) - (L+\frac12)\ln(1 + q)\big)$.
+    fn direct(&self, p: &Parts) -> f64 {
+        let l = self.looks;
+        let t0 = if p.b == 0.0 {
+            0.0
+        } else {
+            p.b.signum() * (self.lg_ratio - (2.0 * PI.sqrt()).ln() + p.b.abs().ln() - 0.5 * p.ln1r - (l + 0.5) * p.lq).exp()
+        };
+        t0 + (l * p.ln1r - (2.0 * PI).ln() + ln_hyp2f1_l1_half(l, p.b * p.b)).exp()
+    }
+
+    #[cfg(test)]
     /// The connection form $A(\beta + \vert\beta\vert)(1-\beta^2)^{-L-\frac12} + \frac{B}{2L+1}{}\_2F\_1(L, 1; L+\frac32; 1-\beta^2)$.
     pub(crate) fn pdf_connection(&self, b: f64, rho: f64) -> f64 {
-        let (l, (ln_a, ln_b)) = (self.looks, self.ln_ab(rho));
-        let w = 1.0 - b * b;
-        let t1 = (ln_b + hyp2f1_connection(l, w).ln() - (2.0 * l + 1.0).ln()).exp();
-        let t0 = if b > 0.0 { (ln_a + (2.0 * b).ln() - (l + 0.5) * w.ln()).exp() } else { 0.0 };
+        self.connection(&Parts::from_beta(b, rho))
+    }
+
+    /// [`pdf_connection`](Self::pdf_connection) from the [`Parts`]: the dominant term
+    /// $2A\beta\\,w^{-L-\frac12} = \exp\big(\ln\frac{\Gamma(L+\frac12)}{2\sqrt\pi\Gamma(L)} + \ln 2\beta - L\ln(1 + q) - \frac12\ln w\big)$, with no
+    /// large logarithm left in its exponent.
+    fn connection(&self, p: &Parts) -> f64 {
+        let l = self.looks;
+        let t1 = (l * p.ln1r - (2.0 * PI).ln() + hyp2f1_connection(l, p.w).ln() - (2.0 * l + 1.0).ln()).exp();
+        let t0 = if p.b > 0.0 {
+            (self.lg_ratio - (2.0 * PI.sqrt()).ln() + (2.0 * p.b).ln() - l * p.lq - 0.5 * p.ln_w()).exp()
+        } else {
+            0.0
+        };
         t0 + t1
     }
 }
 
+/// $1 - x^2 = (1 - x)(1 + x)$: $1 - x$ is exact for $x \ge \frac12$ (Sterbenz), so no cancellation
+/// near 1.
+#[inline]
+pub(crate) fn one_minus_sq(x: f64) -> f64 {
+    (1.0 - x) * (1.0 + x)
+}
+
+/// $\ln(1 - x^2)$, $\vert x\vert \lt 1$, accurate to a few ulp **of the logarithm**.
+///
+/// $x^2 = h + l$ exactly (`two_square`), then
+/// $\ln(1 - x^2) = \ln(1 - h) + \ln\big(1 - \frac{l}{1 - h}\big) \approx \operatorname{log1p}(-h) - \frac{l}{1 - h}$, with the
+/// second term below $10^{-16}$ relative. Both naive forms lose: `one_minus_sq(x).ln()` carries the
+/// rounding of $1 - x^2$ as an absolute error $\epsilon$, and $\operatorname{log1p}(-x) + \operatorname{log1p}(x)$ cancels for small $x$
+/// ($-0.223 + 0.182$ at $x = 0.2$). The pdf multiplies this logarithm by $L$, in one of its terms
+/// only, so the error does not cancel against the total mass: it was $2.4 \cdot 10^{-15}$ in the mass at
+/// $L = 128$, $\vert\rho\vert = 0.2$.
+#[inline]
+pub(crate) fn ln_one_minus_sq(x: f64) -> f64 {
+    let (h, l) = two_square(x);
+    (-h).ln_1p() - l / (1.0 - h)
+}
+
+/// $x^2 = h + l$ exactly, $h = \mathrm{fl}(x^2)$: Dekker's product with Veltkamp's split
+/// ($2^{27} + 1$), without a fused multiply-add (none in wasm).
+#[inline]
+pub(crate) fn two_square(x: f64) -> (f64, f64) {
+    let h = x * x;
+    let c = 134217729.0 * x;
+    let xh = c - (c - x);
+    let xl = x - xh;
+    (h, ((xh * xh - h) + 2.0 * xh * xl) + xl * xl)
+}
+
+/// $\ln w = \ln(1 - \vert\rho\vert^2) + \ln(1 + q)$ of [`Parts`], to a few ulp of each logarithm.
+#[inline]
+pub(crate) fn ln_one_minus_beta_sq(psi: f64, rho: f64) -> f64 {
+    Parts::new(psi, rho).ln_w()
+}
+
+
 impl PhaseModel for Lee {
     fn pdf(&self, psi: f64, rho: f64) -> f64 {
-        let b = rho * psi.cos();
-        let z = b * b;
+        let p = Parts::new(psi, rho);
         // ln of the cancellation factor (1 - z)^{-L} of the direct form when beta < 0
-        let cancel = -self.looks * (1.0 - z).ln();
-        if z >= 0.5 || (b < 0.0 && cancel > 10.0) { self.pdf_connection(b, rho) } else { self.pdf_direct(b, rho) }
+        let cancel = -self.looks * p.ln_w();
+        let z = p.b * p.b;
+        // the direct form's second term exp(L ln(1-rho^2) + ln 2F1) adds two logarithms of size
+        // ~ L|ln(1-rho^2)|: take the connection form where that loses more than ~8 eps
+        let big = -self.looks * p.ln1r > 8.0 && z >= 0.1;
+        if z >= 0.5 || big || (p.b < 0.0 && cancel > 10.0) { self.connection(&p) } else { self.direct(&p) }
+    }
+
+    /// $f\_e = B\\,{}\_2F\_1(L, 1; \frac12; \beta^2)$, the even term of the direct form; where that form would
+    /// add two large logarithms it is formed as in the connection form,
+    /// $A\vert\beta\vert w^{-L-\frac12} + \frac{B}{2L+1}{}\_2F\_1(L, 1; L+\frac32; w)$. Positive terms only.
+    fn pdf_even(&self, psi: f64, rho: f64) -> f64 {
+        let p = Parts::new(psi, rho);
+        let z = p.b * p.b;
+        if z >= 0.5 || (-self.looks * p.ln1r > 8.0 && z >= 0.1) {
+            let q = Parts { b: p.b.abs(), ..p };
+            0.5 * (self.connection(&q) + self.connection(&Parts { b: -q.b, ..q }))
+        } else {
+            (self.looks * p.ln1r - (2.0 * PI).ln() + ln_hyp2f1_l1_half(self.looks, z)).exp()
+        }
     }
 
     fn looks(&self) -> f64 {
