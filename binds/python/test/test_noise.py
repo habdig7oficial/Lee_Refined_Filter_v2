@@ -109,11 +109,7 @@ def test_noise_tables():
     rho = np.linspace(0, 0.999, 300)
     np.testing.assert_allclose(tn.sigma_v2(rho), t.sigma_v2(rho) / 0.9, rtol=1e-12)
     assert (np.diff(t.psi_xi(rho)) < 0).all() and (np.diff(t.sigma_v2(rho)) < 0).all()
-    assert t.interpolation == "chebyshev" and "chebyshev" in repr(t)
-    with pytest.warns(DeprecationWarning):
-        p = filter.NoiseTable("lee", 8.0, interpolation="pchip", table_size=256)
-    assert p.interpolation == "pchip" and p.intervals == 256
-    np.testing.assert_allclose(p.psi_xi(rho), t.psi_xi(rho), atol=1e-7)
+    assert 0 < t.intervals == len(t.rho_grid) - 1 and f"intervals={t.intervals}" in repr(t)
     # same function for integer L: the tables agree
     g = filter.NoiseTable("gierull", 8, xi=0.9)
     np.testing.assert_allclose(g.psi_xi(rho), t.psi_xi(rho), rtol=1e-8)
@@ -137,7 +133,7 @@ def test_noise_stats_defaults_and_modes():
         warnings.simplefilter("error")  # the recommended configuration must not warn
         s = filter.NoiseStats(8.0)
         d = filter.NoiseStats(8.0, lookup=False)
-    assert (s.distribution, s.lookup, s.xi, s.normalized, s.interpolation) == ("lee", True, 0.9, False, "chebyshev")
+    assert (s.distribution, s.lookup, s.xi, s.normalized) == ("lee", True, 0.9, False)
     np.testing.assert_allclose(s.psi_xi(rho), d.psi_xi(rho), rtol=2e-14)
     np.testing.assert_allclose(s.sigma_v2(rho), d.sigma_v2(rho), rtol=2e-14)
 

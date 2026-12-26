@@ -33,8 +33,8 @@ phase, b, rho, count = ipf.lee2020_filter(z, noise, coherence=coh, same=True)
   `model="lee"` (the paper's windows) and `width=` (a fixed strip width) change it.
 - **Noise statistics:** `NoiseStats` uses an f64-accurate Chebyshev table (about 5e-15, the
   same as solving per pixel). Tables for the common L (1–32, 36, …, 128; Lee, ξ = 0.9) are built
-  into the library. `interpolation="pchip"` selects the old table: it is deprecated
-  (`DeprecationWarning`) and kept for comparisons, and `table_size` applies only to it.
+  into the library. The older PCHIP table and its `table_size` / `interpolation` arguments
+  were removed.
 - **Other functions:** `sar_filter` (window selection only), `revise_center`, `noise_pdf`,
   `NoiseTable`, `fringe_rate`, `pad_symmetric`. Each has a docstring.
 
